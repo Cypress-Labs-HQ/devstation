@@ -83,6 +83,7 @@ import { classify, eventNameOf, sessionIdOf, tokenRow } from "./normalize.ts";
 import { RecordCache, decodePosCursor, encodePosCursor, recordsAfter, windowHours, type SessionRecord } from "./session-read.ts";
 import { discoverSignalPrefixes, getIndexJson, hourStartMs } from "./store-json.ts";
 import { addTotals, combineCostSource, pickTotals, totalsOfRow, type CostSource } from "./totals.ts";
+import { sessionTurns, turnRows, unattributedCost } from "./turns.ts";
 import { z } from "zod";
 
 const HOUR = 3_600_000;
@@ -100,6 +101,8 @@ const SNIPPET_MAX = 500;
 const ATTR_VALUE_MAX = 200;
 const SUMMARY_RAW_KEYS = 20;
 const SUMMARY_TURNS = 10;
+/** Turns per turns-view page before fitting the cap. */
+const TURNS_PAGE = 50;
 
 export interface QueryDeps {
   store: StoreClient;
@@ -391,11 +394,13 @@ export class Queries {
   async get(raw: TelemetryGetInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<TelemetryGetOutput> {
     const input = TelemetryGetInputSchema.parse(raw);
     if (input.kind === "agent") return this.getSession(input.id, input.view, input.cursor, capBytes);
+    // The input schema refuses this; kept for the type.
+    if (input.view === "turns") throw new Error("view `turns` applies to kind `agent` only");
     return this.getTrace(input.id.toLowerCase(), input.view, decodeCursor(input.cursor), capBytes);
   }
 
-  private async getSession(id: string, view: "summary" | "timeline" | "raw", cursor: string | undefined, cap: number): Promise<TelemetryGetOutput> {
-    const after = decodePosCursor(cursor);
+  private async getSession(id: string, view: "summary" | "timeline" | "raw" | "turns", cursor: string | undefined, cap: number): Promise<TelemetryGetOutput> {
+    const after = view === "turns" ? null : decodePosCursor(cursor);
     const found = await this.findSession(id);
     if (found === null) throw new NotFoundError(`no agent session ${id}`);
     const { key, summary } = found;
@@ -407,6 +412,21 @@ export class Queries {
       const leaner = { ...lean, turns: { count: v.turns.count, top: [] } };
       const leanest = { ...leaner, by_model: {}, insights: leanInsights(v.insights) };
       return firstFitting(cap, [() => out(v), () => out(lean), () => out(leaner), () => out(leanest)]);
+    }
+    if (view === "turns") {
+      const all = sessionTurns(detail);
+      const start = Math.min(decodeCursor(cursor), all.length);
+      const rows = await turnRows(detail, all.slice(start, start + TURNS_PAGE), all, this.loadRecords);
+      const unattributed = unattributedCost(detail);
+      return fitHead(rows, cap, (turns, consumed) => ({
+        view: "turns" as const,
+        kind: "agent" as const,
+        id,
+        turn_count: all.length,
+        unattributed_cost_usd: unattributed,
+        turns,
+        next_cursor: start + consumed < all.length ? encodeCursor(start + Math.max(consumed, 1)) : null,
+      }));
     }
     // Gather a few records, then more only while the page still has room: a page reads about the
     // objects it returns (plus the long-lived ones spanning its start), never the whole session.

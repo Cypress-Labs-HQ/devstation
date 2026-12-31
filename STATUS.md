@@ -935,3 +935,56 @@ automatic rebuild on start; run `devstation index rebuild` (POST `/api/index/reb
   the records in the window, add up to the Bash tool row, and a rebuild gives the same; a format-3 index is outdated
   until rebuilt). Gates: lint, typecheck, 518/518 unit, 19/19 int, schemas.
 - Not verified: classification quality on real commands (no live data was read).
+
+## Prompt text: capture and the turns view (2026-12-31, branch `feat/prompt-text`)
+
+Not live: the running daemon still runs `main`. **No index rebuild is needed**: `INDEX_FORMAT_VERSION` stays 4 (no
+stored index object changed). Nothing was run against the real HOME or the live daemon.
+
+- **Capture.** `devstation agents setup` already wrote both prompt switches (since the first setup commit); they are
+  now behind a config toggle `agents.log_user_prompts` (default `true`, in `~/.devstation/config.json`). On: Claude
+  Code `env.OTEL_LOG_USER_PROMPTS = "1"` in `~/.claude/settings.json`, Codex `[otel] log_user_prompt = true` in
+  `~/.codex/config.toml`. Off: setup removes `OTEL_LOG_USER_PROMPTS` (reported under `removed`) and writes
+  `log_user_prompt = false`; `doctor` checks follow the toggle. Still idempotent, other keys kept, backups and
+  `--dry-run` unchanged. Not in the Settings tab: its toggles apply live or after a daemon restart, and this one only
+  applies when setup runs again, which the screen cannot say.
+- **Docs read 2026-12-31:**
+  - https://code.claude.com/docs/en/monitoring-usage: `OTEL_LOG_USER_PROMPTS` "Enable logging of user prompt
+    content (default: disabled)", `1` to enable. Event `claude_code.user_prompt`; `prompt` "Prompt content. Redacted
+    by default. Set `OTEL_LOG_USER_PROMPTS=1` to include it"; `prompt_text` the same value (v2.1.287+); `prompt.id`
+    links every event of a turn; a `user_prompt` with `delivery.mode` = `mid_turn` carries the running turn's
+    `prompt.id`, so "join only user_prompt events that have no delivery.mode attribute".
+  - https://learn.chatgpt.com/docs/config-file/config-reference (developers.openai.com/codex/config-reference
+    redirects there; the GitHub docs/config.md only links to it): `otel.log_user_prompt` boolean, "Opt in to exporting
+    raw user prompts with OpenTelemetry logs". https://learn.chatgpt.com/docs/config-file/config-advanced:
+    `log_user_prompt = false # redact user prompts unless explicitly enabled`; `codex.user_prompt` logs the length,
+    content redacted unless enabled. The attribute name is not on those pages; the source
+    (openai/codex `codex-rs/otel/src/events/session_telemetry.rs`, `user_prompt`) logs `codex.user_prompt` with
+    `prompt_length` and `prompt` (`[REDACTED]` unless `log_user_prompts`). Both match the recorded fixtures.
+- **Owner action:** re-run `devstation agents setup` (the keys are likely there already; `--dry-run` shows), then
+  restart Claude Code and Codex sessions: both read these settings at start.
+- **Search.** `telemetry_search` already matched every string attribute, so prompt words find `user_prompt` records
+  (whole text matched; the `attributes` copy is cut to 200 characters with `…`). Now tested and in the description.
+- **Timeline.** `user_prompt` entries already carried the prompt in `text`, cut to 2 KB (`TEXT_MAX`, the timeline's
+  per-entry cap) and ending in `…` when cut (existing property test).
+- **Turns view.** `telemetry_get` `view: "turns"` (agent only; kind app is an input error): `{ view, kind: "agent", id,
+  turn_count, unattributed_cost_usd, turns: [{ turn_id, started_at, duration_ms, prompt, cost_usd, requests,
+  tool_calls, errors, tokens_from }], next_cursor }`, turns in start order, 50 per page before the response cap, offset
+  cursor. Counts and cost come from the index (`SessionDetail.turns`, as the summary's top turns); the prompt is read
+  from the raw log objects within 5 s of each turn's start (`read-path/src/turns.ts`), so a page loads about one object
+  per turn. Claude: the `user_prompt` with the turn's `prompt.id`, a mid-turn message only when nothing else; Codex
+  (no turn id on the prompt): the first turn by start that had not ended when the prompt was logged. Preview at most
+  300 characters (`TURN_PROMPT_MAX`), `…` when cut; null when no prompt record is near the start. No separate subagent
+  cost per turn: the index does not split turn cost by query source, and adding it needs a format bump; `cost_usd`
+  includes every record carrying the turn id. In the Codex 0.178 fixture the prompt is logged 1.5 s after its turn
+  starts; its row has `requests: 0` and `tool_calls: 0` (Codex's token and tool events carry no turn id; cost comes
+  from the turn span, as in the summary).
+- Agent identity redaction (`redact.ts`) unchanged; prompt text is not identity and is returned.
+- Verified: `ingest/test/agents.test.ts` (toggle default and off, doctor, dry run; fast-check over prior state ×
+  setting: setup writes the setting and a rerun changes nothing), `read-path/test/prompts.test.ts` (search by a word
+  past the attribute cap, case-insensitive, Claude and Codex; turns view examples for Claude, mid-turn, Codex turn
+  spans; the recorded Claude and Codex fixtures; object loads ≤ turns; fast-check over sessions × caps: every turn once in order, previews are bounded
+  prefixes, costs add up, pages under the cap). A temp-HOME CLI run (`HOME` and `DEVSTATION_HOME` in a scratch dir):
+  dry run wrote nothing, setup wrote the keys above, a rerun was unchanged, toggle off removed / flipped them.
+- Not verified: prompt text in live data (no live data was read), and Codex 0.179+ prompt-to-turn matching on real
+  records (synthetic records only).

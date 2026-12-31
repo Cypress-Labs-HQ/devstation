@@ -316,10 +316,14 @@ export const TelemetryGetInputSchema = z
   .object({
     kind: KindSchema,
     id: z.string().min(1).describe("agent: session id (`session.id` or `conversation.id`); app: trace id (32 hex)."),
-    view: z.enum(["summary", "timeline", "raw"]).default("summary"),
+    view: z
+      .enum(["summary", "timeline", "raw", "turns"])
+      .default("summary")
+      .describe("`turns` (agent only): one row per turn, in start order, with the prompt text (first 300 characters) next to the turn's cost, requests and tool calls."),
     cursor: z.string().optional().describe("Agent timeline/raw cursors encode a position: paging returns each record once, for any page size."),
   })
-  .strict();
+  .strict()
+  .refine((i) => !(i.kind === "app" && i.view === "turns"), { error: "view `turns` applies to kind `agent` only", path: ["view"] });
 export type TelemetryGetInput = z.input<typeof TelemetryGetInputSchema>;
 
 export const TimelineEntrySchema = z.object({
@@ -350,6 +354,30 @@ export const TimelineEntrySchema = z.object({
   source_key: z.string(),
 });
 export type TimelineEntry = z.infer<typeof TimelineEntrySchema>;
+
+/** Longest prompt preview in the turns view; a longer prompt is cut to this length, ending in `…`. */
+export const TURN_PROMPT_MAX = 300;
+
+/** One turn of an agent session (Claude `prompt.id`, Codex `turn.id`) for `telemetry_get` view=turns. */
+export const TurnListItemSchema = z.object({
+  turn_id: z.string(),
+  started_at: isoTime,
+  duration_ms: count,
+  /**
+   * The prompt that started the turn, at most 300 characters (cut ones end in `…`). Claude: the
+   * `user_prompt` with the turn's `prompt.id` (not a mid-turn message); Codex: the `codex.user_prompt`
+   * logged as the turn starts. `<REDACTED>` / `[REDACTED]` when prompt logging was off; null when no
+   * prompt record was found near the turn's start.
+   */
+  prompt: z.string().nullable(),
+  /** The whole turn's cost, subagent calls carrying the turn id included. */
+  cost_usd: z.number().nonnegative(),
+  requests: count,
+  tool_calls: count,
+  errors: count,
+  tokens_from: z.enum(["records", "turn_span"]),
+});
+export type TurnListItem = z.infer<typeof TurnListItemSchema>;
 
 export const RawRecordSchema = z.object({
   source_key: z.string(),
@@ -393,6 +421,18 @@ export const TelemetryGetOutputSchema = z.discriminatedUnion("view", [
     kind: KindSchema,
     id: z.string(),
     records: z.array(RawRecordSchema),
+    next_cursor: z.string().nullable(),
+  }),
+  z.object({
+    view: z.literal("turns"),
+    kind: z.literal("agent"),
+    id: z.string(),
+    /** Turns in the session (all pages). */
+    turn_count: count,
+    /** Cost of records without a turn id (side queries, startup), not in any row. */
+    unattributed_cost_usd: z.number().nonnegative(),
+    /** In start order. */
+    turns: z.array(TurnListItemSchema),
     next_cursor: z.string().nullable(),
   }),
 ]);
@@ -561,12 +601,13 @@ export const MCP_TOOLS = {
   },
   telemetry_get: {
     description:
-      "Return one agent session or one app trace. view=summary (default; compact, with insights and the costliest turns), timeline (ordered steps) or raw (original OTLP records, paged).",
+      "Return one agent session or one app trace. view=summary (default; compact, with insights and the costliest turns), timeline (ordered steps; user_prompt entries carry the prompt text, up to 2 KB), raw (original OTLP records, paged) or, for agent sessions, turns (one row per turn in start order: the prompt's first 300 characters next to cost_usd, requests, tool_calls, errors and duration; paged: what was spent on what, in one call).",
     input: TelemetryGetInputSchema,
     output: TelemetryGetOutputSchema,
   },
   telemetry_search: {
-    description: "Find records by text or attribute in a window of at most 7 days. A bounded scan, not an index lookup; page with next_cursor.",
+    description:
+      "Find records by text or attribute in a window of at most 7 days: the query matches bodies and every string attribute, so words of a prompt find its user_prompt record (Claude `prompt`, Codex `codex.user_prompt`). A bounded scan, not an index lookup; page with next_cursor.",
     input: TelemetrySearchInputSchema,
     output: TelemetrySearchOutputSchema,
   },

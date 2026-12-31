@@ -102,6 +102,17 @@ export interface Window {
   to: number;
 }
 
+/** The session's records with event time in [from, to], in position order, from the log objects overlapping it. */
+export async function logRecordsBetween(detail: SessionDetail, from: number, to: number, load: LoadRecords): Promise<SessionRecord[]> {
+  const sk = sessionKeyOf(detail.tool, detail.session_id);
+  const out: SessionRecord[] = [];
+  for (const e of detail.entries) {
+    if (e.max < from || e.min > to || parseRawKey(e.k)?.signal !== "logs") continue;
+    for (const r of await entryRecords(detail.tool, sk, e, load)) if (r.pos.t >= from && r.pos.t <= to) out.push(r);
+  }
+  return out.toSorted((a, b) => comparePos(a.pos, b.pos));
+}
+
 /**
  * The session's hour buckets restricted to records whose event time is in [from, to]. Buckets
  * wholly inside are taken as indexed; buckets a window edge cuts through are re-folded from the raw

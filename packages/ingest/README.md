@@ -22,7 +22,9 @@ for the CLI: `agentsSetup({ home, dryRun })`, `shellInit(shell: "zsh" | "bash")`
 - `agents setup`: merge the Claude Code `env` block into `<home>/.claude/settings.json`, the Codex `[otel]` tables into
   `<home>/.codex/config.toml`, and register MCP `http://127.0.0.1:<daemon>/mcp` for both. Preserve every other key.
   Back up before writing. Idempotent. Re-read the live docs first (see `packages/contracts/fixtures/README.md` for what
-  was verified on 2026-12-17).
+  was verified on 2026-12-17). Prompt text is on by default (Claude `OTEL_LOG_USER_PROMPTS=1`, Codex
+  `log_user_prompt = true`); `agents.log_user_prompts: false` in `config.json` makes setup remove the Claude variable
+  and write `log_user_prompt = false`.
 
 **Hard rules (real laptop):**
 - Never write the real `~/.claude/settings.json`, `~/.codex/config.toml`, shell rc files or `~/Library/LaunchAgents`.

@@ -148,6 +148,63 @@ describe("Codex config", () => {
   });
 });
 
+describe("prompt logging toggle (agents.log_user_prompts)", () => {
+  const off = ConfigSchema.parse({ agents: { log_user_prompts: false } });
+
+  it("defaults to on: Claude OTEL_LOG_USER_PROMPTS=1 and Codex log_user_prompt = true", () => {
+    expect(config.agents.log_user_prompts).toBe(true);
+    expect(claudeEnv(config).OTEL_LOG_USER_PROMPTS).toBe("1");
+    expect(codexOtel(config).log_user_prompt).toBe(true);
+  });
+
+  it("off: Claude's env drops OTEL_LOG_USER_PROMPTS (reported as removed) and Codex gets log_user_prompt = false", () => {
+    const on = mergeClaudeSettings(null, config).content;
+    const r = mergeClaudeSettings(on, off);
+    expect(r.changed).toBe(true);
+    expect(r.removed).toEqual(["OTEL_LOG_USER_PROMPTS"]);
+    expect((JSON.parse(r.content) as { env: Obj }).env).not.toHaveProperty("OTEL_LOG_USER_PROMPTS");
+    expect(claudeEnv(off)).not.toHaveProperty("OTEL_LOG_USER_PROMPTS");
+    const doc = parseToml(mergeCodexConfig(mergeCodexConfig(null, config).content, off).content) as Obj;
+    expect((doc.otel as Obj).log_user_prompt).toBe(false);
+  });
+
+  it("property: for either setting, setup over any earlier setup state writes the setting and a rerun changes nothing", async () => {
+    await fc.assert(
+      fc.property(fc.boolean(), fc.option(fc.boolean(), { nil: undefined }), (wanted, before) => {
+        const c = ConfigSchema.parse({ agents: { log_user_prompts: wanted } });
+        const prior = before === undefined ? null : ConfigSchema.parse({ agents: { log_user_prompts: before } });
+        const claude = mergeClaudeSettings(prior === null ? null : mergeClaudeSettings(null, prior).content, c);
+        const env = (JSON.parse(claude.content) as { env: Obj }).env;
+        expect(env.OTEL_LOG_USER_PROMPTS).toBe(wanted ? "1" : undefined);
+        expect(mergeClaudeSettings(claude.content, c).changed).toBe(false);
+        const codex = mergeCodexConfig(prior === null ? null : mergeCodexConfig(null, prior).content, c);
+        expect(((parseToml(codex.content) as Obj).otel as Obj).log_user_prompt).toBe(wanted);
+        expect(mergeCodexConfig(codex.content, c).changed).toBe(false);
+      }),
+    );
+  });
+
+  it("doctor checks follow the setting", async () => {
+    await agentsSetup({ home, dryRun: false, config });
+    expect(checkClaude(home, off)).toMatchObject({ ok: false });
+    expect(checkClaude(home, off).detail).toMatch(/OTEL_LOG_USER_PROMPTS/);
+    expect(checkCodex(home, off).detail).toMatch(/log_user_prompt/);
+    await agentsSetup({ home, dryRun: false, config: off });
+    expect(checkClaude(home, off)).toMatchObject({ ok: true });
+    expect(checkCodex(home, off)).toMatchObject({ ok: true });
+    expect(checkClaude(home, config).ok).toBe(false);
+  });
+
+  it("a dry run with the setting off shows the change and writes nothing", async () => {
+    await agentsSetup({ home, dryRun: false, config });
+    const before = read(".claude/settings.json");
+    const r = await agentsSetup({ home, dryRun: true, config: off });
+    expect(r.changes.map((ch) => ch.action)).toEqual(["update", "unchanged", "update"]);
+    expect(r.changes[0]?.removed).toEqual(["OTEL_LOG_USER_PROMPTS"]);
+    expect(read(".claude/settings.json")).toBe(before);
+  });
+});
+
 describe("agentsSetup", () => {
   it("dry run writes nothing and reports what it would create", async () => {
     const r = await agentsSetup({ home, dryRun: true, config });

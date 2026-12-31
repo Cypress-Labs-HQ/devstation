@@ -49,6 +49,8 @@ const CLAUDE = {
   /** Set on records of a subagent's work. */
   agentId: "agent_id",
   promptId: "prompt.id",
+  /** On a `user_prompt` sent while a turn runs (`mid_turn`); it then carries the running turn's `prompt.id`. */
+  deliveryMode: "delivery.mode",
   querySource: "query_source",
   commandName: "command_name",
   ttft: "ttft_ms",
@@ -329,6 +331,23 @@ export function classify(tool: AgentTool, rec: DecodedRecord): EventInfo {
     default:
       return base;
   }
+}
+
+/** A user prompt record: its text (as the timeline shows it), its turn id, and whether it arrived mid-turn. */
+export interface UserPrompt {
+  text: string | null;
+  /** Claude `prompt.id`; Codex `turn.id` / `turn_id` (Codex 0.178 sends none on the prompt). */
+  turnId: string | null;
+  /** Claude: `delivery.mode` is set (a message sent while the turn ran, not the turn's prompt). */
+  midTurn: boolean;
+}
+
+/** The user prompt a record carries, or null for any other record. */
+export function userPromptOf(tool: AgentTool, rec: DecodedRecord): UserPrompt | null {
+  const info = classify(tool, rec);
+  if (info.type !== "user_prompt") return null;
+  const claude = tool === "claude-code";
+  return { text: info.text, turnId: claude ? str(rec, CLAUDE.promptId) : firstStr(rec, CODEX.turnIds), midTurn: claude && str(rec, CLAUDE.deliveryMode) !== null };
 }
 
 // ---------------------------------------------------------------- tool names

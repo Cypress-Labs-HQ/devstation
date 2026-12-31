@@ -504,7 +504,7 @@
     }
   },
   "telemetry_get": {
-    "description": "Return one agent session or one app trace. view=summary (default; compact, with insights and the costliest turns), timeline (ordered steps) or raw (original OTLP records, paged).",
+    "description": "Return one agent session or one app trace. view=summary (default; compact, with insights and the costliest turns), timeline (ordered steps; user_prompt entries carry the prompt text, up to 2 KB), raw (original OTLP records, paged) or, for agent sessions, turns (one row per turn in start order: the prompt's first 300 characters next to cost_usd, requests, tool_calls, errors and duration; paged: what was spent on what, in one call).",
     "inputSchema": {
       "title": "telemetry_get input",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -524,11 +524,13 @@
         },
         "view": {
           "default": "summary",
+          "description": "`turns` (agent only): one row per turn, in start order, with the prompt text (first 300 characters) next to the turn's cost, requests and tool calls.",
           "type": "string",
           "enum": [
             "summary",
             "timeline",
-            "raw"
+            "raw",
+            "turns"
           ]
         },
         "cursor": {
@@ -2599,12 +2601,118 @@
             "next_cursor"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "view": {
+              "type": "string",
+              "const": "turns"
+            },
+            "kind": {
+              "type": "string",
+              "const": "agent"
+            },
+            "id": {
+              "type": "string"
+            },
+            "turn_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "unattributed_cost_usd": {
+              "type": "number",
+              "minimum": 0
+            },
+            "turns": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "turn_id": {
+                    "type": "string"
+                  },
+                  "started_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                  },
+                  "duration_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "prompt": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "cost_usd": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "requests": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "tool_calls": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "errors": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "tokens_from": {
+                    "type": "string",
+                    "enum": [
+                      "records",
+                      "turn_span"
+                    ]
+                  }
+                },
+                "required": [
+                  "turn_id",
+                  "started_at",
+                  "duration_ms",
+                  "prompt",
+                  "cost_usd",
+                  "requests",
+                  "tool_calls",
+                  "errors",
+                  "tokens_from"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "view",
+            "kind",
+            "id",
+            "turn_count",
+            "unattributed_cost_usd",
+            "turns",
+            "next_cursor"
+          ],
+          "additionalProperties": false
         }
       ]
     }
   },
   "telemetry_search": {
-    "description": "Find records by text or attribute in a window of at most 7 days. A bounded scan, not an index lookup; page with next_cursor.",
+    "description": "Find records by text or attribute in a window of at most 7 days: the query matches bodies and every string attribute, so words of a prompt find its user_prompt record (Claude `prompt`, Codex `codex.user_prompt`). A bounded scan, not an index lookup; page with next_cursor.",
     "inputSchema": {
       "title": "telemetry_search input",
       "$schema": "https://json-schema.org/draft/2020-12/schema",

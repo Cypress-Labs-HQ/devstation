@@ -75,6 +75,9 @@
     "default_window_hours": 24,
     "max_search_window_days": 7
   },
+  "agents": {
+    "log_user_prompts": true
+  },
   "notifications": {
     "enabled": false
   }

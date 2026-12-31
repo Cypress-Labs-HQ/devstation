@@ -3,7 +3,10 @@
  * registration for Claude Code and Codex. Both tools ignore telemetry settings in a repository,
  * so everything here is written under the user's home directory.
  *
- * Checked against the live docs on 2026-12-17:
+ * Checked against the live docs on 2026-12-17; prompt logging re-checked on 2026-12-31
+ * (code.claude.com/docs/en/monitoring-usage: `OTEL_LOG_USER_PROMPTS=1`, text in the `user_prompt`
+ * event's `prompt`; learn.chatgpt.com/docs/config-file/config-reference: `otel.log_user_prompt`,
+ * "Opt in to exporting raw user prompts"):
  * - Claude Code: `env` block of `~/.claude/settings.json` (code.claude.com monitoring-usage,
  *   env-vars). User-scoped MCP servers live in `~/.claude.json` under `mcpServers`, as
  *   `{ "type": "http", "url": ... }` (code.claude.com mcp; `claude mcp add --transport http
@@ -36,7 +39,13 @@ export function mcpUrl(config: DevstationConfig): string {
   return `http://127.0.0.1:${config.ports.daemon}/mcp`;
 }
 
-/** The Claude Code `env` block (DESIGN.md "Claude Code"). No `OTEL_RESOURCE_ATTRIBUTES`: the shell hook sets it. */
+/** Claude Code's prompt-text switch, written only while `agents.log_user_prompts` is on. */
+const CLAUDE_PROMPTS_ENV = "OTEL_LOG_USER_PROMPTS";
+
+/**
+ * The Claude Code `env` block (DESIGN.md "Claude Code"). No `OTEL_RESOURCE_ATTRIBUTES`: the shell hook
+ * sets it. Without `agents.log_user_prompts`, no `OTEL_LOG_USER_PROMPTS` (prompts stay redacted).
+ */
 export function claudeEnv(config: DevstationConfig): Record<string, string> {
   return {
     CLAUDE_CODE_ENABLE_TELEMETRY: "1",
@@ -46,7 +55,7 @@ export function claudeEnv(config: DevstationConfig): Record<string, string> {
     OTEL_TRACES_EXPORTER: "otlp",
     OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf",
     OTEL_EXPORTER_OTLP_ENDPOINT: otlpBase(config),
-    OTEL_LOG_USER_PROMPTS: "1",
+    ...(config.agents.log_user_prompts ? { [CLAUDE_PROMPTS_ENV]: "1" } : {}),
     OTEL_LOG_TOOL_DETAILS: "1",
     OTEL_LOG_TOOL_CONTENT: "1",
   };
@@ -62,6 +71,11 @@ export const CLAUDE_CONFLICTING_ENV = [
   ...["LOGS", "METRICS", "TRACES"].flatMap((s) => [`OTEL_EXPORTER_OTLP_${s}_ENDPOINT`, `OTEL_EXPORTER_OTLP_${s}_PROTOCOL`]),
 ];
 
+/** The keys setup removes from the `env` block: the conflicting ones, and prompt logging when it is off. */
+export function claudeRemovedEnv(config: DevstationConfig): string[] {
+  return config.agents.log_user_prompts ? CLAUDE_CONFLICTING_ENV : [...CLAUDE_CONFLICTING_ENV, CLAUDE_PROMPTS_ENV];
+}
+
 export function claudeMcpEntry(config: DevstationConfig): { type: "http"; url: string } {
   return { type: "http", url: mcpUrl(config) };
 }
@@ -73,7 +87,7 @@ export function codexOtel(config: DevstationConfig): Record<string, unknown> {
   });
   return {
     environment: "local",
-    log_user_prompt: true,
+    log_user_prompt: config.agents.log_user_prompts,
     exporter: exporter("logs"),
     trace_exporter: exporter("traces"),
     metrics_exporter: exporter("metrics"),
@@ -114,7 +128,7 @@ function jsonMerge(before: Obj, after: Obj, removed: string[] = []): Merge {
 export function mergeClaudeSettings(text: string | null, config: DevstationConfig): Merge {
   const before = parseJsonObject(text, "Claude Code settings");
   const oldEnv = isObj(before.env) ? before.env : {};
-  const removed = CLAUDE_CONFLICTING_ENV.filter((k) => k in oldEnv);
+  const removed = claudeRemovedEnv(config).filter((k) => k in oldEnv);
   const env = Object.fromEntries(Object.entries(oldEnv).filter(([k]) => !removed.includes(k)));
   return jsonMerge(before, { ...before, env: { ...env, ...claudeEnv(config) } }, removed);
 }
@@ -241,7 +255,7 @@ export function checkClaude(home: string, config: DevstationConfig): SettingsChe
   const missing = Object.entries(claudeEnv(config))
     .filter(([k, v]) => env[k] !== v)
     .map(([k]) => k);
-  const conflicting = CLAUDE_CONFLICTING_ENV.filter((k) => k in env);
+  const conflicting = claudeRemovedEnv(config).filter((k) => k in env);
   const servers = isObj(state?.mcpServers) ? state.mcpServers : {};
   const mcpOk = isDeepStrictEqual(servers[MCP_SERVER_NAME], claudeMcpEntry(config));
   const problems = [

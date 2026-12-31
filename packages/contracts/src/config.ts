@@ -131,6 +131,17 @@ export const ConfigSchema = z
       })
       .prefault({}),
     /**
+     * What `devstation agents setup` writes. `log_user_prompts`: prompt text in the agents' telemetry
+     * (Claude Code `OTEL_LOG_USER_PROMPTS=1`, Codex `[otel] log_user_prompt = true`); off removes the
+     * Claude variable and writes `log_user_prompt = false`. Takes effect when setup runs again.
+     */
+    agents: z
+      .object({
+        log_user_prompts: z.boolean().default(true),
+      })
+      .strict()
+      .prefault({}),
+    /**
      * In-app toasts and macOS notification banners for new warnings. Off by default (owner
      * decision, a deviation from DESIGN.md): warnings always show on the overview.
      */

@@ -280,7 +280,7 @@ describe("timeline and raw paging", () => {
     for (let calls = 1; calls < 5_000; calls++) {
       const out = await rp.queries.get({ kind: "agent", id: s, view, ...(cursor === undefined ? {} : { cursor }) }, cap);
       expect(Buffer.byteLength(JSON.stringify(out))).toBeLessThanOrEqual(cap);
-      if (out.view === "summary") throw new Error("expected a page");
+      if (out.view === "summary" || out.view === "turns") throw new Error("expected a timeline or raw page");
       items.push(...(out.view === "timeline" ? out.entries : out.records));
       if (out.next_cursor === null) return { items, calls };
       cursor = out.next_cursor;
