@@ -12,6 +12,7 @@
  *   no cost attribute, so cost comes from `CODEX_PRICES`.
  */
 import { RESOURCE_ATTRS, type AgentTool, type NormalizedTokenRow, type TimelineEntry, type TokenTotals } from "@devstation/contracts";
+import { UNRECORDED, bashCommandClass, type BashClass } from "./bash-class.ts";
 import type { DecodedRecord } from "./decode.ts";
 import { roundCost } from "./totals.ts";
 
@@ -41,6 +42,12 @@ const CLAUDE = {
   toolInputBytes: "tool_input_size_bytes",
   toolResultBytes: "tool_result_size_bytes",
   skillTool: "Skill",
+  bashTool: "Bash",
+  /** In Bash `tool_parameters`: the whole command line, and just its program. */
+  fullCommand: "full_command",
+  bashCommand: "bash_command",
+  /** Set on records of a subagent's work. */
+  agentId: "agent_id",
   promptId: "prompt.id",
   querySource: "query_source",
   commandName: "command_name",
@@ -364,6 +371,17 @@ export function skillOf(tool: AgentTool, rec: DecodedRecord): string | null {
   return nonEmpty(toolParameters(rec)?.skill_name) ?? "(unknown)";
 }
 
+/**
+ * The command class of a Claude Bash call (`tool_parameters.full_command`, else `bash_command`;
+ * `(unrecorded)` without either); null for other calls. Only the class leaves here, never the text.
+ */
+export function bashClassOf(tool: AgentTool, rec: DecodedRecord): BashClass | null {
+  if (tool !== "claude-code" || str(rec, CLAUDE.toolName) !== CLAUDE.bashTool) return null;
+  const p = toolParameters(rec);
+  const command = nonEmpty(p?.[CLAUDE.fullCommand]) ?? nonEmpty(p?.[CLAUDE.bashCommand]);
+  return command === null ? UNRECORDED : bashCommandClass(command);
+}
+
 // ---------------------------------------------------------------- token rows
 
 /** The normalized token row of a model call record, or null for any other record. */
@@ -502,6 +520,10 @@ export interface Facts {
   /** Claude tool_result sizes. */
   inputBytes: number | null;
   resultBytes: number | null;
+  /** Claude Bash tool_decision / tool_result: the command's class. */
+  bashClass: BashClass | null;
+  /** Claude: the record is a subagent's (`agent_id`). */
+  fromSubagent: boolean;
 }
 
 const REJECTED_DECISIONS = new Set(["reject", "rejected", "deny", "denied", "abort"]);
@@ -545,6 +567,8 @@ export function factsOf(tool: AgentTool, rec: DecodedRecord): Facts {
     skill: null,
     inputBytes: null,
     resultBytes: null,
+    bashClass: null,
+    fromSubagent: claude && str(rec, CLAUDE.agentId) !== null,
   };
   if (rec.signal === "metrics") return f;
   if (rec.signal === "traces") {
@@ -574,12 +598,13 @@ export function factsOf(tool: AgentTool, rec: DecodedRecord): Facts {
     case "api_error":
       return { ...f, kind: "api_error" };
     case "tool_decision":
-      return { ...f, kind: "tool_decision", skill: skillOf(tool, rec), rejected: decision !== null && REJECTED_DECISIONS.has(decision.toLowerCase()) };
+      return { ...f, kind: "tool_decision", skill: skillOf(tool, rec), bashClass: bashClassOf(tool, rec), rejected: decision !== null && REJECTED_DECISIONS.has(decision.toLowerCase()) };
     case "tool_result":
       return {
         ...f,
         kind: "tool_result",
         skill: skillOf(tool, rec),
+        bashClass: bashClassOf(tool, rec),
         inputBytes: claude ? count(rec, CLAUDE.toolInputBytes) : null,
         resultBytes: claude ? count(rec, CLAUDE.toolResultBytes) : null,
         nested: !claude && (str(rec, CODEX.callId) ?? "").startsWith(CODEX.nestedCallPrefix),

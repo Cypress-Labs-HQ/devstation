@@ -1842,6 +1842,125 @@
                             ],
                             "additionalProperties": false
                           }
+                        },
+                        "bash_commands": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "class": {
+                                "type": "string"
+                              },
+                              "calls": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "failures": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "rejections": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "failure_rate": {
+                                "anyOf": [
+                                  {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "total_ms": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "share_of_bash_ms": {
+                                "anyOf": [
+                                  {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "p50_ms": {
+                                "anyOf": [
+                                  {
+                                    "type": "number",
+                                    "minimum": 0
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "p90_ms": {
+                                "anyOf": [
+                                  {
+                                    "type": "number",
+                                    "minimum": 0
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "max_ms": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "limit_hits": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "subagent_calls": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "mean_result_bytes": {
+                                "anyOf": [
+                                  {
+                                    "type": "number",
+                                    "minimum": 0
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "class",
+                              "calls",
+                              "failures",
+                              "rejections",
+                              "failure_rate",
+                              "total_ms",
+                              "share_of_bash_ms",
+                              "p50_ms",
+                              "p90_ms",
+                              "max_ms",
+                              "limit_hits",
+                              "subagent_calls",
+                              "mean_result_bytes"
+                            ],
+                            "additionalProperties": false
+                          }
                         }
                       },
                       "required": [
@@ -1852,7 +1971,8 @@
                         "latency",
                         "quality",
                         "tools",
-                        "skills"
+                        "skills",
+                        "bash_commands"
                       ],
                       "additionalProperties": false
                     },
@@ -2951,7 +3071,7 @@
     }
   },
   "agent_insights": {
-    "description": "Agent quality, latency and token efficiency over a time window, grouped by session, tool, day, worktree or repo: cost split main/subagent/side, cache hit rate and writes, time to first token, tool time and failures, rejections, retries, compactions, per-turn cost; per-tool and per-skill tables (calls, failure rate, rejections, total/p50/p90 time, mean input/result bytes) and subagent tokens by type. Set row_insights for each row's own insights.",
+    "description": "Agent quality, latency and token efficiency over a time window, grouped by session, tool, day, worktree or repo: cost split main/subagent/side, cache hit rate and writes, time to first token, tool time and failures, rejections, retries, compactions, per-turn cost; per-tool and per-skill tables (calls, failure rate, rejections, total/p50/p90 time, mean input/result bytes), Claude Bash time by command class (ci-watch, sleep-poll, full-gate, test-targeted, install, build, git-commit-push, ...: calls, failures, share of Bash time, p50/p90/max, calls that hit the Bash time limit, subagent calls; no command text) and subagent tokens by type. Set row_insights for each row's own insights.",
     "inputSchema": {
       "title": "agent_insights input",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4244,6 +4364,125 @@
                     ],
                     "additionalProperties": false
                   }
+                },
+                "bash_commands": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "class": {
+                        "type": "string"
+                      },
+                      "calls": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "failures": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "rejections": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "failure_rate": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "total_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "share_of_bash_ms": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "p50_ms": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "p90_ms": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "max_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "limit_hits": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "subagent_calls": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "mean_result_bytes": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "class",
+                      "calls",
+                      "failures",
+                      "rejections",
+                      "failure_rate",
+                      "total_ms",
+                      "share_of_bash_ms",
+                      "p50_ms",
+                      "p90_ms",
+                      "max_ms",
+                      "limit_hits",
+                      "subagent_calls",
+                      "mean_result_bytes"
+                    ],
+                    "additionalProperties": false
+                  }
                 }
               },
               "required": [
@@ -4254,7 +4493,8 @@
                 "latency",
                 "quality",
                 "tools",
-                "skills"
+                "skills",
+                "bash_commands"
               ],
               "additionalProperties": false
             }
@@ -5494,6 +5734,125 @@
                       ],
                       "additionalProperties": false
                     }
+                  },
+                  "bash_commands": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "class": {
+                          "type": "string"
+                        },
+                        "calls": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "failures": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "rejections": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "failure_rate": {
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 1
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "total_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "share_of_bash_ms": {
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "minimum": 0,
+                              "maximum": 1
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "p50_ms": {
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "p90_ms": {
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "max_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "limit_hits": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "subagent_calls": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "mean_result_bytes": {
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "class",
+                        "calls",
+                        "failures",
+                        "rejections",
+                        "failure_rate",
+                        "total_ms",
+                        "share_of_bash_ms",
+                        "p50_ms",
+                        "p90_ms",
+                        "max_ms",
+                        "limit_hits",
+                        "subagent_calls",
+                        "mean_result_bytes"
+                      ],
+                      "additionalProperties": false
+                    }
                   }
                 },
                 "required": [
@@ -5504,7 +5863,8 @@
                   "latency",
                   "quality",
                   "tools",
-                  "skills"
+                  "skills",
+                  "bash_commands"
                 ],
                 "additionalProperties": false
               }

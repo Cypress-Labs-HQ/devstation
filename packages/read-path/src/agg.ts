@@ -107,6 +107,7 @@ export function emptyAgg(): SessionAgg {
     time_ms: { api: 0, tool: 0, blocked_on_user: 0, interaction: 0, receive_wait: 0 },
     tools: {},
     skills: {},
+    bash: {},
   };
 }
 
@@ -134,13 +135,36 @@ function statIn(m: Record<string, ToolStat>, name: string | null): ToolStat {
   return t;
 }
 
+type BashStat = SessionAgg["bash"][string];
+
+function bashStat(a: SessionAgg, cls: string): BashStat {
+  let t = a.bash[cls];
+  if (t === undefined) {
+    t = { calls: 0, failures: 0, rejections: 0, ms: emptyHist(), sized_in: 0, input_bytes: 0, sized_out: 0, result_bytes: 0, limit_hits: 0, subagent_calls: 0 };
+    a.bash[cls] = t;
+  }
+  return t;
+}
+
+/** The Bash tool's timeouts (ms): the default, and limits agents commonly set. */
+export const BASH_LIMITS_MS = [120_000, 180_000, 300_000, 600_000] as const;
+const LIMIT_SLACK_MS = 1500;
+
+/** True when a Bash call ran into a time limit: its duration is within 1.5 s of one. */
+export function hitsBashLimit(durationMs: number): boolean {
+  return BASH_LIMITS_MS.some((l) => Math.abs(durationMs - l) <= LIMIT_SLACK_MS);
+}
+
 function toolStat(a: SessionAgg, name: string | null): ToolStat {
   return statIn(a.tools, name);
 }
 
-/** The tool's stat and, for a Skill call, the skill's. */
+/** The tool's stat and, for a Skill call, the skill's; for a Bash call, its command class's. */
 function statsOf(a: SessionAgg, f: Facts): ToolStat[] {
-  return f.skill === null ? [toolStat(a, f.toolName)] : [toolStat(a, f.toolName), statIn(a.skills, f.skill)];
+  const out = [toolStat(a, f.toolName)];
+  if (f.skill !== null) out.push(statIn(a.skills, f.skill));
+  if (f.bashClass !== null) out.push(bashStat(a, f.bashClass));
+  return out;
 }
 
 function mergeStat(p: ToolStat, v: ToolStat): void {
@@ -216,6 +240,11 @@ export function foldRecord(a: SessionAgg, f: Facts, row: NormalizedTokenRow | nu
           t.sized_out += 1;
           t.result_bytes += f.resultBytes;
         }
+      }
+      if (f.bashClass !== null) {
+        const b = bashStat(a, f.bashClass);
+        if (f.durationMs !== null && hitsBashLimit(f.durationMs)) b.limit_hits += 1;
+        if (f.fromSubagent) b.subagent_calls += 1;
       }
       if (f.durationMs !== null) a.time_ms.tool += ms(f.durationMs);
       if (!f.nested) a.tool_calls += 1;
@@ -298,6 +327,12 @@ export function mergeInto(t: SessionAgg, s: SessionAgg): void {
   for (const k of Object.keys(t.time_ms) as (keyof SessionAgg["time_ms"])[]) t.time_ms[k] += s.time_ms[k];
   for (const [k, v] of Object.entries(s.tools)) mergeStat(toolStat(t, k), v);
   for (const [k, v] of Object.entries(s.skills)) mergeStat(statIn(t.skills, k), v);
+  for (const [k, v] of Object.entries(s.bash)) {
+    const b = bashStat(t, k);
+    mergeStat(b, v);
+    b.limit_hits += v.limit_hits;
+    b.subagent_calls += v.subagent_calls;
+  }
 }
 
 export function mergeAll(aggs: Iterable<SessionAgg>): SessionAgg {
@@ -332,6 +367,7 @@ export function canonicalAgg(a: SessionAgg): SessionAgg {
     turn_ttft_ms: canonicalHist(a.turn_ttft_ms),
     tools: sortRec(a.tools, (t) => ({ ...t, ms: canonicalHist(t.ms) })),
     skills: sortRec(a.skills, (t) => ({ ...t, ms: canonicalHist(t.ms) })),
+    bash: sortRec(a.bash, (t) => ({ ...t, ms: canonicalHist(t.ms) })),
   };
 }
 
@@ -515,6 +551,29 @@ export function toolRows(m: Record<string, ToolStat>, max: number): Insights["to
     }));
 }
 
+/** Bash command classes, longest total time first, then most calls, then name. */
+export function bashRows(m: SessionAgg["bash"]): Insights["bash_commands"] {
+  const bashMs = Object.values(m).reduce((n, t) => n + t.ms.sum, 0);
+  return Object.entries(m)
+    .toSorted(byKey)
+    .toSorted((x, y) => y[1].ms.sum - x[1].ms.sum || y[1].calls - x[1].calls)
+    .map(([cls, t]) => ({
+      class: cls,
+      calls: t.calls,
+      failures: t.failures,
+      rejections: t.rejections,
+      failure_rate: ratio(t.failures, t.calls),
+      total_ms: t.ms.sum,
+      share_of_bash_ms: ratio(t.ms.sum, bashMs),
+      p50_ms: histQuantile(t.ms, 0.5),
+      p90_ms: histQuantile(t.ms, 0.9),
+      max_ms: t.ms.max,
+      limit_hits: t.limit_hits,
+      subagent_calls: t.subagent_calls,
+      mean_result_bytes: t.sized_out === 0 ? null : Math.round(t.result_bytes / t.sized_out),
+    }));
+}
+
 /** Subagent type of an `agent:*` query source: its last `:` segment (`agent:builtin:Explore` → `Explore`). */
 export function subagentType(source: string): string {
   return source.split(":").at(-1) ?? source;
@@ -588,6 +647,7 @@ export function toInsights(a: SessionAgg): Insights {
     },
     tools: toolRows(a.tools, TOOL_ROWS_MAX),
     skills: toolRows(a.skills, TOOL_ROWS_MAX),
+    bash_commands: bashRows(a.bash),
   };
 }
 

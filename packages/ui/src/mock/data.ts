@@ -10,6 +10,7 @@ import path from "node:path";
 import { MemoryStore } from "@devstation/store";
 import {
   CHECKPOINT_KEY,
+  INDEX_FORMAT_VERSION,
   BadRequestError,
   AgentPurgeInputSchema,
   ConfigPatchRequestSchema,
@@ -183,6 +184,7 @@ const NO_INSIGHTS: Insights = {
   },
   tools: [],
   skills: [],
+  bash_commands: [],
 };
 
 /** Tool or skill rows merged by name: calls, failures, rejections and time add. */
@@ -351,7 +353,7 @@ export async function createMock(opts: MockOptions = {}) {
   if (codexRow === undefined) throw new Error("spend example lacks a codex row");
   const codexKeys = await keysUnder("agent/codex/");
   const codexSummary: SessionSummary = {
-    schema_version: 3,
+    schema_version: INDEX_FORMAT_VERSION,
     tool: "codex",
     session_id: codexRow.session_id,
     service_name: "codex_exec",

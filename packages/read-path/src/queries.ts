@@ -175,6 +175,7 @@ function leanInsights(i: Insights): Insights {
     quality: { ...i.quality, tools: [] },
     tools: [],
     skills: [],
+    bash_commands: [],
   };
 }
 

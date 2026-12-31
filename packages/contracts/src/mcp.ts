@@ -169,6 +169,32 @@ export const ToolRowSchema = z.object({
 });
 export type ToolRow = z.infer<typeof ToolRowSchema>;
 
+/**
+ * Claude Bash calls of one command class over a window (classes by intent: ci-watch, sleep-poll, e2e,
+ * full-gate, test-targeted, install, build, lint-format, git-commit-push, git-sync, docker, http,
+ * script, read-search, other, `(unrecorded)` without a recorded command). No command text.
+ */
+export const BashCommandRowSchema = z.object({
+  class: z.string(),
+  calls: count,
+  failures: count,
+  rejections: count,
+  /** failures / calls; null without calls. */
+  failure_rate: rate,
+  total_ms: count,
+  /** total_ms / all Bash time in the window; null when that is 0. */
+  share_of_bash_ms: rate,
+  p50_ms: z.number().nonnegative().nullable(),
+  p90_ms: z.number().nonnegative().nullable(),
+  max_ms: count,
+  /** Calls within 1.5 s of a Bash timeout (120, 180, 300 or 600 s). */
+  limit_hits: count,
+  /** Calls a subagent made. */
+  subagent_calls: count,
+  mean_result_bytes: z.number().nonnegative().nullable(),
+});
+export type BashCommandRow = z.infer<typeof BashCommandRowSchema>;
+
 export const InsightsSchema = z.object({
   /**
    * Where tokens go. main: the main thread (`repl_main_thread`, Codex); subagent: `agent:*` query
@@ -228,6 +254,8 @@ export const InsightsSchema = z.object({
   tools: z.array(ToolRowSchema),
   /** Skills invoked through Claude's Skill tool, by total time (at most 25). Codex reports no skill use. */
   skills: z.array(ToolRowSchema),
+  /** Claude Bash calls by command class, longest total time first. Codex reports none. */
+  bash_commands: z.array(BashCommandRowSchema),
 });
 export type Insights = z.infer<typeof InsightsSchema>;
 
@@ -549,7 +577,7 @@ export const MCP_TOOLS = {
   },
   agent_insights: {
     description:
-      "Agent quality, latency and token efficiency over a time window, grouped by session, tool, day, worktree or repo: cost split main/subagent/side, cache hit rate and writes, time to first token, tool time and failures, rejections, retries, compactions, per-turn cost; per-tool and per-skill tables (calls, failure rate, rejections, total/p50/p90 time, mean input/result bytes) and subagent tokens by type. Set row_insights for each row's own insights.",
+      "Agent quality, latency and token efficiency over a time window, grouped by session, tool, day, worktree or repo: cost split main/subagent/side, cache hit rate and writes, time to first token, tool time and failures, rejections, retries, compactions, per-turn cost; per-tool and per-skill tables (calls, failure rate, rejections, total/p50/p90 time, mean input/result bytes), Claude Bash time by command class (ci-watch, sleep-poll, full-gate, test-targeted, install, build, git-commit-push, ...: calls, failures, share of Bash time, p50/p90/max, calls that hit the Bash time limit, subagent calls; no command text) and subagent tokens by type. Set row_insights for each row's own insights.",
     input: AgentInsightsInputSchema,
     output: AgentInsightsOutputSchema,
   },

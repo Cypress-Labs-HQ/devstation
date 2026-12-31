@@ -909,3 +909,29 @@ items either: the LaunchAgent was an owner step (spec gap 17).
 - Claude Code stamps user.email, user.id, user.account_uuid, user.account_id and organization.id on every record; Codex stamps user.email and user.account_id. `telemetry_search` and `telemetry_get` returned them, so they left the machine with MCP results.
 - `packages/read-path/src/redact.ts` drops those keys from agent records (attributes, resource and the raw OTLP record) in `Queries.load`, before any query, match or output. Search can no longer match on them. App records keep `user.id` (the app's own canonical-log field). The raw store and the index are unchanged.
 - Verified: `packages/read-path/test/redact.test.ts` (property over identity subsets; get raw/timeline/summary for a Claude and a Codex session and search results contain none of the keys or the fixture values; searching for the email by text or attribute finds nothing). Gates: lint, typecheck, 491/491 unit, 19/19 int, schemas.
+
+## agent_insights: Bash time by command class (2026-12-31, branch `feat/bash-command-breakdown`)
+
+Not live: the running daemon still runs `main`. **Going live needs an index rebuild**: `INDEX_FORMAT_VERSION` 3 → 4
+(spend rollups unchanged). As with 2 → 3, the new daemon logs once "the index is in an older format; run `devstation
+index rebuild`" and indexes nothing until then; reads of old objects answer 409 with that message. There is no
+automatic rebuild on start; run `devstation index rebuild` (POST `/api/index/rebuild`) once. Nothing was run live.
+
+- `agent_insights` (and every `Insights`: overall, row insights, telemetry_get summary) gains `bash_commands`: one row
+  per Claude Bash command class, longest total time first: `class, calls, failures, rejections, failure_rate,
+  total_ms, share_of_bash_ms, p50_ms, p90_ms, max_ms, limit_hits, subagent_calls, mean_result_bytes`. Same window and
+  filters (tool, repo, worktree, session) as the rest of insights; emptied with the other lists under tight caps.
+- Classifier `packages/read-path/src/bash-class.ts` `bashCommandClass` (pure): strips leading `cd`/`export`/`source`/
+  `nvm use` steps (`&&` or `;`), then the first matching class in priority order: ci-watch, sleep-poll (`sleep` ≥ 5 s,
+  until/while loops), e2e, full-gate, test-targeted (vitest), install, build, lint-format, git-commit-push, git-sync,
+  docker, http, script, read-search (first program cat/sed/grep/rg/ls/find/head/tail/wc), other; `(unrecorded)`
+  when the record has no `tool_parameters.full_command` / `bash_command` (OTEL_LOG_TOOL_DETAILS off).
+- Index: `SessionAgg.bash` per hour bucket, by class: the tool stat (calls, failures, rejections from
+  `tool_decision`, duration histogram = total/p50/p90/max, sizes) plus `limit_hits` (duration within 1.5 s of 120,
+  180, 300 or 600 s) and `subagent_calls` (records with `agent_id`). Only class names are stored, never command text.
+- Verified: `read-path/test/bash-class.test.ts` (examples per class; fast-check: result always a listed class, setup
+  prefixes never change it, deterministic), `read-path/test/bash-commands.test.ts` (example table; no command text in
+  insights or summary output; tool/session/window/group filters; fast-check over random calls and windows: rows equal
+  the records in the window, add up to the Bash tool row, and a rebuild gives the same; a format-3 index is outdated
+  until rebuilt). Gates: lint, typecheck, 518/518 unit, 19/19 int, schemas.
+- Not verified: classification quality on real commands (no live data was read).

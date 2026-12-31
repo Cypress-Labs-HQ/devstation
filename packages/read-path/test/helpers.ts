@@ -331,3 +331,25 @@ export function tableLocator(table: Record<string, Omit<SessionLocation, "source
     },
   };
 }
+
+/**
+ * A Claude Code Bash `tool_result` as OTEL_LOG_TOOL_DETAILS=1 sends it: `tool_parameters` is a JSON
+ * string with `bash_command` (the program) and `full_command`. `command: null` omits the parameters;
+ * `programOnly` sends `bash_command` without `full_command`; `agentId` marks a call from a subagent.
+ */
+export function bashResult(
+  session: string,
+  at: number,
+  o: { command: string | null; ms: number; ok?: boolean; outBytes?: number; agentId?: string; programOnly?: boolean; event?: "tool_result" | "tool_decision"; decision?: string },
+): SynthLog {
+  const program = o.command?.trim().split(/\s+/)[0] ?? "";
+  const params = o.command === null ? null : o.programOnly === true ? { bash_command: program } : { bash_command: program, full_command: o.command, description: "synthetic" };
+  const event = o.event ?? "tool_result";
+  return claudeEvent(session, at, event, {
+    tool_name: "Bash",
+    ...(event === "tool_result" ? { success: o.ok === false ? "false" : "true", duration_ms: o.ms } : { decision: o.decision ?? "accept", source: "config" }),
+    ...(o.outBytes === undefined ? {} : { tool_result_size_bytes: o.outBytes }),
+    ...(params === null ? {} : { tool_parameters: JSON.stringify(params) }),
+    ...(o.agentId === undefined ? {} : { agent_id: o.agentId }),
+  });
+}

@@ -69,8 +69,9 @@ export function zeroTotals(): TokenTotals {
 /**
  * Index format version. A store indexed by an older format must be rebuilt (`devstation index rebuild`).
  * 3: session location (`SessionDetail.location`, effective repo/worktree/branch on summaries and rollups).
+ * 4: Claude Bash calls by command class (`SessionAgg.bash`).
  */
-export const INDEX_FORMAT_VERSION = 3;
+export const INDEX_FORMAT_VERSION = 4;
 
 /** Where a session's location came from: the `devstation.*` OTel tags, or the agent's own session log. */
 export const LocationSourceSchema = z.enum(["otel", "claude-code-log", "codex-log"]);
@@ -134,6 +135,12 @@ export const ToolStatSchema = z.object({
   sized_out: count,
   result_bytes: count,
 });
+/**
+ * Claude Bash calls of one command class (read-path bash-class.ts; no command text is kept). Over a
+ * tool stat: `limit_hits` = calls whose duration is within 1.5 s of a Bash timeout (120, 180, 300 or
+ * 600 s); `subagent_calls` = calls a subagent made (records with `agent_id`).
+ */
+export const BashStatSchema = ToolStatSchema.extend({ limit_hits: count, subagent_calls: count });
 export const SubagentStatSchema = z.object({ count, total_tokens: count, tool_uses: count, duration_ms: count });
 
 /**
@@ -178,6 +185,8 @@ export const SessionAggSchema = z.object({
   tools: z.record(z.string(), ToolStatSchema),
   /** Claude Skill tool calls by `tool_parameters.skill_name` (`(unknown)` without details). */
   skills: z.record(z.string(), ToolStatSchema),
+  /** Claude Bash calls by command class (`full_command`, else `bash_command`; `(unrecorded)` without either). */
+  bash: z.record(z.string(), BashStatSchema),
 });
 export type SessionAgg = z.infer<typeof SessionAggSchema>;
 

@@ -180,7 +180,24 @@
         "mean_result_bytes": 18
       }
     ],
-    "skills": []
+    "skills": [],
+    "bash_commands": [
+      {
+        "class": "other",
+        "calls": 1,
+        "failures": 0,
+        "rejections": 0,
+        "failure_rate": 0,
+        "total_ms": 884,
+        "share_of_bash_ms": 1,
+        "p50_ms": 884,
+        "p90_ms": 884,
+        "max_ms": 884,
+        "limit_hits": 0,
+        "subagent_calls": 0,
+        "mean_result_bytes": 18
+      }
+    ]
   },
   "turns": {
     "count": 1,
