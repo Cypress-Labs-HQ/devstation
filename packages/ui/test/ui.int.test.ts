@@ -194,7 +194,7 @@ describe("M6 in Chrome", () => {
       const u = new URL(page.url());
       return u.pathname + u.search;
     };
-    expect(await page.locator('[data-panel="storage"] [data-bytes]').count()).toBe(1);
+    expect(await page.locator('[data-panel="storage"] [data-bytes]').count()).toBe(2); // total + written in the window
     await page.selectOption("[data-tool-select]", "codex");
     await page.waitForSelector('[data-cache="codex"]');
     expect(url()).toBe(`${UI_PATHS.sessions}?tool=codex`);
@@ -251,6 +251,10 @@ describe("M6 in Chrome", () => {
     await page.waitForSelector('[data-panel="storage"]');
     const figure = async (name: string): Promise<number> => Number(await page.getAttribute(`[data-panel="storage"] [data-figure="${name}"]`, "data-bytes"));
     expect(await figure("agent")).toBe(await sum("agent/"));
+    const inWindow = await figure("agent:window");
+    expect(inWindow).toBeGreaterThan(0);
+    expect(inWindow).toBeLessThanOrEqual(await figure("agent"));
+    expect(await page.textContent("[data-agent-storage-window]")).toContain("written in the last 30 days");
     await page.click("[data-sessions-list] > summary");
     const before = (await server.mock.store.list("agent/")).length;
 

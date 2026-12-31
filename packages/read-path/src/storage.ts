@@ -63,6 +63,12 @@ function sorted<T>(r: Record<string, T>): Record<string, T> {
   return Object.fromEntries(Object.entries(r).toSorted(([x], [y]) => (x < y ? -1 : 1)));
 }
 
+/** `YYYY/MM/DD/HH` → `YYYY-MM-DDTHH:00:00.000Z`. */
+function hourStart(hour: string): string {
+  const [y, mo, d, h] = hour.split("/");
+  return `${y}-${mo}-${d}T${h}:00:00.000Z`;
+}
+
 /** `YYYY/MM/DD/HH` → `YYYY-MM-DD`. */
 function hourDay(hour: string | null): string | null {
   return hour === null ? null : hour.slice(0, 10).replaceAll("/", "-");
@@ -154,6 +160,7 @@ export class StorageAccountant {
     const now = this.deps.clock.now();
     const byTool: Record<string, ToolSize> = {};
     const byWorktree: Record<string, Size> = {};
+    const byHour: Record<string, number> = {};
     for (const [p, hours] of state.prefixes) {
       const size = sumSizes(hours.values());
       const [top, a, signal] = p.split("/");
@@ -162,6 +169,7 @@ export class StorageAccountant {
         byWorktree[name] = sumSizes([byWorktree[name] ?? { bytes: 0, objects: 0 }, size]);
         continue;
       }
+      for (const [h, x] of hours) byHour[h] = (byHour[h] ?? 0) + x.bytes;
       const t = byTool[name] ?? { bytes: 0, objects: 0, by_signal: {}, oldest_hour: null };
       const sig = signal ?? "";
       const oldest = [...hours.keys()].toSorted()[0] ?? null;
@@ -179,6 +187,7 @@ export class StorageAccountant {
       agent: {
         ...sumSizes(Object.values(byTool)),
         by_tool: sorted(Object.fromEntries(Object.entries(byTool).map(([k, t]) => [k, { ...t, by_signal: sorted(t.by_signal) }]))),
+        by_hour: sorted(byHour),
       },
       app: { ...sumSizes(Object.values(byWorktree)), by_worktree: sorted(byWorktree) },
       index: state.index,
@@ -220,7 +229,7 @@ export class StorageAccountant {
     }
     const latest = snaps.at(-1);
     if (latest === undefined) {
-      return { taken_at: null, total_bytes: 0, agent: { bytes: 0, objects: 0, by_tool: [], oldest_day: null, growth_bytes_per_day: null }, app: { bytes: 0, objects: 0, by_worktree: [] }, index: { bytes: 0, objects: 0 }, trend: [], warnings: [] };
+      return { taken_at: null, total_bytes: 0, agent: { bytes: 0, objects: 0, by_tool: [], oldest_day: null, growth_bytes_per_day: null, by_hour: [] }, app: { bytes: 0, objects: 0, by_worktree: [] }, index: { bytes: 0, objects: 0 }, trend: [], warnings: [] };
     }
     const total = latest.agent.bytes + latest.app.bytes + latest.index.bytes + latest.other.bytes;
     const first = snaps[0] ?? latest;
@@ -256,6 +265,9 @@ export class StorageAccountant {
           .toSorted((a, b) => b.bytes - a.bytes || (a.tool < b.tool ? -1 : 1)),
         oldest_day: hourDay(oldestHours.toSorted()[0] ?? null),
         growth_bytes_per_day: growth(first.agent.bytes, latest.agent.bytes),
+        by_hour: Object.entries(latest.agent.by_hour ?? {})
+          .toSorted(([x], [y]) => (x < y ? -1 : 1))
+          .map(([hour, bytes]) => ({ hour: hourStart(hour), bytes })),
       },
       app: {
         bytes: latest.app.bytes,

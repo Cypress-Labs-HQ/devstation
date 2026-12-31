@@ -20,7 +20,7 @@ import type {
 import { AGENT_TOOLS, SETTING_FIELDS, SETTING_GROUPS, SETTING_PATHS, UI_PATHS, getPath, type SettingPath } from "@devstation/contracts";
 import { formatAge, formatBytes, formatCount, formatDuration, formatTime, formatUsd } from "./format.ts";
 import { html, raw, type Html } from "./html.ts";
-import { NAV, SESSION_WINDOW_DAYS, sessionsPath, type SessionDays, type UiRoute } from "./routes.ts";
+import { NAV, SESSION_WINDOW_DAYS, WINDOW_TEXT, sessionsPath, type SessionDays, type UiRoute } from "./routes.ts";
 import { renderDashboard, TOOL_LABELS } from "./dashboard.ts";
 import { areasTable, renderAgentStorage } from "./storage-view.ts";
 import { type ScreenData, type SettingsDraft, type SystemInfo } from "./screens.ts";
@@ -225,8 +225,6 @@ function checkbox(attrs: Html, checked: boolean, label: string): Html {
  * The agent dropdown and the repo multiselect (a disclosure holding one checkbox per repo; "All"
  * clears the selection). The client navigates to the new URL on change.
  */
-/** "24 hours", "7 days", …, "year": the window as the window selector says it. */
-const WINDOW_TEXT: Record<SessionDays, string> = { 1: "24 hours", 7: "7 days", 30: "30 days", 90: "90 days", 365: "year" };
 
 function sessionFilters(repos: readonly string[], selected: readonly string[], tool: AgentTool | null, days: SessionDays): Html {
   const options = [...new Set([...repos, ...selected])].toSorted();
@@ -377,7 +375,7 @@ export function renderScreen(d: ScreenData, now: Date, notice: string | null = n
         ${sessionFilters(d.repos, d.selected, d.tool, d.days)}
         ${note}
         ${renderDashboard(d.insights, d.tool)}
-        ${renderAgentStorage(d.storage, d.purge)}
+        ${renderAgentStorage(d.storage, d.purge, d.days, now)}
         <details class="panel sessions-list" data-sessions-list data-keep-open="sessions"><summary>Show sessions (${d.items.length})</summary>${sessionsTable(d.items, now)}</details>`;
     case "session": {
       const s = d.summary;

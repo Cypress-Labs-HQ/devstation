@@ -136,7 +136,7 @@ const min = (n: number): number => n * 60_000;
 const EMPTY_STORAGE: StoragePanel = {
   taken_at: null,
   total_bytes: 0,
-  agent: { bytes: 0, objects: 0, by_tool: [], oldest_day: null, growth_bytes_per_day: null },
+  agent: { bytes: 0, objects: 0, by_tool: [], oldest_day: null, growth_bytes_per_day: null, by_hour: [] },
   app: { bytes: 0, objects: 0, by_worktree: [] },
   index: { bytes: 0, objects: 0 },
   trend: [],

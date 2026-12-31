@@ -7,6 +7,7 @@ import { parseUiPath } from "../src/routes.ts";
 import { EMPTY_DRAFT, draftSet, loadScreen, POLL_MS, purgeInput, refreshDue, SESSIONS_REFRESH_MS, runPurge, runWorktreeAction, saveSettings, type ScreenData } from "../src/screens.ts";
 import { renderDashboard } from "../src/dashboard.ts";
 import { renderBanner, renderScreen, renderToasts } from "../src/views.ts";
+import { agentBytesSince } from "../src/storage-view.ts";
 
 const NOW = new Date(EXAMPLE_NOW);
 
@@ -272,17 +273,20 @@ describe("screens on mock data (logic level)", () => {
     expect(allOut).toContain("A tool name both agents report (an MCP tool, say) is one row.");
   });
 
-  it("Coding Sessions shows one top-line agent storage figure, unfiltered, with its as-of time, and the purge form", async () => {
+  it("Coding Sessions shows the agent storage total and what was written in the window (repo and agent filters do not apply), its as-of time, and the purge form", async () => {
     const mock = await createMock({ now: NOW });
     const api = inProcess(mock);
     const st = await api.call("storage");
-    for (const q of ["", "?tool=codex&repo=fixture"]) {
+    expect(st.agent.by_hour.length).toBeGreaterThan(0);
+    for (const [q, days] of [["", 30], ["?tool=codex&repo=fixture", 30], ["?days=1", 1]] as const) {
       const d = await loadScreen(api, parseUiPath(`${UI_PATHS.sessions}${q}`), NOW);
       if (d.screen !== "sessions") throw new Error("expected sessions");
       const out = renderScreen(d, NOW).value;
       const panel = out.slice(out.indexOf('data-panel="storage"'), out.indexOf("data-sessions-list"));
-      expect(attr(panel, "data-bytes"), q).toEqual([String(st.agent.bytes)]);
+      const inWindow = agentBytesSince(st, NOW.getTime() - days * 86_400_000);
+      expect(attr(panel, "data-bytes"), q).toEqual([String(st.agent.bytes), String(inWindow)]);
       expect(panel).toContain(`data-figure="agent" data-bytes="${st.agent.bytes}"`);
+      expect(panel).toContain(`written in the last ${days === 1 ? "24 hours" : "30 days"}`);
       expect(panel).toContain(st.taken_at === null ? "Not accounted yet." : "As of ");
       expect(panel).not.toContain("data-storage-tool");
       expect(panel).not.toContain("<table");

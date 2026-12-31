@@ -93,6 +93,7 @@ const storage: StoragePanel = {
     by_tool: [{ tool: "codex", bytes: 100, objects: 2, by_signal: [{ signal: "logs", bytes: 100, objects: 2 }], oldest_day: null, growth_bytes_per_day: null }],
     oldest_day: null,
     growth_bytes_per_day: null,
+    by_hour: [],
   },
   app: {
     bytes: 150,

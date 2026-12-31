@@ -59,6 +59,18 @@ function oldestDay(objects: readonly SizedObject[], prefix: string): string | nu
   return days.toSorted()[0] ?? null;
 }
 
+/** Agent bytes per `agent/<tool>/<signal>/YYYY/MM/DD/HH/` partition, oldest first. */
+function agentByHour(objects: readonly SizedObject[]): StoragePanel["agent"]["by_hour"] {
+  const out = new Map<string, number>();
+  for (const o of objects) {
+    const m = /^agent\/[^/]+\/[^/]+\/(\d{4})\/(\d{2})\/(\d{2})\/(\d{2})\//.exec(o.key);
+    if (m === null) continue;
+    const hour = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:00:00.000Z`;
+    out.set(hour, (out.get(hour) ?? 0) + o.size);
+  }
+  return [...out].toSorted(([a], [b]) => (a < b ? -1 : 1)).map(([hour, bytes]) => ({ hour, bytes }));
+}
+
 export function storagePanelFromObjects(objects: readonly SizedObject[], opts: StorageOptions): StoragePanel {
   const agent = total(objects, "agent/");
   const app = total(objects, "app/");
@@ -98,7 +110,7 @@ export function storagePanelFromObjects(objects: readonly SizedObject[], opts: S
   return {
     taken_at: opts.takenAt,
     total_bytes: all.bytes,
-    agent: { ...agent, by_tool: byTool, oldest_day: oldestDay(objects, "agent/"), growth_bytes_per_day: growthPerDay(trend) },
+    agent: { ...agent, by_tool: byTool, oldest_day: oldestDay(objects, "agent/"), growth_bytes_per_day: growthPerDay(trend), by_hour: agentByHour(objects) },
     app: { ...app, by_worktree: byWorktree },
     index,
     trend,

@@ -8,6 +8,8 @@ import { AgentToolSchema, LEGACY_UI_PATHS, UI_PATHS, matchPath, type AgentTool }
 export const SESSION_WINDOW_DAYS = [1, 7, 30, 90, 365] as const;
 export type SessionDays = (typeof SESSION_WINDOW_DAYS)[number];
 export const DEFAULT_SESSION_DAYS: SessionDays = 30;
+/** "24 hours", "7 days", …, "year": the window as the window selector says it. */
+export const WINDOW_TEXT: Record<SessionDays, string> = { 1: "24 hours", 7: "7 days", 30: "30 days", 90: "90 days", 365: "year" };
 
 function sessionDaysOf(v: string | null): SessionDays | null {
   return SESSION_WINDOW_DAYS.find((d) => String(d) === v) ?? null;

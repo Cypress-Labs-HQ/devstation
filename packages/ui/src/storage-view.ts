@@ -1,12 +1,22 @@
 /**
- * Agent telemetry storage and the one-off purge on the Coding Sessions screen. The one figure, total
- * agent telemetry stored, comes from the storage accounting (GET /api/storage) and ignores the
- * screen's filters; the purge previews first (POST
+ * Agent telemetry storage and the one-off purge on the Coding Sessions screen. The figures, total
+ * agent telemetry stored and how much of it was written in the selected window, come from the
+ * storage accounting (GET /api/storage); the repo and agent filters do not apply. The purge
+ * previews first (POST
  * /api/telemetry/purge/preview), then deletes only on an explicit confirm.
  */
 import type { AgentPurgePreview, StoragePanel } from "@devstation/contracts";
 import { formatBytes, formatCount, formatTime } from "./format.ts";
 import { html, type Html } from "./html.ts";
+import { WINDOW_TEXT, type SessionDays } from "./routes.ts";
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+
+/** Agent bytes in the hour partitions that overlap [from, …): what the collector wrote since `from`, to the hour. */
+export function agentBytesSince(s: StoragePanel, from: number): number {
+  return s.agent.by_hour.reduce((n, x) => (Date.parse(x.hour) + HOUR_MS > from ? n + x.bytes : n), 0);
+}
 
 /** The purge form's state: what was typed, the preview awaiting confirmation, a validation error. */
 export interface PurgeState {
@@ -52,9 +62,13 @@ function purgeConfirm(v: AgentPurgePreview): Html {
   </div>`;
 }
 
-export function renderAgentStorage(s: StoragePanel, purge: PurgeState): Html {
+export function renderAgentStorage(s: StoragePanel, purge: PurgeState, days: SessionDays, now: Date): Html {
+  const inWindow =
+    s.agent.by_hour.length === 0
+      ? null
+      : html`<div class="muted" data-agent-storage-window>${size(agentBytesSince(s, now.getTime() - days * DAY_MS), "agent:window")} written in the last ${WINDOW_TEXT[days]}.</div>`;
   return html`<section class="panel" data-panel="storage"><h2>Agent telemetry storage</h2>
-    <div class="stat" data-agent-storage><div class="stat-value">${size(s.agent.bytes, "agent")}</div><div class="muted">${s.taken_at === null ? "Not accounted yet." : `As of ${formatTime(s.taken_at)}.`} All agent telemetry in the bucket, whatever the filters above.</div></div>
+    <div class="stat" data-agent-storage><div class="stat-value">${size(s.agent.bytes, "agent")}</div>${inWindow}<div class="muted">${s.taken_at === null ? "Not accounted yet." : `As of ${formatTime(s.taken_at)}.`} All agent telemetry stored, all repos and agents.</div></div>
     <h3>Delete old agent telemetry</h3>
     <p class="muted">One-off; retention settings stay as they are. Preview first, then confirm.</p>
     ${purgeForm(purge)}

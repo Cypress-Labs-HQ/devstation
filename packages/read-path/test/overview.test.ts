@@ -97,6 +97,29 @@ describe("storage accounting", () => {
     expect(later.agent.by_tool.find((t) => t.tool === "codex")?.growth_bytes_per_day).toBe(0);
   });
 
+  it("property: agent bytes per hour sum to the agent total and, from any hour on, to the raw bytes of those hours", async () => {
+    const hourArb = fc.integer({ min: 0, max: 72 });
+    await fc.assert(
+      fc.property(fc.array(fc.record({ h: hourArb, tool: fc.constantFrom("claude-code", "codex"), size: fc.integer({ min: 1, max: 500 }) }), { maxLength: 12 }), hourArb, async (objs, cut) => {
+        const clock = new FixedClock("2026-12-21T04:30:00Z");
+        const store = memStore(clock);
+        const base = Date.parse("2026-12-18T00:00:00Z");
+        const hourKey = (h: number): string => new Date(base + h * 3_600_000).toISOString().slice(0, 13).replace(/[-T]/g, "/");
+        for (const [i, o] of objs.entries()) await store.put(`agent/${o.tool}/logs/${hourKey(o.h)}/o${i}.json.gz`, "x".repeat(o.size));
+        const rp = createReadPathModule(makeDeps(store, clock));
+        // Incremental after full: the hours kept from the full listing still count.
+        await rp.accountStorage({ full: true });
+        const panel = StoragePanelSchema.parse(await rp.accountStorage({ full: false }));
+        expect(panel.agent.by_hour.reduce((n, x) => n + x.bytes, 0)).toBe(panel.agent.bytes);
+        expect(panel.agent.by_hour.map((x) => x.hour)).toEqual(panel.agent.by_hour.map((x) => x.hour).toSorted());
+        const from = base + cut * 3_600_000;
+        const want = objs.filter((o) => o.h >= cut).reduce((n, o) => n + o.size, 0);
+        expect(panel.agent.by_hour.filter((x) => Date.parse(x.hour) >= from).reduce((n, x) => n + x.bytes, 0)).toBe(want);
+      }),
+      { numRuns: 30 },
+    );
+  });
+
   it("warns when the bucket exceeds the configured size", async () => {
     const clock = new FixedClock("2026-12-18T04:30:00Z");
     const store = memStore(clock);

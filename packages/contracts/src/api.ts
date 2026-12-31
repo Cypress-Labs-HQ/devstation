@@ -122,6 +122,11 @@ export const StoragePanelSchema = z.object({
      * (retention and purges count); null with fewer than two snapshot days.
      */
     growth_bytes_per_day: z.number().nullable(),
+    /**
+     * Agent bytes stored per hour partition (the hour the collector wrote them), oldest first, all
+     * tools; `hour` is the partition's start. Empty when the latest snapshot predates the field.
+     */
+    by_hour: z.array(z.object({ hour: isoTime, bytes: z.number().int().nonnegative() })),
   }),
   /** by_worktree is sorted largest first; `_unassigned` is its own row. */
   app: SizeRow.extend({

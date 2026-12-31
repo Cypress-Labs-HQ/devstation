@@ -336,6 +336,8 @@ export const StorageSnapshotSchema = z.object({
         oldest_hour: z.string().nullable().optional(),
       }),
     ),
+    /** Agent bytes per hour partition `YYYY/MM/DD/HH`, all tools (absent in older snapshots). */
+    by_hour: z.record(z.string(), z.number().int().nonnegative()).optional(),
   }),
   app: SizeSchema.extend({ by_worktree: z.record(z.string(), SizeSchema) }),
   index: SizeSchema,
