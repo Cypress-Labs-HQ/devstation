@@ -25,7 +25,6 @@ import {
   agentSignalPrefix,
   appServicePrefix,
   appWorktreePrefix,
-  dayPartition,
   hourPartition,
   parseRawKey,
   sanitizeSegment,
@@ -78,7 +77,7 @@ import {
 import { decodeCursor, encodeCursor, firstFitting, fitHead, fitPage, fitPrefix, jsonBytes, shrinkStrings, truncate } from "./cap.ts";
 import { decodeObject, strAttr, type DecodedRecord } from "./decode.ts";
 import { daysBetween, lifetimeAgg, sessionKeyOf } from "./index-core.ts";
-import { loadSessionMap } from "./indexer.ts";
+import { loadSessionMap, sessionKeyFromSummaryKey } from "./indexer.ts";
 import { classify, eventNameOf, sessionIdOf, tokenRow } from "./normalize.ts";
 import { RecordCache, decodePosCursor, encodePosCursor, recordsAfter, windowHours, type SessionRecord } from "./session-read.ts";
 import { discoverSignalPrefixes, getIndexJson, hourStartMs } from "./store-json.ts";
@@ -87,8 +86,6 @@ import { z } from "zod";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
-/** Sessions that started up to this long before a window are still considered. */
-export const SESSION_LOOKBACK_DAYS = 7;
 /** `telemetry_search`: objects read per call at most. */
 export const SEARCH_MAX_OBJECTS = 2_000;
 /** Records gathered per timeline / raw page before fitting the cap. */
@@ -184,6 +181,8 @@ export class Queries {
   private readonly deps: QueryDeps;
   private sessionMap: Map<string, string> | null = null;
   private readonly cache = new RecordCache(RECORD_CACHE_OBJECTS);
+  /** Session summaries by key, with the listing's `lastModified:size` they were read at. */
+  private readonly summaryCache = new Map<string, { stamp: string; summary: SessionSummary | null }>();
 
   constructor(deps: QueryDeps) {
     this.deps = deps;
@@ -273,20 +272,30 @@ export class Queries {
     return d;
   }
 
-  /** Session summaries whose time span overlaps the window (sessions starting up to SESSION_LOOKBACK_DAYS before it). */
+  /**
+   * Session summaries whose time span overlaps the window. A summary is filed under its start day,
+   * and a resumed session keeps its id, so a session can start any number of days before the
+   * window: every summary is listed, and each is read again only when its object changes.
+   */
   private async summariesOverlapping(w: Window, tools: readonly AgentTool[]): Promise<Located[]> {
     const out: Located[] = [];
-    for (const day of daysBetween(new Date(w.from - SESSION_LOOKBACK_DAYS * DAY), new Date(w.to))) {
-      for (const tool of tools) {
-        const prefix = `${INDEX_AGENT_PREFIX}${dayPartition(new Date(`${day}T00:00:00Z`))}/${tool}/`;
-        for (const o of await this.deps.store.list(prefix)) {
-          const s = await getIndexJson(this.deps.store, o.key, SessionSummarySchema, INDEX_FORMAT_VERSION);
-          if (s === null) continue;
-          if (Date.parse(s.started_at) > w.to || Date.parse(s.last_seen_at) < w.from) continue;
-          out.push({ key: o.key, summary: s });
-        }
+    const listed = new Set<string>();
+    for (const o of await this.deps.store.list(INDEX_AGENT_PREFIX)) {
+      listed.add(o.key);
+      const tool = sessionKeyFromSummaryKey(o.key)?.split("/")[0];
+      if (tool === undefined || !tools.some((t) => t === tool)) continue;
+      const stamp = `${o.lastModified.getTime()}:${o.size}`;
+      let hit = this.summaryCache.get(o.key);
+      if (hit?.stamp !== stamp) {
+        hit = { stamp, summary: await getIndexJson(this.deps.store, o.key, SessionSummarySchema, INDEX_FORMAT_VERSION) };
+        this.summaryCache.set(o.key, hit);
       }
+      const s = hit.summary;
+      if (s === null) continue;
+      if (Date.parse(s.started_at) > w.to || Date.parse(s.last_seen_at) < w.from) continue;
+      out.push({ key: o.key, summary: s });
     }
+    for (const k of this.summaryCache.keys()) if (!listed.has(k)) this.summaryCache.delete(k);
     return out;
   }
 

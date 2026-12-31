@@ -891,3 +891,9 @@ items either: the LaunchAgent was an owner step (spec gap 17).
   (fast-check over screens × visibility × age).
 - Not covered: a doctor check for "Docker starts at login" (`brew services` under a temp HOME reads the temp
   LaunchAgents dir, so the int test's "doctor passes" would need a stub; left out).
+
+## Resumed sessions missing from short windows (2026-12-30)
+
+- Symptom: Claude Code telemetry looked absent for the last day although the raw store and index were current. `telemetry_list` / `agent_insights` (and the UI) found session summaries only under start days up to 7 days before the window (`SESSION_LOOKBACK_DAYS`). `claude --resume <id>` keeps the session id and start time, so long-running resumed sessions (started 12-18, 12-21, 12-22, active on 12-30) fell out of any window starting after their start day + 7.
+- Fix: `summariesOverlapping` lists every summary under `index/agent/` and filters by overlap. Each summary is re-read only when its listing `lastModified:size` changes (in-memory cache, pruned to the listing); the lookback constant is gone.
+- Verified: `packages/read-path/test/long-sessions.test.ts` (property over start 0–120 days before a 1-day window; window-before-start; cache sees the next index pass). Gates: lint, typecheck, 484/484 unit, 19/19 int, schemas.
