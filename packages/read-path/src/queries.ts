@@ -78,6 +78,7 @@ import { decodeCursor, encodeCursor, firstFitting, fitHead, fitPage, fitPrefix, 
 import { decodeObject, strAttr, type DecodedRecord } from "./decode.ts";
 import { daysBetween, lifetimeAgg, sessionKeyOf } from "./index-core.ts";
 import { loadSessionMap, sessionKeyFromSummaryKey } from "./indexer.ts";
+import { redactIdentity } from "./redact.ts";
 import { classify, eventNameOf, sessionIdOf, tokenRow } from "./normalize.ts";
 import { RecordCache, decodePosCursor, encodePosCursor, recordsAfter, windowHours, type SessionRecord } from "./session-read.ts";
 import { discoverSignalPrefixes, getIndexJson, hourStartMs } from "./store-json.ts";
@@ -205,7 +206,8 @@ export class Queries {
     const bytes = await this.deps.store.get(key);
     if (bytes === null) return null;
     try {
-      return { key, parsed, records: decodeObject(bytes).records };
+      const records = decodeObject(bytes).records;
+      return { key, parsed, records: parsed.kind === "agent" ? records.map(redactIdentity) : records };
     } catch (err) {
       this.deps.log.warn("read path: skipping unreadable object", { key, error: String(err) });
       return null;
