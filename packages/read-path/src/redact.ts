@@ -4,9 +4,10 @@
  * leave the machine, so agent records lose them on load, before any query, match or output.
  * App records are untouched: their `user.id` is the app's own domain data (canonical lines).
  */
+import { AGENT_IDENTITY_ATTRS } from "@devstation/contracts";
 import type { DecodedRecord } from "./decode.ts";
 
-export const AGENT_IDENTITY_ATTRS: readonly string[] = ["user.email", "user.id", "user.account_uuid", "user.account_id", "organization.id"];
+export { AGENT_IDENTITY_ATTRS };
 
 const IDENTITY = new Set(AGENT_IDENTITY_ATTRS);
 

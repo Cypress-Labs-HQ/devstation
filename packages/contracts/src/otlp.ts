@@ -9,6 +9,12 @@
  */
 import { z } from "zod";
 
+/**
+ * The signed-in account Claude Code and Codex stamp on every record. The read path drops them on load
+ * (`read-path/src/redact.ts`) and the ClickHouse branch before insert (`ingest/src/ch-rows.ts`).
+ */
+export const AGENT_IDENTITY_ATTRS: readonly string[] = ["user.email", "user.id", "user.account_uuid", "user.account_id", "organization.id"];
+
 export interface AnyValue {
   stringValue?: string;
   boolValue?: boolean;

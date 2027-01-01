@@ -209,4 +209,6 @@ export const STATE_FILES = {
   collectorQueue: "data/collector-queue",
   /** ClickHouse user passwords (0600), generated when ClickHouse is first enabled. */
   clickhouseSecrets: "clickhouse.json",
+  /** Progress of an interrupted `devstation clickhouse rebuild`, for its resume; removed when a run finishes. */
+  clickhouseRebuild: "clickhouse-rebuild.json",
 } as const;

@@ -5,6 +5,14 @@
  * no-op, an edited applied migration is refused, and a database newer than the code is refused
  * (no downgrade). ClickHouse DDL is not transactional: every statement is written to be safe to
  * re-run (`IF NOT EXISTS`), and a migration is recorded only after all its statements succeed.
+ *
+ * A file's first line may be `-- apply: alter` (the default) or `-- apply: rebuild`. In a rebuild
+ * migration, a `CREATE TABLE IF NOT EXISTS db.t` whose table exists replaces it (an engine or ORDER BY
+ * change, which ALTER cannot make): create `db.t__rebuild` from the statement, copy the inserted
+ * (non-MATERIALIZED) columns both tables have, `EXCHANGE TABLES`, drop the old table. `db.t` holds all
+ * rows at every step, so a run stopped anywhere re-runs cleanly (the copy is simply made again).
+ * Rows inserted into `db.t` between the copy and the exchange are not carried over: with a live
+ * writer (M3 on), replay that window from the archive afterwards (`devstation clickhouse rebuild --from`).
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -15,9 +23,13 @@ import { CLICKHOUSE, ChError, type ChClient } from "./clickhouse.ts";
 export const MIGRATIONS_DIR = path.join(import.meta.dirname, "..", "clickhouse", "migrations");
 export const MIGRATIONS_TABLE = `${CLICKHOUSE.database}.schema_migrations`;
 
+export type ApplyMode = "alter" | "rebuild";
+
 export interface Migration {
   version: number;
   name: string;
+  /** From the file's `-- apply:` header; see the module comment. */
+  apply: ApplyMode;
   /** The file's text; the checksum covers all of it. */
   sql: string;
   checksum: string;
@@ -85,6 +97,15 @@ export function splitStatements(sql: string): string[] {
 }
 
 const FILE = /^(\d{3})_([a-z0-9_]+)\.sql$/;
+const APPLY = /^-- apply: (\S+)\s*$/;
+
+/** The `-- apply:` header of a migration's first line; `alter` without one. */
+export function applyModeOf(sql: string): ApplyMode {
+  const m = APPLY.exec(sql.split("\n", 1)[0] ?? "");
+  if (m === null) return "alter";
+  if (m[1] === "alter" || m[1] === "rebuild") return m[1];
+  throw new MigrationError(`unknown apply mode "${m[1] ?? ""}" (expected alter or rebuild)`);
+}
 
 /** Every `NNN_name.sql` in a directory, in version order. */
 export function loadMigrations(dir: string): Migration[] {
@@ -94,7 +115,7 @@ export function loadMigrations(dir: string): Migration[] {
       const m = FILE.exec(f);
       if (m === null) return [];
       const sql = fs.readFileSync(path.join(dir, f), "utf8");
-      return [{ version: Number(m[1]), name: m[2] ?? "", sql, checksum: checksumOf(sql), statements: splitStatements(sql) }];
+      return [{ version: Number(m[1]), name: m[2] ?? "", apply: applyModeOf(sql), sql, checksum: checksumOf(sql), statements: splitStatements(sql) }];
     })
     .toSorted((a, b) => a.version - b.version);
 }
@@ -130,6 +151,39 @@ export async function schemaVersion(client: ChClient): Promise<number> {
   }
 }
 
+const CREATE_TABLE = /^CREATE TABLE IF NOT EXISTS ([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\b/i;
+
+const quoteIdent = (name: string): string => `\`${name.replace(/`/g, "``")}\``;
+
+/** Columns an INSERT writes (not MATERIALIZED, ALIAS or EPHEMERAL), from `DESCRIBE TABLE`. */
+async function insertedColumns(client: ChClient, table: string): Promise<string[]> {
+  const rows = await client.query(`DESCRIBE TABLE ${table}`);
+  return rows.filter((r) => r.default_type === "" || r.default_type === "DEFAULT").map((r) => String(r.name));
+}
+
+async function tableExists(client: ChClient, table: string): Promise<boolean> {
+  const [row] = await client.query(`EXISTS TABLE ${table}`);
+  return Number(row?.result) === 1;
+}
+
+/** One statement of a migration; in a rebuild migration, an existing table's CREATE replaces it. */
+async function runStatement(client: ChClient, m: Migration, sql: string): Promise<void> {
+  const t = m.apply === "rebuild" ? CREATE_TABLE.exec(sql) : null;
+  const table = t === null ? null : `${t[1] ?? ""}.${t[2] ?? ""}`;
+  if (table === null || !(await tableExists(client, table))) {
+    await client.exec(sql);
+    return;
+  }
+  const next = `${table}__rebuild`;
+  await client.exec(`DROP TABLE IF EXISTS ${next}`);
+  await client.exec(sql.replace(CREATE_TABLE, `CREATE TABLE ${next}`));
+  const old = new Set(await insertedColumns(client, table));
+  const cols = (await insertedColumns(client, next)).filter((c) => old.has(c)).map(quoteIdent).join(", ");
+  await client.exec(`INSERT INTO ${next} (${cols}) SELECT ${cols} FROM ${table}`);
+  await client.exec(`EXCHANGE TABLES ${table} AND ${next}`);
+  await client.exec(`DROP TABLE ${next}`);
+}
+
 /** `2027-01-01 00:00:00.000`, the DateTime64(3) text ClickHouse reads. */
 const chTime = (d: Date): string => d.toISOString().replace("T", " ").replace("Z", "");
 
@@ -163,7 +217,7 @@ export async function migrate(client: ChClient, migrations: readonly Migration[]
   for (const m of pending) {
     for (const [i, sql] of m.statements.entries()) {
       try {
-        await client.exec(sql);
+        await runStatement(client, m, sql);
       } catch (err) {
         throw new MigrationError(`migration ${m.version} (${m.name}) failed at statement ${i + 1}: ${errorMessage(err)}`, { cause: err });
       }

@@ -65,7 +65,7 @@ class FakeCh implements ChClient {
 
 const mig = (version: number, statements: string[], name = `m${version}`): Migration => {
   const sql = statements.map((s) => `${s};\n`).join("");
-  return { version, name, sql, checksum: checksumOf(sql), statements };
+  return { version, name, apply: "alter", sql, checksum: checksumOf(sql), statements };
 };
 
 describe("migrate", () => {
@@ -207,6 +207,9 @@ describe("the shipped migrations", () => {
   });
 
   it("checksums are pinned: an applied migration's SQL never changes", () => {
-    expect(shipped.map((m) => [m.version, m.checksum])).toEqual([[1, "88fd13410d47a8d19a2704df124604554a0ba54b7c245c3278484ab6ec355860"]]);
+    expect(shipped.map((m) => [m.version, m.checksum])).toEqual([
+      [1, "88fd13410d47a8d19a2704df124604554a0ba54b7c245c3278484ab6ec355860"],
+      [2, "ad9fdcd9e4a790501a652370cc257a98121d03976b0a167d42e96ba3a439e99d"],
+    ]);
   });
 });

@@ -51,7 +51,7 @@ describe("ClickHouse in the stack", () => {
     const latest = latestVersion(loadMigrations(MIGRATIONS_DIR));
     expect(await schemaVersion(writer)).toBe(latest);
     const tables = (await writer.query("SELECT name FROM system.tables WHERE database = 'otel' ORDER BY name")).map((r) => r.name);
-    expect(tables).toEqual(["otel_logs", "otel_traces", "schema_migrations"]);
+    expect(tables).toEqual(["codex_prices", "otel_logs", "otel_traces", "pr_outcomes", "repo_alias", "schema_migrations", "session_links", "session_location"]);
   }, 300_000);
 
   it("publishes only its HTTP port, on 127.0.0.1, with the 1 GiB cap", async () => {

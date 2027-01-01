@@ -32,27 +32,35 @@ export interface ClickHouseSecrets {
 const newPassword = (): string => crypto.randomBytes(24).toString("base64url");
 
 /**
+ * The ClickHouse passwords from `clickhouse.json`; null when the file does not exist yet (the first
+ * `devstation up` with ClickHouse on writes it). A file that cannot be read is an error.
+ */
+export function readClickHouseSecrets(stateDir: string): ClickHouseSecrets | null {
+  const file = path.join(stateDir, STATE_FILES.clickhouseSecrets);
+  if (!fs.existsSync(file)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<ClickHouseSecrets>;
+    if (typeof raw.writer_password === "string" && raw.writer_password !== "" && typeof raw.agent_ro_password === "string" && raw.agent_ro_password !== "") {
+      return { writer_password: raw.writer_password, agent_ro_password: raw.agent_ro_password };
+    }
+    throw new Error("missing writer_password or agent_ro_password");
+  } catch (err) {
+    throw new Error(`${file}: ${errorMessage(err)}; fix or remove it (removing it sets new ClickHouse passwords at the next devstation up)`, { cause: err });
+  }
+}
+
+/**
  * The ClickHouse passwords, generated on first use into `clickhouse.json` (0600). An existing file
  * that cannot be read is an error, never silently replaced.
  */
 export function loadClickHouseSecrets(stateDir: string): ClickHouseSecrets {
-  const file = path.join(stateDir, STATE_FILES.clickhouseSecrets);
-  if (fs.existsSync(file)) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<ClickHouseSecrets>;
-      if (typeof raw.writer_password === "string" && raw.writer_password !== "" && typeof raw.agent_ro_password === "string" && raw.agent_ro_password !== "") {
-        return { writer_password: raw.writer_password, agent_ro_password: raw.agent_ro_password };
-      }
-      throw new Error("missing writer_password or agent_ro_password");
-    } catch (err) {
-      throw new Error(`${file}: ${errorMessage(err)}; fix or remove it (removing it sets new ClickHouse passwords at the next devstation up)`, { cause: err });
-    }
-  }
+  const existing = readClickHouseSecrets(stateDir);
+  if (existing !== null) return existing;
   const secrets: ClickHouseSecrets = { writer_password: newPassword(), agent_ro_password: newPassword() };
   fs.mkdirSync(stateDir, { recursive: true });
   const tmp = path.join(stateDir, `.${STATE_FILES.clickhouseSecrets}.${process.pid}.tmp`);
   fs.writeFileSync(tmp, `${JSON.stringify(secrets, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  fs.renameSync(tmp, path.join(stateDir, STATE_FILES.clickhouseSecrets));
   return secrets;
 }
 

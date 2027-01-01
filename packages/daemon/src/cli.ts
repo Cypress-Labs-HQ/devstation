@@ -4,13 +4,34 @@
  * and devstationd itself), `shell-init` prints the shell hook (it runs
  * at every shell start and must not need the daemon), `agents setup` edits the user's own agent
  * settings under $HOME, `e2e` starts its own isolated station, and `telemetry purge` deletes from
- * the store itself (the daemon's purge route is web-UI-only) and then has the daemon rebuild the index.
+ * the store itself (the daemon's purge route is web-UI-only) and then has the daemon rebuild the index,
+ * and `clickhouse rebuild` reads the archive itself and writes ClickHouse as the writer user (it applies
+ * pending ClickHouse migrations first, as `devstation up` does).
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { AgentPurgeInputSchema, MANIFEST_FILE, ROUTES, STATE_FILES, UI_PATHS, type DevstationConfig, type RouteName, type StoreClient } from "@devstation/contracts";
-import { agentPurgePlan, agentsSetup, ensureColimaAtLogin, execFileRunner, installLaunchAgent, purgeAgent, shellInit, type Exec } from "@devstation/ingest";
+import { AgentPurgeInputSchema, MANIFEST_FILE, ROUTES, STATE_FILES, UI_PATHS, errorMessage, type DevstationConfig, type RouteName, type StoreClient } from "@devstation/contracts";
+import {
+  CLICKHOUSE,
+  MIGRATIONS_DIR,
+  agentPurgePlan,
+  agentsSetup,
+  ensureColimaAtLogin,
+  execFileRunner,
+  httpChClient,
+  installLaunchAgent,
+  latestVersion,
+  loadMigrations,
+  migrate,
+  purgeAgent,
+  readClickHouseSecrets,
+  rebuildFromArchive,
+  schemaVersion,
+  shellInit,
+  type ChClient,
+  type Exec,
+} from "@devstation/ingest";
 import { S3Store } from "@devstation/store";
 import { appendJsonLine, loadConfig, stateDir } from "./config.ts";
 import { writeWanted } from "./supervisor.ts";
@@ -31,6 +52,8 @@ export interface CliIo {
   now?: () => Date;
   /** Runs brew and launchctl for `install` (default: the real commands; tests pass a recorder). */
   exec?: Exec;
+  /** ClickHouse as the writer for `clickhouse rebuild` (default: HTTP with the password in clickhouse.json; tests pass a fake). */
+  clickhouse?: (config: DevstationConfig) => ChClient;
 }
 
 export const EXIT = { ok: 0, failed: 1, usage: 2, notImplemented: 3, daemonDown: 4 } as const;
@@ -50,7 +73,7 @@ export function parseArgs(argv: readonly string[]): Parsed {
       if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
       else {
         const next = argv[i + 1];
-        const valueFlags = new Set(["repo", "path", "hours", "older-than", "tool"]);
+        const valueFlags = new Set(["repo", "path", "hours", "older-than", "tool", "from", "to"]);
         if (valueFlags.has(a.slice(2)) && next !== undefined && !next.startsWith("--")) {
           flags[a.slice(2)] = next;
           i++;
@@ -73,7 +96,11 @@ export const USAGE = `usage: devstation <command> [--json]
   agents setup [--dry-run] | shell-init [zsh|bash]
   index rebuild | open [ui-path] | e2e [--replay]
   outcomes backfill [--dry-run]   (outcomes --help for details)
-  telemetry purge --older-than <days> [--tool claude-code|codex] [--dry-run | --yes]`;
+  telemetry purge --older-than <days> [--tool claude-code|codex] [--dry-run | --yes]
+  clickhouse rebuild [--dry-run] [--from <time>] [--to <time>]`;
+
+export const CLICKHOUSE_REBUILD_USAGE =
+  "usage: devstation clickhouse rebuild [--dry-run] [--from <time>] [--to <time>]  (times ISO 8601, e.g. 2026-12-20 or 2026-12-20T14:00Z; an object is read when its key hour overlaps the window)";
 
 export const OUTCOMES_USAGE = `usage: devstation outcomes backfill [--dry-run] [--json]
 
@@ -130,6 +157,14 @@ function outcomesHelp(words: readonly string[], flags: Parsed["flags"]): boolean
  * reaches a command: without it, `reap --help` would reap and `worktree rm <id> --help` would remove. */
 export function wantsHelp(argv: readonly string[]): boolean {
   return argv.some((a) => a === "--help" || a === "-h");
+}
+
+/** ClickHouse as the writer, with the generated password (never generated here: `devstation up` does). */
+function writerClient(config: DevstationConfig, dir: string): ChClient {
+  const secrets = readClickHouseSecrets(dir);
+  if (secrets === null) throw new CliError(EXIT.failed, `no ClickHouse passwords in ${path.join(dir, STATE_FILES.clickhouseSecrets)} yet: run devstation up first`);
+  // Long: OPTIMIZE … FINAL of a day can take a while.
+  return httpChClient({ url: `http://127.0.0.1:${config.ports.clickhouse_http}`, user: CLICKHOUSE.users.writer, password: secrets.writer_password, timeoutMs: 600_000 });
 }
 
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
@@ -276,6 +311,66 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           detail: { older_than_days: deleted.older_than_days, tool: deleted.tool, keep_from: deleted.keep_from, objects: deleted.total.objects, bytes: deleted.total.bytes },
         });
         print({ dry_run: false, deleted, index: await call("indexRebuild") });
+        return EXIT.ok;
+      }
+      case cmd === "clickhouse rebuild": {
+        const time = (name: string): Date | null => {
+          const v = flags[name];
+          if (v === undefined) return null;
+          const t = typeof v === "string" ? Date.parse(v) : Number.NaN;
+          if (Number.isNaN(t)) throw new CliError(EXIT.usage, `--${name} needs a time\n${CLICKHOUSE_REBUILD_USAGE}`);
+          return new Date(t);
+        };
+        const from = time("from");
+        const to = time("to");
+        if (from !== null && to !== null && from > to) throw new CliError(EXIT.usage, `--from is after --to\n${CLICKHOUSE_REBUILD_USAGE}`);
+        if (!config.clickhouse.enabled) throw new CliError(EXIT.failed, "ClickHouse is off: set clickhouse.enabled in config.json, then run devstation up");
+        const dir = stateDir(io.env);
+        const client = io.clickhouse?.(config) ?? writerClient(config, dir);
+        const store = (io.store ?? ((c: DevstationConfig) => new S3Store(c.store)))(config);
+        const now = io.now ?? (() => new Date());
+        const dryRun = flags["dry-run"] === true;
+        const migrations = loadMigrations(MIGRATIONS_DIR);
+        let schema: Record<string, unknown>;
+        try {
+          if (dryRun) {
+            const version = await schemaVersion(client);
+            schema = { version, latest: latestVersion(migrations), pending: migrations.filter((m) => m.version > version).map((m) => m.version) };
+          } else {
+            const r = await migrate(client, migrations, now());
+            schema = { version: r.to, applied: r.applied };
+          }
+        } catch (err) {
+          throw new CliError(EXIT.failed, `ClickHouse migrations: ${errorMessage(err)}`);
+        }
+        let result;
+        try {
+          result = await rebuildFromArchive({
+            store,
+            client,
+            dryRun,
+            from,
+            to,
+            progressFile: dryRun ? null : path.join(dir, STATE_FILES.clickhouseRebuild),
+            progress: (p) => {
+              io.err(`devstation: ${JSON.stringify(p)}`);
+            },
+          });
+        } catch (err) {
+          throw new CliError(EXIT.failed, `clickhouse rebuild stopped (run it again to resume): ${errorMessage(err)}`);
+        }
+        if (!dryRun) {
+          appendJsonLine(path.join(dir, STATE_FILES.auditLog), {
+            at: now().toISOString(),
+            actor: "cli",
+            action: "clickhouseRebuild",
+            target: null,
+            ok: true,
+            detail: { from: result.from, to: result.to, objects: result.objects, rows: result.rows, rows_after: result.rows_after, applied: schema.applied },
+          });
+        }
+        print({ schema, ...result });
+        if (dryRun) io.err("devstation: dry run, nothing written to ClickHouse");
         return EXIT.ok;
       }
       case words[0] === "open": {

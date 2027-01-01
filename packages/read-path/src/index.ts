@@ -6,6 +6,6 @@ export { Indexer, DEFAULT_INDEXER_OPTIONS, type IndexerOptions, type RecentSessi
 export { Queries } from "./queries.ts";
 export { StorageAccountant } from "./storage.ts";
 export { buildMcpServer, createMcpHttpHandler } from "./mcp.ts";
-export { CODEX_PRICES, classify, codexCost, sessionIdOf, tokenRow } from "./normalize.ts";
+export { CODEX_PRICES, LONG_CONTEXT_THRESHOLD, classify, codexCost, sessionIdOf, tokenRow } from "./normalize.ts";
 export { decodeObject } from "./decode.ts";
 export { agentLogRoots, homeLocator, logLocator, registryWorktrees, type AgentLogRoots, type SessionLocator } from "./locate.ts";

@@ -39,3 +39,18 @@ export {
 export { colimaLoginState, colimaLoginAction, ensureColimaAtLogin, COLIMA_LOGIN_COMMAND, type ColimaLogin, type ColimaLoginResult } from "./login.ts";
 export { Compose, execFileRunner, isPortFree, parseComposePs, DEFAULT_COMPOSE_PROJECT_ENV, type Exec, type ExecResult } from "./docker.ts";
 export { otlpLogs, postOtlp, readObjectText, type TestLog } from "./otlp-client.ts";
+export { CLICKHOUSE, ChError, httpChClient, loadClickHouseSecrets, readClickHouseSecrets, type ChClient, type ClickHouseSecrets } from "./clickhouse.ts";
+export { MIGRATIONS_DIR, latestVersion, loadMigrations, migrate, schemaVersion, type MigrateResult } from "./ch-migrate.ts";
+export { clickhouseRedactProcessor, logRows, spanRows, logLine, spanLine, LOG_COLUMNS, SPAN_COLUMNS } from "./ch-rows.ts";
+export { rebuildFromArchive, RAW_TABLES, type RebuildOptions, type RebuildResult } from "./ch-replay.ts";
+export {
+  DIM_TABLES,
+  codexPriceRows,
+  locateSessions,
+  outcomeDimRows,
+  refreshOutcomeDims,
+  syncCodexPrices,
+  type CodexPriceInput,
+  type Locate,
+  type LocatedSession,
+} from "./ch-dims.ts";

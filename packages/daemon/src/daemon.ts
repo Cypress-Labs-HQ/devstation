@@ -27,20 +27,25 @@ import {
   type WorktreeDetail,
 } from "@devstation/contracts";
 import {
+  CLICKHOUSE,
   DEFAULT_COMPOSE_PROJECT_ENV,
   DEFAULT_PROJECT,
   archiveServices,
   createIngestModule,
   execFileRunner,
+  httpChClient,
   isPortFree,
+  readClickHouseSecrets,
+  type ChClient,
   type IngestOptions,
 } from "@devstation/ingest";
-import { createReadPathModule, homeLocator, type ReadPathOptions } from "@devstation/read-path";
+import { CODEX_PRICES, LONG_CONTEXT_THRESHOLD, createReadPathModule, homeLocator, type ReadPathOptions, type SessionLocator } from "@devstation/read-path";
 import { S3Store } from "@devstation/store";
 import { createWorktreesModule, type WorktreesAdapters } from "@devstation/worktrees";
 import { loadConfig } from "./config.ts";
 import { EventBus } from "./events.ts";
 import { composeOverview, composeWorktreeDetail, emptyActivity, notifiableWarnings, withDatabaseBytes, type OverviewInputs } from "./overview.ts";
+import { ClickHouseDims } from "./clickhouse.ts";
 import { Scheduler } from "./scheduler.ts";
 import { createServer, type Views } from "./server.ts";
 import { AgentPurgeService } from "./purge.ts";
@@ -307,18 +312,54 @@ class Station {
   }
 }
 
-/** Registers the DESIGN.md background jobs against the modules. */
-export function registerJobs(s: Scheduler, m: Modules, c: DevstationConfig, station?: Station): void {
+/** Registers the DESIGN.md background jobs against the modules; with ClickHouse on, its dimension writers. */
+export function registerJobs(s: Scheduler, m: Modules, c: DevstationConfig, station?: Station, dims?: ClickHouseDims): void {
   s.add("indexer", sec(c.jobs.indexer_seconds), () => m.readPath.indexOnce(), { runAtStart: true });
   s.add("health", sec(c.jobs.health_seconds), () => (station ? station.refreshHealth() : m.ingest.health()), { runAtStart: true });
   s.add("storage-accounting", min(c.jobs.storage_accounting_minutes), () => m.readPath.accountStorage({ full: false }), { runAtStart: true });
   s.add("storage-accounting-full", min(24 * 60), () => m.readPath.accountStorage({ full: true }));
   s.add("worktree-reconcile", min(c.jobs.reconcile_minutes), () => m.worktrees.reconcile());
   s.add("template-check", min(c.jobs.template_check_minutes), () => m.worktrees.templateCheck());
-  s.add("outcomes", min(c.jobs.outcomes_minutes), () => m.readPath.checkOutcomes(), { runAtStart: true });
+  s.add(
+    "outcomes",
+    min(c.jobs.outcomes_minutes),
+    async () => {
+      const r = await m.readPath.checkOutcomes();
+      // After the checker: the outcome dimension tables follow the objects it wrote.
+      if (dims !== undefined) await dims.outcomes();
+      return r;
+    },
+    { runAtStart: true },
+  );
+  if (dims !== undefined) s.add("clickhouse-location", sec(c.jobs.indexer_seconds), () => dims.locate(), { runAtStart: true });
   s.add("reaper", min(c.reaper.interval_minutes), () => (station ? station.reap(false) : m.worktrees.reap({ dryRun: false })));
   s.add("retention-sweep", min(24 * 60), () => m.ingest.sweepRetention());
   if (station) s.add("overview-watch", sec(c.jobs.health_seconds), () => station.watch());
+}
+
+/**
+ * The ClickHouse dimension writers (M2): the writer from `clickhouse.json` (read per pass, so the
+ * first `devstation up` after start is picked up), the session locator the read path uses.
+ */
+function clickhouseDims(opts: StartOptions, deps: ModuleDeps): ClickHouseDims {
+  const configured = opts.moduleOptions?.readPath?.locator;
+  const locator: SessionLocator | null = configured === undefined ? homeLocator(os.homedir(), deps.stateDir) : configured;
+  let cached: { password: string; client: ChClient } | null = null;
+  return new ClickHouseDims({
+    client: () => {
+      const secrets = readClickHouseSecrets(deps.stateDir);
+      if (secrets === null) return null;
+      if (cached?.password !== secrets.writer_password) {
+        cached = { password: secrets.writer_password, client: httpChClient({ url: `http://127.0.0.1:${deps.config.ports.clickhouse_http}`, user: CLICKHOUSE.users.writer, password: secrets.writer_password }) };
+      }
+      return cached.client;
+    },
+    store: deps.store,
+    locate: (tool, id) => (locator === null ? Promise.resolve(null) : locator.locate(tool, id)),
+    prices: { table: CODEX_PRICES, longContextThreshold: LONG_CONTEXT_THRESHOLD },
+    log: deps.log,
+    now: () => deps.clock.now(),
+  });
 }
 
 export async function startDaemon(opts: StartOptions): Promise<RunningDaemon> {
@@ -369,7 +410,7 @@ export async function startDaemon(opts: StartOptions): Promise<RunningDaemon> {
   });
   const station = new Station(modules, deps, events, () => stack.status());
   const scheduler = new Scheduler(log);
-  registerJobs(scheduler, modules, config, station);
+  registerJobs(scheduler, modules, config, station, config.clickhouse.enabled ? clickhouseDims(opts, deps) : undefined);
   const stackUp = (): Promise<StackStatus> => stack.up();
 
   const views: Views = {
