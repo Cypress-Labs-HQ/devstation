@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
-import { NormalizedTokenRowSchema, parseRawKey, type AgentTool } from "@devstation/contracts";
+import { NormalizedTokenRowSchema, parseRawKey, type AgentTool, type JsValue } from "@devstation/contracts";
 import { expectedCounts, fixtureObjects } from "@devstation/contracts/fixtures";
 import { decodeObject, type DecodedRecord } from "../src/decode.ts";
 import { classify, codexCost, sessionIdOf, tokenRow, CODEX_PRICES } from "../src/normalize.ts";
@@ -117,7 +117,7 @@ describe("token normalization against the recorded fixtures", () => {
     const rec = recordsOf("claude-code").find(({ rec: r }) => tokenRow("claude-code", r, "k") !== null);
     expect(rec).toBeDefined();
     if (rec === undefined) return;
-    const withTags = (attrs: Record<string, unknown>, resource: Record<string, unknown>): DecodedRecord => ({
+    const withTags = (attrs: Record<string, JsValue>, resource: Record<string, JsValue>): DecodedRecord => ({
       ...rec.rec,
       attributes: { ...rec.rec.attributes, ...attrs },
       resource: { ...rec.rec.resource, ...resource },
