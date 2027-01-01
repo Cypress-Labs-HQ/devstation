@@ -11,6 +11,11 @@ import {
   type StoreObject,
   type LifecycleRule,
   type SessionLocation,
+  INSIGHT_SECTIONS,
+  InsightsSchema,
+  type InsightSection,
+  type Insights,
+  type PartialInsights,
 } from "@devstation/contracts";
 import type { SessionLocator } from "../src/locate.ts";
 import { MemoryStore } from "@devstation/store";
@@ -352,4 +357,14 @@ export function bashResult(
     ...(params === null ? {} : { tool_parameters: JSON.stringify(params) }),
     ...(o.agentId === undefined ? {} : { agent_id: o.agentId }),
   });
+}
+
+// ---------------------------------------------------------------- insights sections
+
+/** Every insights section (the default returns only the compact ones). */
+export const ALL_SECTIONS: InsightSection[] = [...INSIGHT_SECTIONS];
+
+/** Insights checked to hold every section, typed whole. */
+export function full(i: PartialInsights | undefined): Insights {
+  return InsightsSchema.parse(i);
 }

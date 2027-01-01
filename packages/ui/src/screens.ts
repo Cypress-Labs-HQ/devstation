@@ -25,6 +25,7 @@ import type { ROUTES } from "@devstation/contracts";
 import { ApiCallError, type ApiClient } from "./api.ts";
 import { DEFAULT_SESSION_DAYS, type SessionDays, type UiRoute } from "./routes.ts";
 import { EMPTY_PURGE, type PurgeState } from "./storage-view.ts";
+import { DASHBOARD_SECTIONS } from "./dashboard.ts";
 
 export type SystemInfo = z.output<(typeof ROUTES)["system"]["response"]>;
 export type SpanSummary = Extract<z.output<(typeof ROUTES)["telemetryGet"]["response"]>, { view: "summary" }>["spans"][number];
@@ -105,7 +106,7 @@ export async function loadScreen(api: ApiClient, route: UiRoute, now: Date): Pro
       const filtered = selected.length > 0 || tool !== null;
       const [all, insights, storage, picked] = await Promise.all([
         api.call("telemetryList", { body: { kind: "agent", from, to, limit: 200 } }),
-        api.call("agentInsights", { body: { from, to, ...filter } }),
+        api.call("agentInsights", { body: { from, to, ...filter, sections: [...DASHBOARD_SECTIONS] } }),
         api.call("storage"),
         filtered ? api.call("telemetryList", { body: { kind: "agent", from, to, limit: 200, ...filter } }) : null,
       ]);

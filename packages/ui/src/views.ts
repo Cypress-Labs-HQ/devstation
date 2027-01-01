@@ -181,10 +181,10 @@ function ms(n: number | null): string {
 
 /** Where a session's tokens and time went, and what went wrong (agent-optimization insights). */
 function insightsPanel(s: SessionView): Html {
-  const i = s.insights;
-  const split = i.cost_split;
-  const errs = Object.entries(i.quality.errors).filter(([, n]) => n > 0);
-  return html`<section class="panel" data-insights><h2>Insights</h2>${dl([
+  const { cost_split: split, cache, latency, quality } = s.insights;
+  const i = split === undefined || cache === undefined || latency === undefined || quality === undefined ? null : { cache, latency, quality };
+  const errs = i === null ? [] : Object.entries(i.quality.errors).filter(([, n]) => n > 0);
+  return html`<section class="panel" data-insights><h2>Insights</h2>${split === undefined || i === null ? null : dl([
     ["Cost main / subagent / side", `${formatUsd(split.main.cost_usd)} / ${formatUsd(split.subagent.cost_usd)} / ${formatUsd(split.side.cost_usd)}`],
     ["Cache hit rate", `${pct(i.cache.hit_rate)} (writes 5m ${formatCount(i.cache.write_5m_tokens)}, 1h ${formatCount(i.cache.write_1h_tokens)})`],
     ["Time to first token p50 / p90", `${ms(i.latency.ttft_ms.p50)} / ${ms(i.latency.ttft_ms.p90)}`],

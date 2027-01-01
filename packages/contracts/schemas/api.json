@@ -5273,6 +5273,24 @@
         "cursor": {
           "description": "Agent timeline/raw cursors encode a position: paging returns each record once, for any page size.",
           "type": "string"
+        },
+        "sections": {
+          "description": "Insights parts; default cost, cache, latency, quality.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "cost",
+              "subagents",
+              "cache",
+              "latency",
+              "quality",
+              "tools",
+              "skills",
+              "bash_commands"
+            ]
+          }
         }
       },
       "required": [
@@ -6702,17 +6720,6 @@
                           }
                         }
                       },
-                      "required": [
-                        "cost_split",
-                        "top_sources",
-                        "subagents",
-                        "cache",
-                        "latency",
-                        "quality",
-                        "tools",
-                        "skills",
-                        "bash_commands"
-                      ],
                       "additionalProperties": false
                     },
                     "turns": {
@@ -7519,6 +7526,21 @@
         "cursor": {
           "description": "From a previous `next_cursor`; repeat the other inputs unchanged.",
           "type": "string"
+        },
+        "fields": {
+          "description": "Only these attributes, strings up to 4 KB.",
+          "minItems": 1,
+          "maxItems": 50,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "verbose": {
+          "default": false,
+          "description": "Every attribute as stored (cut at 200 chars) and source_key.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -7622,7 +7644,6 @@
               }
             },
             "required": [
-              "source_key",
               "signal",
               "at",
               "kind",
@@ -7986,9 +8007,27 @@
           "description": "Restrict to one session id.",
           "type": "string"
         },
+        "sections": {
+          "description": "Insights parts; default cost, cache, latency, quality.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "cost",
+              "subagents",
+              "cache",
+              "latency",
+              "quality",
+              "tools",
+              "skills",
+              "bash_commands"
+            ]
+          }
+        },
         "row_insights": {
           "default": false,
-          "description": "Add each row's full insights (cache, cost split, tools, skills); rows page to stay under the cap.",
+          "description": "Add each row's insights (the same sections); rows page to stay under the cap.",
           "type": "boolean"
         },
         "limit": {
@@ -9342,17 +9381,6 @@
                   }
                 }
               },
-              "required": [
-                "cost_split",
-                "top_sources",
-                "subagents",
-                "cache",
-                "latency",
-                "quality",
-                "tools",
-                "skills",
-                "bash_commands"
-              ],
               "additionalProperties": false
             }
           },
@@ -10712,17 +10740,6 @@
                     }
                   }
                 },
-                "required": [
-                  "cost_split",
-                  "top_sources",
-                  "subagents",
-                  "cache",
-                  "latency",
-                  "quality",
-                  "tools",
-                  "skills",
-                  "bash_commands"
-                ],
                 "additionalProperties": false
               }
             },
@@ -10818,6 +10835,34 @@
             "closed",
             "merged"
           ]
+        },
+        "fields": {
+          "description": "Row fields besides repo and number; default all but created_at, closed_at, checked_at.",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "title",
+              "url",
+              "state",
+              "created_at",
+              "merged_at",
+              "closed_at",
+              "hours_open",
+              "sessions",
+              "cost_usd",
+              "requests",
+              "turns",
+              "ci_runs",
+              "ci_failures",
+              "first_run_passed",
+              "fix_rounds",
+              "additions",
+              "deletions",
+              "checked_at"
+            ]
+          }
         },
         "limit": {
           "default": 50,
@@ -11144,25 +11189,7 @@
             },
             "required": [
               "repo",
-              "number",
-              "title",
-              "url",
-              "state",
-              "created_at",
-              "merged_at",
-              "closed_at",
-              "hours_open",
-              "sessions",
-              "cost_usd",
-              "requests",
-              "turns",
-              "ci_runs",
-              "ci_failures",
-              "first_run_passed",
-              "fix_rounds",
-              "additions",
-              "deletions",
-              "checked_at"
+              "number"
             ],
             "additionalProperties": false
           }

@@ -9,7 +9,7 @@ import * as fc from "fast-check";
 import { AgentInsightsOutputSchema, ConfigSchema, MIN_RESPONSE_CAP_BYTES } from "@devstation/contracts";
 import { cappedResult } from "../src/mcp.ts";
 import { createReadPathModule } from "../src/module.ts";
-import { FixedClock, claudeEvent, claudeRequest, logsObject, makeDeps, memStore, putAll, type SynthLog } from "./helpers.ts";
+import { FixedClock, claudeEvent, claudeRequest, logsObject, makeDeps, memStore, putAll, type SynthLog, ALL_SECTIONS, full } from "./helpers.ts";
 
 const T0 = Date.parse("2026-12-18T22:00:00Z");
 const NOW = T0 + 3_600_000;
@@ -63,9 +63,9 @@ describe("tools and skills", () => {
 
   it("one row per tool by total time, with failure rate, rejections, p50/p90 and mean sizes; MCP tools named by server and tool", async () => {
     const rp = await readPath(objs);
-    const got = await rp.get({ kind: "agent", id: S });
+    const got = await rp.get({ kind: "agent", id: S, sections: ALL_SECTIONS });
     if (got.view !== "summary" || got.session === null) throw new Error("expected summary");
-    const tools = got.session.insights.tools;
+    const tools = full(got.session.insights).tools;
     expect(tools.map((t) => t.name)).toEqual(["Bash", "Skill", "mcp__docs__search", "mcp_tool", "Read"]);
     expect(tools[0]).toMatchObject({ name: "Bash", calls: 2, failures: 1, failure_rate: 0.5, total_ms: 4000, mean_input_bytes: 200, mean_result_bytes: 2000 });
     expect(tools[0]?.p50_ms).toBeGreaterThanOrEqual(900);
@@ -76,9 +76,9 @@ describe("tools and skills", () => {
 
   it("one row per skill from tool_parameters.skill_name; a Skill call without details is (unknown); rejections count", async () => {
     const rp = await readPath(objs);
-    const got = await rp.get({ kind: "agent", id: S });
+    const got = await rp.get({ kind: "agent", id: S, sections: ALL_SECTIONS });
     if (got.view !== "summary" || got.session === null) throw new Error("expected summary");
-    expect(got.session.insights.skills.map((s) => [s.name, s.calls, s.failures, s.rejections, s.total_ms])).toEqual([
+    expect(full(got.session.insights).skills.map((s) => [s.name, s.calls, s.failures, s.rejections, s.total_ms])).toEqual([
       ["pdf", 2, 1, 0, 2100],
       ["(unknown)", 1, 0, 0, 50],
       ["xlsx", 0, 0, 1, 0],
@@ -87,30 +87,30 @@ describe("tools and skills", () => {
 
   it("subagent tokens and cost by type; Codex MCP tools named by server; Codex has no skills", async () => {
     const rp = await readPath(objs);
-    const ins = AgentInsightsOutputSchema.parse(await rp.insights({ group_by: "tool", from: new Date(T0 - 1000).toISOString(), row_insights: true }));
-    const c = ins.rows.find((r) => r.key === "claude-code")?.insights;
-    const x = ins.rows.find((r) => r.key === "codex")?.insights;
-    expect(c?.subagents.tokens_by_type).toEqual([
+    const ins = AgentInsightsOutputSchema.parse(await rp.insights({ sections: ALL_SECTIONS, group_by: "tool", from: new Date(T0 - 1000).toISOString(), row_insights: true }));
+    const c = full(ins.rows.find((r) => r.key === "claude-code")?.insights);
+    const x = full(ins.rows.find((r) => r.key === "codex")?.insights);
+    expect(c.subagents.tokens_by_type).toEqual([
       { type: "general-purpose", requests: 1, input_tokens: 100, output_tokens: 20, cache_read_tokens: 50, cache_write_tokens: 7, cost_usd: 0.5 },
       { type: "Explore", requests: 1, input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.25 },
     ]);
-    expect(c?.cost_split).toMatchObject({ main: { cost_usd: 1 }, subagent: { cost_usd: 0.75 }, side: { cost_usd: 0.125 } });
-    expect(x?.tools.map((t) => t.name)).toEqual(["mcp__docs__search", "exec_command"]);
-    expect(x?.skills).toEqual([]);
+    expect(c.cost_split).toMatchObject({ main: { cost_usd: 1 }, subagent: { cost_usd: 0.75 }, side: { cost_usd: 0.125 } });
+    expect(x.tools.map((t) => t.name)).toEqual(["mcp__docs__search", "exec_command"]);
+    expect(x.skills).toEqual([]);
     // Without row_insights rows carry none.
-    expect((await rp.insights({ group_by: "tool", from: new Date(T0 - 1000).toISOString() })).rows.every((r) => r.insights === undefined)).toBe(true);
+    expect((await rp.insights({ sections: ALL_SECTIONS, group_by: "tool", from: new Date(T0 - 1000).toISOString() })).rows.every((r) => r.insights === undefined)).toBe(true);
   });
 
   it("overall insights across both agents: a tool name both report is one row (calls and time add, sizes from the calls that report them); skills are Claude's", async () => {
     const rp = await readPath(objs);
-    const ins = await rp.insights({ from: new Date(T0 - 1000).toISOString() });
-    const all = ins.overall.insights;
+    const ins = await rp.insights({ sections: ALL_SECTIONS, from: new Date(T0 - 1000).toISOString() });
+    const all = full(ins.overall.insights);
     // Claude's mcp_tool {docs, search} (700 ms) and Codex's `search` on server docs (900 ms) are the same MCP tool.
     expect(all.tools.filter((t) => t.name === "mcp__docs__search")).toEqual([expect.objectContaining({ calls: 2, failures: 0, total_ms: 1600, mean_input_bytes: null })]);
     expect(all.tools.map((t) => t.name).toSorted()).toEqual(["Bash", "Read", "Skill", "exec_command", "mcp__docs__search", "mcp_tool"]);
     expect(all.tools.find((t) => t.name === "Bash")).toMatchObject({ calls: 2, mean_input_bytes: 200, mean_result_bytes: 2000 });
     expect(all.skills.map((s) => s.name)).toEqual(["pdf", "(unknown)", "xlsx"]);
-    const codexOnly = (await rp.insights({ tool: "codex", from: new Date(T0 - 1000).toISOString() })).overall.insights;
+    const codexOnly = full((await rp.insights({ sections: ALL_SECTIONS, tool: "codex", from: new Date(T0 - 1000).toISOString() })).overall.insights);
     expect(codexOnly.skills).toEqual([]);
     expect(codexOnly.tools.map((t) => t.name)).toEqual(["mcp__docs__search", "exec_command"]);
   });
@@ -128,14 +128,14 @@ describe("tools and skills", () => {
           calls.flatMap((c, i) => (c.byCodex !== fromCodex ? [] : [fromCodex ? codexToolResult(T0 + i, c.tool, c.ms, "", c.ok) : toolResult(T0 + i, c.tool, { ms: c.ms, ok: c.ok, inBytes: i })]));
         const rp = await readPath([logsObject("claude-code", [claudeRequest(S, T0), ...recs(false)], T0 + 60_000, "logs_a"), logsObject("codex", recs(true), T0 + 60_000, "logs_b")]);
         const from = new Date(T0 - 1000).toISOString();
-        const byTool = await rp.insights({ group_by: "tool", from, row_insights: true });
+        const byTool = await rp.insights({ sections: ALL_SECTIONS, group_by: "tool", from, row_insights: true });
         for (const tool of ["claude-code", "codex"] as const) {
           const row = byTool.rows.find((r) => r.key === tool);
-          const only = await rp.insights({ tool, from });
+          const only = await rp.insights({ sections: ALL_SECTIONS, tool, from });
           if (row?.insights === undefined) expect(only.overall.sessions).toBe(0);
           else expect(only.overall.insights).toEqual(row.insights);
         }
-        const all = await rp.insights({ from });
+        const all = await rp.insights({ sections: ALL_SECTIONS, from });
         const sums = new Map<string, [number, number, number, number]>();
         for (const r of byTool.rows) {
           for (const t of r.insights?.tools ?? []) {
@@ -143,8 +143,8 @@ describe("tools and skills", () => {
             sums.set(t.name, [p[0] + t.calls, p[1] + t.failures, p[2] + t.rejections, p[3] + t.total_ms]);
           }
         }
-        expect(new Map(all.overall.insights.tools.map((t) => [t.name, [t.calls, t.failures, t.rejections, t.total_ms]]))).toEqual(sums);
-        expect(all.overall.insights.tools.reduce((n, t) => n + t.calls, 0)).toBe(calls.length);
+        expect(new Map(full(all.overall.insights).tools.map((t) => [t.name, [t.calls, t.failures, t.rejections, t.total_ms]]))).toEqual(sums);
+        expect(full(all.overall.insights).tools.reduce((n, t) => n + t.calls, 0)).toBe(calls.length);
       }),
       { numRuns: 25 },
     );
@@ -171,14 +171,14 @@ describe("tools and skills", () => {
           }),
         );
         const rp = await readPath([logsObject("claude-code", [claudeRequest(S, T0), ...recs], T0 + 60_000, "logs_a")], MIN_RESPONSE_CAP_BYTES);
-        const got = await rp.queries.get({ kind: "agent", id: S }, 1_000_000);
+        const got = await rp.queries.get({ kind: "agent", id: S, sections: ALL_SECTIONS }, 1_000_000);
         if (got.view !== "summary" || got.session === null) throw new Error("expected summary");
         const distinct = new Set(calls.map((c) => (c.tool === "mcp_tool" && c.server !== undefined ? `s${c.server}` : c.tool)));
-        if (distinct.size <= 25) expect(got.session.insights.tools.reduce((n, t) => n + t.calls, 0)).toBe(calls.length);
-        expect(got.session.insights.skills.reduce((n, t) => n + t.calls, 0)).toBe(calls.filter((c) => c.tool === "Skill").length);
-        const g = await cappedResult(MIN_RESPONSE_CAP_BYTES, (cap) => rp.queries.get({ kind: "agent", id: S }, cap));
+        if (distinct.size <= 25) expect(full(got.session.insights).tools.reduce((n, t) => n + t.calls, 0)).toBe(calls.length);
+        expect(full(got.session.insights).skills.reduce((n, t) => n + t.calls, 0)).toBe(calls.filter((c) => c.tool === "Skill").length);
+        const g = await cappedResult(MIN_RESPONSE_CAP_BYTES, (cap) => rp.queries.get({ kind: "agent", id: S, sections: ALL_SECTIONS }, cap));
         expect(Buffer.byteLength(JSON.stringify(g))).toBeLessThanOrEqual(MIN_RESPONSE_CAP_BYTES);
-        const r = await cappedResult(MIN_RESPONSE_CAP_BYTES, (cap) => rp.queries.insights({ group_by: "tool", from: new Date(T0 - 1000).toISOString(), row_insights: true }, cap));
+        const r = await cappedResult(MIN_RESPONSE_CAP_BYTES, (cap) => rp.queries.insights({ sections: ALL_SECTIONS, group_by: "tool", from: new Date(T0 - 1000).toISOString(), row_insights: true }, cap));
         expect(r.isError ?? false).toBe(false);
         expect(Buffer.byteLength(JSON.stringify(r))).toBeLessThanOrEqual(MIN_RESPONSE_CAP_BYTES);
       }),

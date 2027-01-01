@@ -1175,3 +1175,40 @@ stored index object changed). Nothing was run against the real HOME or the live 
 - No command handled `--help`/`-h`: they were parsed as unknown flags and ignored, so `reap --help` reaped, `worktree rm <id> --help` removed and `outcomes backfill --help` ran a real backfill.
 - `runCli` now checks for `--help`/`-h` before anything else (before config load, daemon calls or exec) and prints the usage (the outcomes usage for `outcomes …`), exit 0.
 - Verified: `daemon.test.ts` runs every command with `--help` and `-h` and asserts usage on stdout, no daemon call, no exec, nothing written to the state dir or HOME. It failed before the fix (`reap --help` called the daemon).
+
+## Compact MCP results: search `fields`/`verbose`, insights `sections`, outcomes `fields` (2026-12-31, branch `feat/mcp-compact`)
+
+Not live: the running daemon still runs `main`. No index rebuild (no stored object changed).
+
+- **`telemetry_search`** (`read-path/src/search-attrs.ts`). Default match attributes are compact: agent records
+  drop `NOISE_ATTRS` (provider, plan, terminal, event name/time/sequence, request/tool-use/message ids,
+  `session.id`/`conversation.id`, gen_ai ids and constants, Codex `code.*`/`thread.*`/busy/idle, app version) and
+  duplicates of a kept key with the same value (`prompt_text`, `tool_name_safe`, `canonical_model`, …; Bash
+  `tool_input` equal to `tool_parameters.full_command`); JSON-string values are parsed; strings are cut at 200,
+  except a command (`full_command`, `command`, `cmd`) in the attribute the query matched, kept up to 2 KB.
+  `source_key` is now only in `verbose`. The snippet is 160 chars when the returned attributes already show the
+  match (else 500, as before). `fields: string[]` returns only those attributes (strings up to 4 KB);
+  `verbose: true` is the previous output exactly (checked live: same bytes). App records keep all keys.
+  `model` is kept (it is what api_request matches are about).
+- **`agent_insights` and `telemetry_get` summary: `sections`** (`cost` = cost_split + top_sources, `subagents`,
+  `cache`, `latency`, `quality`, `tools`, `skills`, `bash_commands`). **Default changed** to cost, cache,
+  latency, quality; the tables come on request. Row insights follow the same sections. `sections` on another
+  view is an input error. The UI dashboard asks for cost, cache, subagents, tools, skills; the session page needs
+  only the defaults. `SessionView.insights` and the insights outputs are `PartialInsightsSchema`.
+- **`agent_outcomes`: `fields`** (row keys; `repo`, `number` always). **Default drops** `created_at`,
+  `closed_at`, `checked_at` (`state` + `hours_open` carry them); totals unchanged.
+- Live bytes (read-only: the worktree's `Queries` + `cappedResult` over the real store through a store wrapper
+  that throws on writes; before = `main` the same way, equal to the daemon's MCP answers; window 2026-12-31T02Z to
+  2027-01-01T02Z, limit 10): search by attribute tool_name=Bash 10,585 → 5,425; event.name=tool_result 14,868 →
+  10,384; text "git push" 15,874 → 19,006 and "worktree" 17,177 → 19,683 (matched commands now whole up to 2 KB,
+  was cut at 200); agent_insights by tool 13,345 → 5,339, by session 13,878 → 5,872; summary of a large session
+  22,434 → 11,935; outcomes (14 PRs) 7,951 → 6,351; list, spend, turns, timeline unchanged. Opt-ins:
+  `fields` [tool_parameters, duration_ms, success] 3,720; `sections: ["tools"]` 4,429. Tool descriptions + input
+  schemas: 11,681 → 12,760 bytes (new enums).
+- Breaking: default `agent_insights`/summary insights lack subagents/tools/skills/bash_commands; search
+  attributes are compact and parsed, `source_key` absent; outcome rows lack the three timestamps.
+- Verified: `read-path/test/compact.test.ts` (examples: noise, parsing, 2 KB matched / 200 unmatched / 4 KB
+  fields caps, span and Codex commands, duplicates, snippet; fast-check: projection = requested keys, compact never
+  has noise, identity never in any mode, sections = subset of all sections with equal values for overall, rows and
+  summary), `outcomes.test.ts` (default fields; projection property). Gates: lint, typecheck, 615/615 unit, 19/19
+  int, schemas. Not run: `read-path/test/m4-real-bucket.int.test.ts` (throwaway RustFS).

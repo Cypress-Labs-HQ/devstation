@@ -17,6 +17,8 @@ import {
   RESOURCE_ATTRS,
   repoMatches,
   SessionSummarySchema,
+  DEFAULT_INSIGHT_SECTIONS,
+  INSIGHT_SECTION_KEYS,
   SpendRollupSchema,
   TelemetryGetInputSchema,
   TelemetryListInputSchema,
@@ -43,7 +45,9 @@ import {
   type RequestListItem,
   type SearchMatch,
   type Insights,
+  type InsightSection,
   type InsightsRow,
+  type PartialInsights,
   type SessionAgg,
   type SessionDetail,
   type SessionListItem,
@@ -81,6 +85,7 @@ import { decodeObject, strAttr, type DecodedRecord } from "./decode.ts";
 import { daysBetween, lifetimeAgg, sessionKeyOf } from "./index-core.ts";
 import { loadSessionMap, sessionKeyFromSummaryKey } from "./indexer.ts";
 import { redactIdentity } from "./redact.ts";
+import { ATTR_VALUE_MAX, matchAttributes, snippetOf, type SearchHit } from "./search-attrs.ts";
 import { classify, eventNameOf, sessionIdOf, tokenRow } from "./normalize.ts";
 import { RecordCache, decodePosCursor, encodePosCursor, recordsAfter, windowHours, type SessionRecord } from "./session-read.ts";
 import { discoverSignalPrefixes, getIndexJson, hourStartMs } from "./store-json.ts";
@@ -100,8 +105,6 @@ const RAW_GATHER = 100;
 const PAGE_FIRST_GATHER = 16;
 /** Decoded raw objects kept in memory across pages. */
 const RECORD_CACHE_OBJECTS = 64;
-const SNIPPET_MAX = 500;
-const ATTR_VALUE_MAX = 200;
 const SUMMARY_RAW_KEYS = 20;
 const SUMMARY_TURNS = 10;
 /** Turns per turns-view page before fitting the cap. */
@@ -170,19 +173,30 @@ function compareSearchKeys(a: string, b: string): number {
   return a < b ? 1 : a > b ? -1 : 0;
 }
 
-/** Insights without their per-tool, per-source and per-type lists (for tight caps). */
-function leanInsights(i: Insights): Insights {
+/** Insights without their per-tool, per-source and per-type lists (for tight caps); the same keys. */
+function leanInsights(i: PartialInsights): PartialInsights {
   return {
     ...i,
-    top_sources: [],
-    subagents: { ...i.subagents, by_type: [], tokens_by_type: [] },
-    cache: { ...i.cache, miss_causes: {} },
-    latency: { ...i.latency, slowest_tools: [] },
-    quality: { ...i.quality, tools: [] },
-    tools: [],
-    skills: [],
-    bash_commands: [],
+    ...(i.top_sources === undefined ? {} : { top_sources: [] }),
+    ...(i.subagents === undefined ? {} : { subagents: { ...i.subagents, by_type: [], tokens_by_type: [] } }),
+    ...(i.cache === undefined ? {} : { cache: { ...i.cache, miss_causes: {} } }),
+    ...(i.latency === undefined ? {} : { latency: { ...i.latency, slowest_tools: [] } }),
+    ...(i.quality === undefined ? {} : { quality: { ...i.quality, tools: [] } }),
+    ...(i.tools === undefined ? {} : { tools: [] }),
+    ...(i.skills === undefined ? {} : { skills: [] }),
+    ...(i.bash_commands === undefined ? {} : { bash_commands: [] }),
   };
+}
+
+function copyKey<K extends keyof Insights>(out: Pick<PartialInsights, K>, from: Pick<Insights, K>, k: K): void {
+  out[k] = from[k];
+}
+
+/** The insights keys of `sections` (default: DEFAULT_INSIGHT_SECTIONS). */
+export function pickSections(i: Insights, sections: readonly InsightSection[] = DEFAULT_INSIGHT_SECTIONS): PartialInsights {
+  const out: PartialInsights = {};
+  for (const s of sections) for (const k of INSIGHT_SECTION_KEYS[s]) copyKey(out, i, k);
+  return out;
 }
 
 export class Queries {
@@ -396,20 +410,20 @@ export class Queries {
 
   async get(raw: TelemetryGetInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<TelemetryGetOutput> {
     const input = TelemetryGetInputSchema.parse(raw);
-    if (input.kind === "agent") return this.getSession(input.id, input.view, input.cursor, capBytes);
+    if (input.kind === "agent") return this.getSession(input.id, input.view, input.cursor, capBytes, input.sections);
     // The input schema refuses this; kept for the type.
     if (input.view === "turns") throw new Error("view `turns` applies to kind `agent` only");
     return this.getTrace(input.id.toLowerCase(), input.view, decodeCursor(input.cursor), capBytes);
   }
 
-  private async getSession(id: string, view: "summary" | "timeline" | "raw" | "turns", cursor: string | undefined, cap: number): Promise<TelemetryGetOutput> {
+  private async getSession(id: string, view: "summary" | "timeline" | "raw" | "turns", cursor: string | undefined, cap: number, sections?: readonly InsightSection[]): Promise<TelemetryGetOutput> {
     const after = view === "turns" ? null : decodePosCursor(cursor);
     const found = await this.findSession(id);
     if (found === null) throw new NotFoundError(`no agent session ${id}`);
     const { key, summary } = found;
     const detail = await this.detailOf(summary.tool, summary.session_id);
     if (view === "summary") {
-      const v = this.sessionView(summary, detail);
+      const v = this.sessionView(summary, detail, sections);
       const out = (session: SessionView) => ({ view: "summary" as const, kind: "agent" as const, session, canonical: [], spans: [], source_keys: [key, sessionDetailKey(summary.tool, summary.session_id)] });
       const lean = { ...v, raw_keys: [], raw_keys_truncated: v.raw_keys_total > 0 };
       const leaner = { ...lean, turns: { count: v.turns.count, top: [] } };
@@ -460,7 +474,7 @@ export class Queries {
   }
 
   /** The compact session summary: counts, totals, insights, the costliest turns and the first raw keys. */
-  private sessionView(s: SessionSummary, detail: SessionDetail): SessionView {
+  private sessionView(s: SessionSummary, detail: SessionDetail, sections?: readonly InsightSection[]): SessionView {
     const agg = lifetimeAgg(detail);
     const keys = [...new Set(detail.entries.map((e) => e.k))].toSorted();
     const tokens = turnTokens(detail.turns);
@@ -495,7 +509,7 @@ export class Queries {
       error_count: s.error_count,
       totals: s.totals,
       by_model: s.by_model,
-      insights: toInsights(agg),
+      insights: pickSections(toInsights(agg), sections),
       turns: { count: turns.filter((t) => t.turn_id !== NONE).length, top: turns.slice(0, SUMMARY_TURNS) },
       raw_keys: keys.slice(0, SUMMARY_RAW_KEYS),
       raw_keys_total: keys.length,
@@ -622,7 +636,7 @@ export class Queries {
         if (input.kind === "agent" && input.service !== undefined && strAttr(rec, RESOURCE_ATTRS.serviceName) !== input.service) continue;
         const m = this.matchRecord(rec, needle, input.attributes);
         if (m === null) continue;
-        found.push({ match: this.searchMatch(rec, obj, at, m), pos: { f: w.from, t: w.to, k: key, i: ri + 1 } });
+        found.push({ match: this.searchMatch(rec, obj, at, m, input), pos: { f: w.from, t: w.to, k: key, i: ri + 1 } });
       }
     }
     const head = found.slice(0, input.limit);
@@ -642,8 +656,8 @@ export class Queries {
     });
   }
 
-  /** The matched text (for the snippet), or null when the record does not match. */
-  private matchRecord(rec: DecodedRecord, needle: string | undefined, attrs: Record<string, string | number | boolean> | undefined): { text: string; index: number } | null {
+  /** The matched text (for the snippet) and the attribute it is in, or null when the record does not match. */
+  private matchRecord(rec: DecodedRecord, needle: string | undefined, attrs: Record<string, string | number | boolean> | undefined): SearchHit | null {
     if (attrs !== undefined) {
       for (const [k, v] of Object.entries(attrs)) {
         const actual = rec.attributes[k] ?? rec.resource[k];
@@ -651,25 +665,28 @@ export class Queries {
         if (String(actual) !== String(v)) return null;
       }
     }
-    const candidates = [rec.body, rec.signal === "traces" ? rec.name : null, ...Object.values(rec.attributes).filter((v): v is string => typeof v === "string")];
+    const candidates: { text: string | null; key: string | null }[] = [
+      { text: rec.body, key: null },
+      { text: rec.signal === "traces" ? rec.name : null, key: null },
+      ...Object.entries(rec.attributes).flatMap(([key, v]) => (typeof v === "string" ? [{ text: v, key }] : [])),
+    ];
     if (needle === undefined) {
-      return { text: candidates.find((c) => c !== null) ?? rec.name ?? "", index: 0 };
+      return { text: candidates.find((c) => c.text !== null)?.text ?? rec.name ?? "", index: 0, length: 0, key: null };
     }
     for (const c of candidates) {
-      if (c === null) continue;
-      const i = c.toLowerCase().indexOf(needle);
-      if (i >= 0) return { text: c, index: i };
+      if (c.text === null) continue;
+      const i = c.text.toLowerCase().indexOf(needle);
+      if (i >= 0) return { text: c.text, index: i, length: needle.length, key: c.key };
     }
     return null;
   }
 
-  private searchMatch(rec: DecodedRecord, obj: Loaded, at: number, m: { text: string; index: number }): SearchMatch {
+  private searchMatch(rec: DecodedRecord, obj: Loaded, at: number, m: SearchHit, input: { fields?: string[] | undefined; verbose: boolean }): SearchMatch {
     const k = obj.parsed;
     const tool = k.kind === "agent" ? k.tool : null;
-    const start = Math.max(0, m.index - 150);
-    const snippet = truncate(`${start > 0 ? "…" : ""}${m.text.slice(start)}`, SNIPPET_MAX);
+    const attributes = matchAttributes(rec.attributes, { agent: k.kind === "agent", fields: input.fields, verbose: input.verbose, matchedKey: m.key });
     return {
-      source_key: obj.key,
+      ...(input.verbose ? { source_key: obj.key } : {}),
       signal: rec.signal,
       at: new Date(at).toISOString(),
       kind: k.kind,
@@ -679,8 +696,9 @@ export class Queries {
       trace_id: rec.traceId,
       session_id: tool === null ? null : sessionIdOf(tool, rec),
       name: tool === null ? (strAttr(rec, "event.name") ?? rec.name) : eventNameOf(tool, rec),
-      snippet,
-      attributes: shrinkStrings(rec.attributes, ATTR_VALUE_MAX),
+      // verbose keeps the previous snippet too.
+      snippet: snippetOf(m, input.verbose ? {} : attributes),
+      attributes,
     };
   }
 
@@ -844,7 +862,7 @@ export class Queries {
           tool_failure_rate: toolFailureRate(g.agg),
           tool_rejections: g.agg.errors.tool_rejected,
           compactions: g.agg.compactions.count,
-          ...(input.row_insights ? { insights: toInsights(g.agg) } : {}),
+          ...(input.row_insights ? { insights: pickSections(toInsights(g.agg), input.sections) } : {}),
         };
       })
       .toSorted((a, b) => b.totals.cost_usd - a.totals.cost_usd || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
@@ -859,7 +877,7 @@ export class Queries {
         prompts: overall.prompts,
         totals: aggTotals(overall),
         turns: { count: sortedCosts.length, cost_p50_usd: quantile(0.5), cost_p90_usd: quantile(0.9), cost_max_usd: sortedCosts.at(-1) ?? null },
-        insights: toInsights(overall),
+        insights: pickSections(toInsights(overall), input.sections),
       },
     };
     const start = Math.min(offset, rows.length);

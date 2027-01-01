@@ -10,7 +10,7 @@ import { AgentInsightsOutputSchema, CHECKPOINT_KEY, ConfigSchema, INDEX_FORMAT_V
 import { bashCommandClass } from "../src/bash-class.ts";
 import { createReadPathModule } from "../src/module.ts";
 import { IndexOutdatedError } from "../src/store-json.ts";
-import { FixedClock, bashResult, claudeEvent, claudeRequest, logsObject, makeDeps, memStore, putAll, type SynthLog } from "./helpers.ts";
+import { FixedClock, bashResult, claudeEvent, claudeRequest, logsObject, makeDeps, memStore, putAll, type SynthLog, ALL_SECTIONS, full } from "./helpers.ts";
 
 type Obj = { key: string; body: Uint8Array };
 const HOUR = 3_600_000;
@@ -60,8 +60,8 @@ const from = iso(T0 - 1000);
 describe("agent_insights bash_commands", () => {
   it("one row per command class, longest total time first, with failures, shares, percentiles, limit hits, subagent calls and mean result bytes", async () => {
     const { rp } = await readPath(objs);
-    const out = AgentInsightsOutputSchema.parse(await rp.insights({ from }));
-    const rows = out.overall.insights.bash_commands;
+    const out = AgentInsightsOutputSchema.parse(await rp.insights({ sections: ALL_SECTIONS, from }));
+    const rows = full(out.overall.insights).bash_commands;
     expect(rows.map((r) => [r.class, r.calls, r.total_ms])).toEqual([
       ["ci-watch", 1, 600_400],
       ["full-gate", 2, 180_500],
@@ -86,14 +86,14 @@ describe("agent_insights bash_commands", () => {
     expect(rows.find((r) => r.class === "read-search")).toMatchObject({ mean_result_bytes: 100 });
     expect(rows.find((r) => r.class === "git-commit-push")).toMatchObject({ rejections: 1, failure_rate: null, share_of_bash_ms: 0, p50_ms: null, max_ms: 0 });
     // The Bash tool row and the class rows count the same calls and time.
-    const bashTool = out.overall.insights.tools.find((t) => t.name === "Bash");
+    const bashTool = full(out.overall.insights).tools.find((t) => t.name === "Bash");
     expect(bashTool).toMatchObject({ calls: rows.reduce((n, r) => n + r.calls, 0), total_ms: bashMs });
   });
 
   it("no command text in the output: only class names and numbers", async () => {
     const { rp } = await readPath(objs);
-    const insights = JSON.stringify(await rp.insights({ from, group_by: "session", row_insights: true }));
-    const summary = JSON.stringify(await rp.get({ kind: "agent", id: S }));
+    const insights = JSON.stringify(await rp.insights({ sections: ALL_SECTIONS, from, group_by: "session", row_insights: true }));
+    const summary = JSON.stringify(await rp.get({ kind: "agent", id: S, sections: ALL_SECTIONS }));
     for (const text of [...Object.values(COMMANDS), "private-repo", "secret-notes", "hidden-branch", "internal.example", "pnpm test", "4242"]) {
       expect(insights).not.toContain(text);
       expect(summary).not.toContain(text);
@@ -103,15 +103,15 @@ describe("agent_insights bash_commands", () => {
   it("the window and the filters insights applies: tool, session, group rows", async () => {
     const other = logsObject("claude-code", [claudeRequest(S2, T0 + HOUR), bashResult(S2, T0 + HOUR + 1, { command: "pnpm install", ms: 4000 })], T0 + HOUR + 60_000, "logs_c");
     const { rp } = await readPath([...objs, other]);
-    expect((await rp.insights({ from, tool: "codex" })).overall.insights.bash_commands).toEqual([]);
-    const onlyS2 = (await rp.insights({ from, session: S2 })).overall.insights.bash_commands;
+    expect(full((await rp.insights({ sections: ALL_SECTIONS, from, tool: "codex" })).overall.insights).bash_commands).toEqual([]);
+    const onlyS2 = full((await rp.insights({ sections: ALL_SECTIONS, from, session: S2 })).overall.insights).bash_commands;
     expect(onlyS2.map((r) => [r.class, r.calls, r.share_of_bash_ms])).toEqual([["install", 1, 1]]);
     // A window that ends before S2's call leaves it out.
-    const early = (await rp.insights({ from, to: iso(T0 + HOUR - 1) })).overall.insights.bash_commands;
+    const early = full((await rp.insights({ sections: ALL_SECTIONS, from, to: iso(T0 + HOUR - 1) })).overall.insights).bash_commands;
     expect(early.some((r) => r.class === "install")).toBe(false);
-    const bySession = await rp.insights({ from, group_by: "session", row_insights: true });
-    expect(bySession.rows.find((r) => r.key === S2)?.insights?.bash_commands.map((r) => r.class)).toEqual(["install"]);
-    expect(bySession.rows.find((r) => r.key === S)?.insights?.bash_commands.some((r) => r.class === "install")).toBe(false);
+    const bySession = await rp.insights({ sections: ALL_SECTIONS, from, group_by: "session", row_insights: true });
+    expect(bySession.rows.find((r) => r.key === S2)?.insights?.bash_commands?.map((r) => r.class)).toEqual(["install"]);
+    expect(bySession.rows.find((r) => r.key === S)?.insights?.bash_commands?.some((r) => r.class === "install")).toBe(false);
   });
 
   it("property: per class, the rows equal the Bash records in the window; rows add up to the Bash tool row; a rebuild gives the same", async () => {
@@ -136,7 +136,7 @@ describe("agent_insights bash_commands", () => {
           logsObject("claude-code", recs.slice(half), T0 + 2 * HOUR, "logs_b"),
         ]);
         const w = { from: iso(T0 + lo), to: iso(T0 + hi) };
-        const got = (await rp.insights(w)).overall.insights;
+        const got = full((await rp.insights({ ...w, sections: ALL_SECTIONS })).overall.insights);
         const inWindow = calls.filter((c) => c.offset >= lo && c.offset <= hi);
         const expected = new Map<string, Partial<BashCommandRow>>();
         for (const c of inWindow) {
@@ -158,7 +158,7 @@ describe("agent_insights bash_commands", () => {
         expect(rows.reduce((n, r) => n + r.calls, 0)).toBe(bash?.calls ?? 0);
         expect(rows.reduce((n, r) => n + r.total_ms, 0)).toBe(bash?.total_ms ?? 0);
         await rp.rebuildIndex();
-        expect((await rp.insights(w)).overall.insights.bash_commands).toEqual(rows);
+        expect(full((await rp.insights({ ...w, sections: ALL_SECTIONS })).overall.insights).bash_commands).toEqual(rows);
       }),
       { numRuns: 30 },
     );
@@ -171,8 +171,8 @@ describe("agent_insights bash_commands", () => {
     await store.put(CHECKPOINT_KEY, JSON.stringify({ schema_version: 3, updated_at: iso(T0), prefixes: {} }));
     await store.put(summaryKey, JSON.stringify({ schema_version: 3 }));
     expect((await rp.indexOnce()).objects_read).toBe(0);
-    await expect(rp.insights({ from })).rejects.toBeInstanceOf(IndexOutdatedError);
+    await expect(rp.insights({ sections: ALL_SECTIONS, from })).rejects.toBeInstanceOf(IndexOutdatedError);
     await rp.rebuildIndex();
-    expect((await rp.insights({ from })).overall.insights.bash_commands.map((r) => r.class)).toContain("full-gate");
+    expect(full((await rp.insights({ sections: ALL_SECTIONS, from })).overall.insights).bash_commands.map((r) => r.class)).toContain("full-gate");
   });
 });

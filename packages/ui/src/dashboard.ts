@@ -4,9 +4,12 @@
  * from the `overall` insights of one agent_insights call with the screen's filters, so the screen
  * shows the MCP numbers.
  */
-import type { AgentInsightsOutput, AgentTool, Insights, ToolRow } from "@devstation/contracts";
+import type { AgentInsightsOutput, AgentTool, InsightSection, Insights, ToolRow } from "@devstation/contracts";
 import { formatCount, formatDuration, formatPct, formatUsd } from "./format.ts";
 import { html, type Html } from "./html.ts";
+
+/** The agent_insights sections the dashboard shows (the screen asks for exactly these). */
+export const DASHBOARD_SECTIONS: readonly InsightSection[] = ["cost", "cache", "subagents", "tools", "skills"];
 
 export const TOOL_LABELS: Record<AgentTool, string> = { "claude-code": "Claude Code", codex: "Codex" };
 
@@ -23,7 +26,7 @@ function emptyRow(cols: number, text: string): Html {
 }
 
 /** Hit rate = cache_read / (input + cache_read + cache_write), as in agent_insights. */
-function cachePanel(i: Insights, tool: AgentTool | null): Html {
+function cachePanel(i: Pick<Insights, "cache">, tool: AgentTool | null): Html {
   return html`<section class="panel" data-panel="cache"><h2>Cache hit rate</h2><div class="stat" data-cache="${tool ?? "all"}"><div class="stat-value" data-hit-rate="${i.cache.hit_rate ?? ""}">${formatPct(i.cache.hit_rate)}</div></div>
     <p class="muted">Cache read tokens ÷ (input + cache read + cache write) tokens.</p></section>`;
 }
@@ -33,7 +36,7 @@ function splitRow(label: string, cls: string, t: { input_tokens: number; output_
 }
 
 /** Main agent vs subagents (by type) vs side calls. */
-function tokensPanel(i: Insights, active: boolean, tool: AgentTool | null): Html {
+function tokensPanel(i: Pick<Insights, "cost_split" | "subagents">, active: boolean, tool: AgentTool | null): Html {
   const c = i.cost_split;
   return html`<section class="panel" data-panel="tokens"><h2>Tokens: main agent, subagents, side calls</h2>
     <table class="splits"><thead><tr><th>Category</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th><th class="num">Cache write</th><th class="num">Cost</th></tr></thead><tbody>
@@ -57,13 +60,13 @@ function toolTable(kind: "tool" | "skill", rows: readonly ToolRow[], emptyText: 
   </tbody></table>`;
 }
 
-function toolsPanel(i: Insights, tool: AgentTool | null): Html {
+function toolsPanel(i: Pick<Insights, "tools">, tool: AgentTool | null): Html {
   return html`<section class="panel" data-panel="tools"><h2>Tools</h2>
     ${toolTable("tool", i.tools, "No tool calls in this window.")}
     <p class="muted">By total time, at most 25.${tool === null ? " A tool name both agents report (an MCP tool, say) is one row." : ""} MCP tools show as <code>mcp__server__tool</code> when the record names them (OTEL_LOG_TOOL_DETAILS=1), else <code>mcp_tool</code>.${tool === "claude-code" ? "" : " Sizes are Claude Code's; Codex reports none."}</p></section>`;
 }
 
-function skillsPanel(i: Insights, tool: AgentTool | null): Html {
+function skillsPanel(i: Pick<Insights, "skills">, tool: AgentTool | null): Html {
   if (tool === "codex") return html`<section class="panel" data-panel="skills"><h2>Skills</h2><p class="muted" data-no-skills>Codex telemetry does not identify skill use.</p></section>`;
   return html`<section class="panel" data-panel="skills"><h2>Skills</h2>
     ${toolTable("skill", i.skills, "No skill use recorded yet.")}
@@ -72,6 +75,10 @@ function skillsPanel(i: Insights, tool: AgentTool | null): Html {
 
 /** The dashboard panels for the screen's window, agent and repos: one set of figures. */
 export function renderDashboard(out: AgentInsightsOutput, tool: AgentTool | null): Html {
-  const i = out.overall.insights;
+  const { cache, cost_split, subagents, tools, skills } = out.overall.insights;
+  if (cache === undefined || cost_split === undefined || subagents === undefined || tools === undefined || skills === undefined) {
+    return html`<p class="muted" data-dashboard-missing>The insights lack a dashboard section.</p>`;
+  }
+  const i = { cache, cost_split, subagents, tools, skills };
   return html`<div class="dashboard">${cachePanel(i, tool)}${tokensPanel(i, out.overall.sessions > 0, tool)}</div>${toolsPanel(i, tool)}${skillsPanel(i, tool)}`;
 }

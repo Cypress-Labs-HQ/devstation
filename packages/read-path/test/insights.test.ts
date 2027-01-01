@@ -26,7 +26,7 @@ import { createReadPathModule, type ReadPath } from "../src/module.ts";
 import { tokenRow } from "../src/normalize.ts";
 import { IndexOutdatedError } from "../src/store-json.ts";
 import { addTotals, totalsOfRow } from "../src/totals.ts";
-import { FixedClock, claudeEvent, claudeRequest, indexSnapshot, logsObject, makeDeps, memStore, putAll, synthObject, tracesObject, type SynthCall } from "./helpers.ts";
+import { FixedClock, claudeEvent, claudeRequest, indexSnapshot, logsObject, makeDeps, memStore, putAll, synthObject, tracesObject, type SynthCall, ALL_SECTIONS, full } from "./helpers.ts";
 
 type Obj = { key: string; body: Uint8Array };
 const MIN = 60_000;
@@ -147,7 +147,7 @@ describe("input validation", () => {
     await expect(rp.list({ kind: "agent", ...inverted })).rejects.toThrow(/`from` is after `to`/);
     await expect(rp.search({ kind: "agent", query: "x", ...inverted })).rejects.toThrow(/`from` is after `to`/);
     await expect(rp.spend({ ...inverted })).rejects.toThrow(/`from` is after `to`/);
-    await expect(rp.insights({ ...inverted })).rejects.toThrow(/`from` is after `to`/);
+    await expect(rp.insights({ sections: ALL_SECTIONS, ...inverted })).rejects.toThrow(/`from` is after `to`/);
     await expect(rp.list({ kind: "app", tool: "codex" })).rejects.toThrow(/kind `agent` only/);
     const codex = await rp.list({ kind: "agent", service: "codex_exec" });
     expect(codex.items.map((i) => ("tool" in i ? i.tool : null))).toEqual(["codex"]);
@@ -164,7 +164,7 @@ describe("compact session summary", () => {
       logsObject("claude-code", [claudeRequest(s, T0 + i * 20_000, { promptId: `p${i % 40}`, source: i % 3 === 0 ? "agent:builtin:Explore" : "repl_main_thread" })], T0 + i * 20_000 + 1000, `logs_${i.toString().padStart(4, "0")}`),
     );
     const { rp } = await readPath(objs);
-    const out = TelemetryGetOutputSchema.parse(await rp.get({ kind: "agent", id: s }));
+    const out = TelemetryGetOutputSchema.parse(await rp.get({ kind: "agent", id: s, sections: ALL_SECTIONS }));
     if (out.view !== "summary" || out.session === null) throw new Error("expected summary");
     const bytes = Buffer.byteLength(JSON.stringify(out));
     expect(bytes).toBeLessThan(8_000);
@@ -204,9 +204,9 @@ describe("records without a session id are attached by trace id", () => {
     const raw = TelemetryGetOutputSchema.parse(await rp.get({ kind: "agent", id: conv, view: "raw" }));
     if (raw.view !== "raw") throw new Error("expected raw");
     expect(raw.records).toHaveLength(6); // run_turn, 4 orphans of `trace`, the prompt
-    const sum = TelemetryGetOutputSchema.parse(await rp.get({ kind: "agent", id: conv }));
+    const sum = TelemetryGetOutputSchema.parse(await rp.get({ kind: "agent", id: conv, sections: ALL_SECTIONS }));
     if (sum.view !== "summary" || sum.session === null) throw new Error("expected summary");
-    expect(sum.session.insights.latency.time_ms.receive_wait).toBe(500);
+    expect(full(sum.session.insights).latency.time_ms.receive_wait).toBe(500);
     expect(sum.session.raw_keys_total).toBe(4);
   });
 
@@ -358,37 +358,38 @@ describe("session insights", () => {
 
   it("counts every error kind, splits cost main/subagent/side, and reports cache, latency, quality and turns", async () => {
     const { rp } = await readPath(objs());
-    const out = TelemetryGetOutputSchema.parse(await rp.get({ kind: "agent", id: s }));
+    const out = TelemetryGetOutputSchema.parse(await rp.get({ kind: "agent", id: s, sections: ALL_SECTIONS }));
     if (out.view !== "summary" || out.session === null) throw new Error("expected summary");
     const v = out.session;
+    const vi = full(v.insights);
     // Bug 10: /compact is a command, not a prompt.
     expect([v.prompt_count, v.command_count]).toEqual([1, 1]);
     // Bug 5: errors by kind.
-    expect(v.insights.quality.errors).toEqual({ api_error: 1, api_retries_exhausted: 1, internal_error: 1, tool_failure: 1, tool_rejected: 1 });
+    expect(vi.quality.errors).toEqual({ api_error: 1, api_retries_exhausted: 1, internal_error: 1, tool_failure: 1, tool_rejected: 1 });
     expect(v.error_count).toBe(5);
-    expect(v.insights.quality.retries_exhausted_attempts).toBe(11);
-    expect(v.insights.quality.retries_exhausted_ms).toBe(266_000);
-    expect(v.insights.quality.max_tokens_stops).toBe(1);
-    expect(v.insights.quality.compactions).toEqual({ count: 1, auto: 1, manual: 0, pre_tokens: 150_000, post_tokens: 50_000, duration_ms: 60_000 });
-    expect(v.insights.quality.tools.find((t) => t.tool === "Bash")).toEqual({ tool: "Bash", calls: 1, failures: 1, rejections: 1, failure_rate: 1 });
-    expect(v.insights.quality.tool_failure_rate).toBe(0.5);
+    expect(vi.quality.retries_exhausted_attempts).toBe(11);
+    expect(vi.quality.retries_exhausted_ms).toBe(266_000);
+    expect(vi.quality.max_tokens_stops).toBe(1);
+    expect(vi.quality.compactions).toEqual({ count: 1, auto: 1, manual: 0, pre_tokens: 150_000, post_tokens: 50_000, duration_ms: 60_000 });
+    expect(vi.quality.tools.find((t) => t.tool === "Bash")).toEqual({ tool: "Bash", calls: 1, failures: 1, rejections: 1, failure_rate: 1 });
+    expect(vi.quality.tool_failure_rate).toBe(0.5);
     // A: cost split.
-    expect(v.insights.cost_split.main.cost_usd).toBe(2.5);
-    expect(v.insights.cost_split.subagent.cost_usd).toBe(0.25);
-    expect(v.insights.cost_split.side.cost_usd).toBe(0.125);
-    expect(v.insights.top_sources[0]).toMatchObject({ source: "repl_main_thread", category: "main", requests: 2 });
-    expect(v.insights.subagents.by_type).toEqual([{ type: "Explore", count: 1, total_tokens: 1234, tool_uses: 3, duration_ms: 4000 }]);
+    expect(vi.cost_split.main.cost_usd).toBe(2.5);
+    expect(vi.cost_split.subagent.cost_usd).toBe(0.25);
+    expect(vi.cost_split.side.cost_usd).toBe(0.125);
+    expect(vi.top_sources[0]).toMatchObject({ source: "repl_main_thread", category: "main", requests: 2 });
+    expect(vi.subagents.by_type).toEqual([{ type: "Explore", count: 1, total_tokens: 1234, tool_uses: 3, duration_ms: 4000 }]);
     // Subagent tokens by type, from the `agent:*` query sources.
-    expect(v.insights.subagents.tokens_by_type).toEqual([{ type: "Explore", requests: 1, input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.25 }]);
+    expect(vi.subagents.tokens_by_type).toEqual([{ type: "Explore", requests: 1, input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.25 }]);
     // C: cache.
-    expect(v.insights.cache).toMatchObject({ read_tokens: 900, write_5m_tokens: 3, write_1h_tokens: 7, outcomes: { hit: 1 } });
-    expect(v.insights.cache.hit_rate).toBeCloseTo(900 / (130 + 900), 4);
+    expect(vi.cache).toMatchObject({ read_tokens: 900, write_5m_tokens: 3, write_1h_tokens: 7, outcomes: { hit: 1 } });
+    expect(vi.cache.hit_rate).toBeCloseTo(900 / (130 + 900), 4);
     // D: latency.
-    expect(v.insights.latency.ttft_ms).toMatchObject({ count: 2, max: 800, mean: 600 });
-    expect(v.insights.latency.ttft_ms.p50).toBeGreaterThanOrEqual(400);
-    expect(v.insights.latency.ttft_ms.p50).toBeLessThanOrEqual(440);
-    expect(v.insights.latency.time_ms).toMatchObject({ api: 4000, tool: 35, blocked_on_user: 2000 });
-    expect(v.insights.latency.slowest_tools[0]).toMatchObject({ tool: "Bash", total_ms: 30 });
+    expect(vi.latency.ttft_ms).toMatchObject({ count: 2, max: 800, mean: 600 });
+    expect(vi.latency.ttft_ms.p50).toBeGreaterThanOrEqual(400);
+    expect(vi.latency.ttft_ms.p50).toBeLessThanOrEqual(440);
+    expect(vi.latency.time_ms).toMatchObject({ api: 4000, tool: 35, blocked_on_user: 2000 });
+    expect(vi.latency.slowest_tools[0]).toMatchObject({ tool: "Bash", total_ms: 30 });
     // B: turns, costliest first.
     expect(v.turn_count).toBe(3);
     expect(v.turns.top.map((t) => [t.turn_id, t.totals.cost_usd])).toEqual([
@@ -407,7 +408,7 @@ describe("session insights", () => {
       claudeEvent(s, T0 + i * 1000 + 2, "subagent_completed", { agent_type: `agent-type-${i % 20}`, total_tokens: i, total_tool_uses: 1, duration_ms: i }),
     ]).flat();
     const { rp } = await readPath([logsObject("claude-code", recs, T0 + 400_000, "logs_big")], NOW, MIN_RESPONSE_CAP_BYTES);
-    for (const run of [(c: number) => rp.queries.get({ kind: "agent", id: s }, c), (c: number) => rp.queries.insights({ group_by: "session" }, c)]) {
+    for (const run of [(c: number) => rp.queries.get({ kind: "agent", id: s, sections: ALL_SECTIONS }, c), (c: number) => rp.queries.insights({ sections: ALL_SECTIONS, group_by: "session" }, c)]) {
       const r = await cappedResult(MIN_RESPONSE_CAP_BYTES, run);
       expect(r.isError ?? false).toBe(false);
       expect(Buffer.byteLength(JSON.stringify(r))).toBeLessThanOrEqual(MIN_RESPONSE_CAP_BYTES);
@@ -420,12 +421,12 @@ describe("session insights", () => {
     const w = { from: "2026-12-18T00:00:00.000Z", to: iso(NOW) };
     const spend = await rp.spend(w);
     for (const group_by of ["session", "tool", "day", "worktree"] as const) {
-      const out = AgentInsightsOutputSchema.parse(await rp.insights({ group_by, ...w }));
+      const out = AgentInsightsOutputSchema.parse(await rp.insights({ sections: ALL_SECTIONS, group_by, ...w }));
       expect(out.overall.totals).toEqual(spend.totals);
       expect(out.rows.reduce<TokenTotals>((t, r) => addTotals(t, r.totals), zeroTotals())).toEqual(spend.totals);
       expect(out.overall.sessions).toBe(3);
     }
-    const bySession = await rp.insights({ group_by: "session", ...w });
+    const bySession = await rp.insights({ sections: ALL_SECTIONS, group_by: "session", ...w });
     expect(bySession.rows[0]).toMatchObject({ key: s, cost_main_usd: 2.5, cost_subagent_usd: 0.25, cost_side_usd: 0.125, tool_rejections: 1, compactions: 1 });
     expect(bySession.overall.turns.count).toBeGreaterThanOrEqual(3);
     expect(bySession.overall.turns.cost_max_usd).toBe(2);
@@ -433,10 +434,10 @@ describe("session insights", () => {
 
   it("Codex: a tool call nested in a code-mode exec is not counted again", async () => {
     const { rp } = await readPath(fixtureObjects({ at: new Date(T0) }), T0 + HOUR);
-    const out = await rp.get({ kind: "agent", id: "01a2875c-bfa6-7751-859e-61812950c835" });
+    const out = await rp.get({ kind: "agent", id: "01a2875c-bfa6-7751-859e-61812950c835", sections: ALL_SECTIONS });
     if (out.view !== "summary" || out.session === null) throw new Error("expected summary");
     expect(out.session.tool_call_count).toBe(1);
-    expect(out.session.insights.quality.tools.map((t) => t.tool).toSorted()).toEqual(["exec", "exec_command"]);
+    expect(full(out.session.insights).quality.tools.map((t) => t.tool).toSorted()).toEqual(["exec", "exec_command"]);
   });
 });
 

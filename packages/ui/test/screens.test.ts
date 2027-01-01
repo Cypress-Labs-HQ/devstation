@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
-import { SETTING_PATHS, UI_PATHS, defaultConfig, type ConfigView } from "@devstation/contracts";
+import { InsightsSchema, SETTING_PATHS, UI_PATHS, defaultConfig, type ConfigView } from "@devstation/contracts";
 import { createApiClient, type ApiClient } from "../src/api.ts";
 import { createMock, EXAMPLE_NOW, type Mock } from "../src/mock/data.ts";
 import { parseUiPath } from "../src/routes.ts";
 import { EMPTY_DRAFT, draftSet, loadScreen, POLL_MS, purgeInput, refreshDue, SESSIONS_REFRESH_MS, runPurge, runWorktreeAction, saveSettings, type ScreenData } from "../src/screens.ts";
-import { renderDashboard } from "../src/dashboard.ts";
+import { DASHBOARD_SECTIONS, renderDashboard } from "../src/dashboard.ts";
 import { renderBanner, renderScreen, renderToasts } from "../src/views.ts";
 import { agentBytesSince } from "../src/storage-view.ts";
 
@@ -221,8 +221,8 @@ describe("screens on mock data (logic level)", () => {
       expect(d.tool).toBe(tool);
       const out = renderScreen(d, NOW).value;
       // The same numbers agent_insights serves for the window and agent.
-      const ins = await api.call("agentInsights", { body: { from, to: NOW.toISOString(), ...(tool === null ? {} : { tool }) } });
-      const i = ins.overall.insights;
+      const ins = await api.call("agentInsights", { body: { from, to: NOW.toISOString(), ...(tool === null ? {} : { tool }), sections: [...DASHBOARD_SECTIONS] } });
+      const i = InsightsSchema.pick({ cache: true, subagents: true, tools: true }).parse(ins.overall.insights);
       expect(attr(out, "data-cache"), q).toEqual([tool ?? "all"]);
       expect(attr(out, "data-hit-rate"), q).toEqual([String(i.cache.hit_rate ?? "")]);
       expect(attr(out, "data-split"), q).toEqual(["main", "subagent", ...i.subagents.tokens_by_type.map((t) => `subagent:${t.type}`), "side"]);
@@ -253,7 +253,7 @@ describe("screens on mock data (logic level)", () => {
     const mock = await createMock({ now: NOW });
     const ins = await inProcess(mock).call("agentInsights", { body: { tool: "claude-code" } });
     const skill = { name: "pdf", calls: 4, failures: 1, rejections: 0, failure_rate: 0.25, total_ms: 9000, p50_ms: 2000, p90_ms: 3000, mean_input_bytes: 120, mean_result_bytes: 4000 };
-    const i = ins.overall.insights;
+    const i = InsightsSchema.parse(ins.overall.insights);
     const ci = {
       ...i,
       cache: { ...i.cache, hit_rate: 0.8123, read_tokens: 8123, write_tokens: 77 },

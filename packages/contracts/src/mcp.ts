@@ -259,6 +259,35 @@ export const InsightsSchema = z.object({
 });
 export type Insights = z.infer<typeof InsightsSchema>;
 
+/**
+ * `sections` of agent_insights and the telemetry_get summary: the insights parts to return. cost =
+ * cost_split + top_sources; every other section is the insights key of the same name.
+ */
+export const InsightSectionSchema = z.enum(["cost", "subagents", "cache", "latency", "quality", "tools", "skills", "bash_commands"]);
+export type InsightSection = z.infer<typeof InsightSectionSchema>;
+export const INSIGHT_SECTIONS: readonly InsightSection[] = InsightSectionSchema.options;
+export const INSIGHT_SECTION_KEYS: Readonly<Record<InsightSection, readonly (keyof Insights)[]>> = {
+  cost: ["cost_split", "top_sources"],
+  subagents: ["subagents"],
+  cache: ["cache"],
+  latency: ["latency"],
+  quality: ["quality"],
+  tools: ["tools"],
+  skills: ["skills"],
+  bash_commands: ["bash_commands"],
+};
+/** Without `sections`: the compact parts (a few KB); the tables (tools, skills, bash_commands, subagents) on request. */
+export const DEFAULT_INSIGHT_SECTIONS: readonly InsightSection[] = ["cost", "cache", "latency", "quality"];
+/** Insights holding only the requested sections' keys. */
+export const PartialInsightsSchema = InsightsSchema.partial();
+export type PartialInsights = z.infer<typeof PartialInsightsSchema>;
+
+const SectionsInput = z
+  .array(InsightSectionSchema)
+  .min(1)
+  .optional()
+  .describe("Insights parts; default cost, cache, latency, quality.");
+
 export const TurnRowSchema = z.object({
   turn_id: z.string(),
   started_at: isoTime,
@@ -297,7 +326,8 @@ export const SessionViewSchema = z.object({
   error_count: count,
   totals: TokenTotalsSchema,
   by_model: z.record(z.string(), TokenTotalsSchema),
-  insights: InsightsSchema,
+  /** The requested `sections` (default: cost, cache, latency, quality). */
+  insights: PartialInsightsSchema,
   turns: z.object({
     count,
     /** The costliest turns (at most 10). `(none)` holds records without a turn id. */
@@ -321,9 +351,11 @@ export const TelemetryGetInputSchema = z
       .default("summary")
       .describe("`turns` (agent only): one row per turn, in start order, with the prompt text (first 300 characters) next to the turn's cost, requests and tool calls."),
     cursor: z.string().optional().describe("Agent timeline/raw cursors encode a position: paging returns each record once, for any page size."),
+    sections: SectionsInput,
   })
   .strict()
-  .refine((i) => !(i.kind === "app" && i.view === "turns"), { error: "view `turns` applies to kind `agent` only", path: ["view"] });
+  .refine((i) => !(i.kind === "app" && i.view === "turns"), { error: "view `turns` applies to kind `agent` only", path: ["view"] })
+  .refine((i) => i.sections === undefined || (i.kind === "agent" && i.view === "summary"), { error: "`sections` applies to the agent summary view only", path: ["sections"] });
 export type TelemetryGetInput = z.input<typeof TelemetryGetInputSchema>;
 
 export const TimelineEntrySchema = z.object({
@@ -454,14 +486,27 @@ export const TelemetrySearchInputSchema = z
     ...Window,
     limit: z.number().int().min(1).max(200).default(50),
     cursor: z.string().optional().describe("From a previous `next_cursor`; repeat the other inputs unchanged."),
+    fields: z
+      .array(z.string().min(1))
+      .min(1)
+      .max(50)
+      .optional()
+      .describe("Only these attributes, strings up to 4 KB."),
+    verbose: z.boolean().default(false).describe("Every attribute as stored (cut at 200 chars) and source_key."),
   })
   .strict()
   .refine((i) => i.query !== undefined || i.attributes !== undefined, "give query or attributes")
   .refine(windowOrdered, WINDOW_ORDER);
 export type TelemetrySearchInput = z.input<typeof TelemetrySearchInputSchema>;
 
+/** Longest string kept in an attribute named in `fields`. */
+export const SEARCH_FIELD_MAX = 4096;
+/** Longest command (`full_command`, `command`, `cmd`) kept in the attribute the query matched. */
+export const SEARCH_COMMAND_MAX = 2048;
+
 export const SearchMatchSchema = z.object({
-  source_key: z.string(),
+  /** With `verbose` only. */
+  source_key: z.string().optional(),
   signal: z.enum(["logs", "traces", "metrics"]),
   at: isoTime.nullable(),
   kind: KindSchema,
@@ -471,8 +516,13 @@ export const SearchMatchSchema = z.object({
   trace_id: z.string().nullable(),
   session_id: z.string().nullable(),
   name: z.string().nullable(),
-  /** Matched text with context, at most 500 chars. */
+  /** Matched text with context, at most 500 chars; 160 when `attributes` already show the matched text. */
   snippet: z.string(),
+  /**
+   * Default: without constant or id noise (provider, plan, terminal, sequence, request and tool-use
+   * ids, the session id, duplicates of kept keys); JSON strings parsed; strings cut at 200 chars, except
+   * commands (`full_command`, `command`, `cmd`) in the attribute the query matched, kept up to 2 KB.
+   */
   attributes: z.record(z.string(), z.unknown()),
 });
 export type SearchMatch = z.infer<typeof SearchMatchSchema>;
@@ -541,7 +591,8 @@ export const AgentInsightsInputSchema = z
     worktree: z.string().optional(),
     repo: RepoFilterSchema.optional().describe("The session's repo, or a list of repos matching any of them (see telemetry_list)."),
     session: z.string().optional().describe("Restrict to one session id."),
-    row_insights: z.boolean().default(false).describe("Add each row's full insights (cache, cost split, tools, skills); rows page to stay under the cap."),
+    sections: SectionsInput,
+    row_insights: z.boolean().default(false).describe("Add each row's insights (the same sections); rows page to stay under the cap."),
     limit: z.number().int().min(1).max(200).default(50),
     cursor: z.string().optional(),
   })
@@ -566,8 +617,8 @@ export const InsightsRowSchema = z.object({
   tool_failure_rate: rate,
   tool_rejections: count,
   compactions: count,
-  /** With `row_insights`: the row's insights (lists emptied when the row would not fit the cap). */
-  insights: InsightsSchema.optional(),
+  /** With `row_insights`: the row's insights, same sections (lists emptied when the row would not fit the cap). */
+  insights: PartialInsightsSchema.optional(),
 });
 export type InsightsRow = z.infer<typeof InsightsRowSchema>;
 
@@ -582,7 +633,8 @@ export const AgentInsightsOutputSchema = z.object({
     totals: TokenTotalsSchema,
     /** Turns that started in the window, with per-turn cost (whole turn). */
     turns: z.object({ count, cost_p50_usd: z.number().nonnegative().nullable(), cost_p90_usd: z.number().nonnegative().nullable(), cost_max_usd: z.number().nonnegative().nullable() }),
-    insights: InsightsSchema,
+    /** The requested `sections` (default: cost, cache, latency, quality). */
+    insights: PartialInsightsSchema,
   }),
   /** Sorted by cost, highest first. */
   rows: z.array(InsightsRowSchema),
@@ -607,6 +659,31 @@ export function githubRepoMatches(filter: RepoFilter | undefined, repo: string |
   return (typeof filter === "string" ? [filter] : filter).some((f) => f.toLowerCase() === r || f.toLowerCase() === name);
 }
 
+/** Row fields of agent_outcomes (`fields`); `repo` and `number` are always returned. */
+export const OutcomeFieldSchema = z.enum([
+  "title",
+  "url",
+  "state",
+  "created_at",
+  "merged_at",
+  "closed_at",
+  "hours_open",
+  "sessions",
+  "cost_usd",
+  "requests",
+  "turns",
+  "ci_runs",
+  "ci_failures",
+  "first_run_passed",
+  "fix_rounds",
+  "additions",
+  "deletions",
+  "checked_at",
+]);
+export type OutcomeField = z.infer<typeof OutcomeFieldSchema>;
+/** Without `fields`: every row field but the timestamps `hours_open` and `state` already summarize. */
+export const DEFAULT_OUTCOME_FIELDS: readonly OutcomeField[] = OutcomeFieldSchema.options.filter((f) => f !== "created_at" && f !== "closed_at" && f !== "checked_at");
+
 export const AgentOutcomesInputSchema = z
   .object({
     from: isoTime.optional().describe("Start of the window, ISO 8601, inclusive. Default: 7 days before `to`."),
@@ -614,6 +691,11 @@ export const AgentOutcomesInputSchema = z
     tool: AgentToolSchema.optional().describe("Only sessions of this agent."),
     repo: RepoFilterSchema.optional().describe("GitHub repo `owner/name` or just `name`, or a list matching any of them."),
     state: z.enum(["open", "closed", "merged"]).optional().describe("Only PRs in this state (rows and totals; `window` is unaffected)."),
+    fields: z
+      .array(OutcomeFieldSchema)
+      .min(1)
+      .optional()
+      .describe("Row fields besides repo and number; default all but created_at, closed_at, checked_at."),
     limit: z.number().int().min(1).max(200).default(50),
     cursor: z.string().optional(),
   })
@@ -654,6 +736,10 @@ export const OutcomeRowSchema = z.object({
 });
 export type OutcomeRow = z.infer<typeof OutcomeRowSchema>;
 
+/** A returned row: `repo`, `number` and the requested `fields`. */
+export const OutcomeRowOutSchema = OutcomeRowSchema.partial().required({ repo: true, number: true });
+export type OutcomeRowOut = z.infer<typeof OutcomeRowOutSchema>;
+
 export const AgentOutcomesOutputSchema = z.object({
   from: isoTime,
   to: isoTime,
@@ -688,7 +774,7 @@ export const AgentOutcomesOutputSchema = z.object({
     linked_sessions: count,
   }),
   /** Newest PR first. */
-  rows: z.array(OutcomeRowSchema),
+  rows: z.array(OutcomeRowOutSchema),
   next_cursor: z.string().nullable(),
 });
 export type AgentOutcomesOutput = z.infer<typeof AgentOutcomesOutputSchema>;
@@ -704,13 +790,13 @@ export const MCP_TOOLS = {
   },
   telemetry_get: {
     description:
-      "Return one agent session or one app trace. view=summary (default; compact, with insights and the costliest turns), timeline (ordered steps; user_prompt entries carry the prompt text, up to 2 KB), raw (original OTLP records, paged) or, for agent sessions, turns (one row per turn in start order: the prompt's first 300 characters next to cost_usd, requests, tool_calls, errors and duration; paged: what was spent on what, in one call).",
+      "Return one agent session or one app trace. view=summary (default; compact, with the costliest turns and insights `sections`), timeline (ordered steps; user_prompt entries carry the prompt, up to 2 KB), raw (original OTLP records, paged) or, for agent sessions, turns (one row per turn in start order: the prompt's first 300 characters next to cost_usd, requests, tool_calls, errors and duration; paged).",
     input: TelemetryGetInputSchema,
     output: TelemetryGetOutputSchema,
   },
   telemetry_search: {
     description:
-      "Find records by text or attribute in a window of at most 7 days: the query matches bodies and every string attribute, so words of a prompt find its user_prompt record (Claude `prompt`, Codex `codex.user_prompt`). A bounded scan, not an index lookup; page with next_cursor.",
+      "Find records by text or attribute in a window of at most 7 days: the query matches bodies and every string attribute, so words of a prompt find its user_prompt record (Claude `prompt`, Codex `codex.user_prompt`). A bounded scan, not an index lookup; page with next_cursor. Attributes are compact (noise dropped, JSON parsed, a matched command kept up to 2 KB); `fields` picks attributes, `verbose` returns all.",
     input: TelemetrySearchInputSchema,
     output: TelemetrySearchOutputSchema,
   },
@@ -721,13 +807,13 @@ export const MCP_TOOLS = {
   },
   agent_insights: {
     description:
-      "Agent quality, latency and token efficiency over a time window, grouped by session, tool, day, worktree or repo: cost split main/subagent/side, cache hit rate and writes, time to first token, tool time and failures, rejections, retries, compactions, per-turn cost; per-tool and per-skill tables (calls, failure rate, rejections, total/p50/p90 time, mean input/result bytes), Claude Bash time by command class (ci-watch, sleep-poll, full-gate, test-targeted, install, build, git-commit-push, ...: calls, failures, share of Bash time, p50/p90/max, calls that hit the Bash time limit, subagent calls; no command text) and subagent tokens by type. Set row_insights for each row's own insights.",
+      "Agent quality, latency and token efficiency over a time window, grouped by session, tool, day, worktree or repo. Rows: tokens, cost main/subagent/side, cache hit rate, time to first token, tool failure rate, rejections, compactions. Overall: per-turn cost and the insights `sections` asked for: cost (split, top query sources), cache, latency, quality (the default); subagents (by type), tools and skills (calls, failures, rejections, total/p50/p90 time, mean sizes), bash_commands (Claude Bash time by command class: ci-watch, sleep-poll, full-gate, test-targeted, git-commit-push, ...; no command text). Set row_insights for each row's own sections.",
     input: AgentInsightsInputSchema,
     output: AgentInsightsOutputSchema,
   },
   agent_outcomes: {
     description:
-      "Which agent sessions produced which GitHub pull requests, and how each PR turned out next to what it cost: one row per PR (repo, number, title, url, state, merged_at, hours_open, linked sessions, cost_usd, requests and turns attributed to it, CI runs and failures, whether the first CI round passed, fix-round commits after opening, additions/deletions), with totals (merged, closed-unmerged, open; cost per merged PR; CI first-pass rate) and the window's cost split into PR work, branch work with no PR, and unshipped work. Use it to judge agent changes by outcomes, not only by spend. A turn's cost goes to the first commit/push/PR the session made at or after the turn started. Default window 7 days; filter by repo (owner/name or name), tool, state; paged with next_cursor.",
+      "Which agent sessions produced which GitHub pull requests, and how each PR turned out next to what it cost: one row per PR (title, url, state, merged_at, hours_open, linked sessions, cost_usd, requests and turns attributed to it, CI runs and failures, first CI round passed, fix-round commits, additions/deletions; `fields` picks them), with totals (merged, closed-unmerged, open; cost per merged PR; CI first-pass rate) and the window's cost split into PR work, branch work with no PR, and unshipped work. A turn's cost goes to the first commit/push/PR the session made at or after the turn started. Default window 7 days; filter by repo (owner/name or name), tool, state; paged with next_cursor.",
     input: AgentOutcomesInputSchema,
     output: AgentOutcomesOutputSchema,
   },

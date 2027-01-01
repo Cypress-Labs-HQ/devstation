@@ -9,7 +9,9 @@
  */
 import {
   AgentOutcomesInputSchema,
+  DEFAULT_OUTCOME_FIELDS,
   OUTCOMES_DEFAULT_WINDOW_DAYS,
+  OutcomeFieldSchema,
   OUTCOME_SESSIONS_PREFIX,
   PrOutcomeSchema,
   SessionLinksSchema,
@@ -18,7 +20,9 @@ import {
   type AgentOutcomesInput,
   type AgentOutcomesOutput,
   type AgentTool,
+  type OutcomeField,
   type OutcomeRow,
+  type OutcomeRowOut,
   type PrOutcome,
   type SessionDetail,
   type SessionLinks,
@@ -217,10 +221,22 @@ export async function agentOutcomes(raw: AgentOutcomesInput, src: OutcomeSources
     },
   };
   const start = Math.min(decodeCursor(input.cursor), all.length);
-  const slice = all.slice(start, start + input.limit);
+  const slice = all.slice(start, start + input.limit).map((r) => projectRow(r, input.fields ?? DEFAULT_OUTCOME_FIELDS));
   return fitHead(slice, capBytes, (page, consumed) => ({
     ...base,
     rows: page,
     next_cursor: start + consumed < all.length ? encodeCursor(start + Math.max(consumed, 1)) : null,
   }));
+}
+
+function copyField<K extends OutcomeField>(out: Pick<OutcomeRowOut, K>, row: Pick<OutcomeRow, K>, k: K): void {
+  out[k] = row[k];
+}
+
+/** `repo`, `number` and the requested fields of a row, in the row's own key order. */
+function projectRow(row: OutcomeRow, fields: readonly OutcomeField[]): OutcomeRowOut {
+  const want = new Set(fields);
+  const out: OutcomeRowOut = { repo: row.repo, number: row.number };
+  for (const f of OutcomeFieldSchema.options) if (want.has(f)) copyField(out, row, f);
+  return out;
 }

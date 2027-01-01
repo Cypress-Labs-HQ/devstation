@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import * as fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AgentOutcomesOutputSchema, ConfigSchema, LINK_FILES, MCP_TOOLS, type LinkEvent } from "@devstation/contracts";
+import { AgentOutcomesOutputSchema, ConfigSchema, DEFAULT_OUTCOME_FIELDS, LINK_FILES, MCP_TOOLS, OutcomeFieldSchema, OutcomeRowSchema, type LinkEvent } from "@devstation/contracts";
 import { createReadPathModule } from "../src/module.ts";
 import type { Run } from "../src/outcome-checker.ts";
 import { FixedClock, claudeRequest, logsObject, makeDeps, memStore, putAll, type SynthLog } from "./helpers.ts";
@@ -133,7 +133,7 @@ const key = (r: { repo: string; number: number }): string => `${r.repo.toLowerCa
 describe("agent_outcomes", () => {
   it("one row per PR with its attributed cost, CI and fix rounds; totals; the window's cost split", async () => {
     const { rp } = await station();
-    const out = AgentOutcomesOutputSchema.parse(await rp.outcomes(window));
+    const out = AgentOutcomesOutputSchema.parse(await rp.outcomes({ ...window, fields: [...OutcomeFieldSchema.options] }));
     expect(out.rows).toEqual([
       {
         repo: REPO,
@@ -229,6 +229,38 @@ describe("agent_outcomes", () => {
  * owner in the printed URL (`acme/widgets`). The fake gh answers for any spelling with the canonical URL,
  * as GitHub does.
  */
+describe("agent_outcomes fields", () => {
+  it("every row field but repo and number can be asked for", () => {
+    expect([...OutcomeFieldSchema.options, "repo", "number"].toSorted()).toEqual(Object.keys(OutcomeRowSchema.shape).toSorted());
+  });
+
+  it("the default leaves out created_at, closed_at and checked_at; the totals do not change", async () => {
+    const { rp } = await station();
+    const all = await rp.outcomes({ ...window, fields: [...OutcomeFieldSchema.options] });
+    const out = AgentOutcomesOutputSchema.parse(await rp.outcomes(window));
+    expect(out.rows).toHaveLength(1);
+    expect(Object.keys(out.rows[0] ?? {}).toSorted()).toEqual(["repo", "number", ...DEFAULT_OUTCOME_FIELDS].toSorted());
+    expect(out.rows[0]).not.toHaveProperty("checked_at");
+    expect(out.rows[0]).toMatchObject({ number: 57, state: "merged", merged_at: iso(T0 + 180 * MIN), hours_open: 2.35, cost_usd: 7.5 });
+    expect({ ...out, rows: [] }).toEqual({ ...all, rows: [] });
+  });
+
+  it("property: a projection returns repo, number and exactly the requested fields, with the full row's values", async () => {
+    const { rp } = await station();
+    const full = (await rp.outcomes({ ...window, fields: [...OutcomeFieldSchema.options] })).rows[0] ?? { repo: "", number: 0 };
+    await fc.assert(
+      fc.property(fc.uniqueArray(fc.constantFrom(...OutcomeFieldSchema.options), { minLength: 1 }), (fields) =>
+        rp.outcomes({ ...window, fields }).then((out) => {
+          const row = out.rows[0] ?? {};
+          expect(Object.keys(row).toSorted()).toEqual(["repo", "number", ...fields].toSorted());
+          for (const [k, v] of Object.entries(row)) expect(v).toEqual(full[k as keyof typeof full]);
+        }),
+      ),
+      { numRuns: 40 },
+    );
+  });
+});
+
 describe("agent_outcomes: one row per PR", () => {
   const OLD = "old-owner/widgets";
   const prUrl = { number: 57, url: `https://github.com/${REPO}/pull/57` };
@@ -324,7 +356,7 @@ describe("agent_outcomes: one row per PR", () => {
           expect(r.sessions).toBe(expected.get(r.number)?.sessions.size);
         }
         const expectedTotal = [...expected.values()].reduce((n, e) => n + e.cost, 0);
-        expect(out.rows.reduce((n, r) => n + r.cost_usd, 0)).toBeCloseTo(expectedTotal, 6);
+        expect(out.rows.reduce((n, r) => n + (r.cost_usd ?? NaN), 0)).toBeCloseTo(expectedTotal, 6);
         expect(out.totals.cost_usd).toBeCloseTo(expectedTotal, 6);
         expect(out.totals.merged).toBe(out.rows.filter((r) => r.state === "merged").length);
         expect(out.totals.ci_runs).toBe(out.rows.reduce((n, r) => n + (r.ci_runs ?? 0), 0));

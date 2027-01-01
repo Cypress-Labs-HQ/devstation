@@ -30,6 +30,7 @@ import {
   ROUTES,
   SessionSummarySchema,
   SessionViewSchema,
+  InsightsSchema,
   SpendRollupSchema,
   repoMatches,
   UI_PATHS,
@@ -202,7 +203,7 @@ function mergeRows(rows: readonly ToolRow[]): ToolRow[] {
  * several the first one's with cost split and cache figures summed and the tool and skill rows
  * merged by name (calls, failures, rejections and time add), as the read path does.
  */
-function combinedInsights(picked: readonly { totals: TokenTotals; view: SessionView }[]): Insights {
+function combinedInsights(picked: readonly { totals: TokenTotals; view: MockView }[]): Insights {
   const [first, ...rest] = picked;
   if (first === undefined) return NO_INSIGHTS;
   if (rest.length === 0) return first.view.insights;
@@ -232,11 +233,15 @@ function lastTelemetry(r: WorktreeRow): Record<string, string | null> {
 /** A mock session: its index summary, the compact view telemetry_get returns, and its raw keys. */
 interface MockSession extends SessionSummary {
   raw_keys: string[];
-  view: SessionView;
+  view: MockView;
 }
 
+/** A session view with every insights section: the mock answers with all of them, whatever `sections` asks. */
+type MockView = Omit<SessionView, "insights"> & { insights: Insights };
+const MockViewSchema = SessionViewSchema.extend({ insights: InsightsSchema });
+
 /** A session view of `s` with the insights of `like` (the mock has one worked example). */
-function viewOf(s: SessionSummary, like: SessionView, rawKeys: readonly string[]): SessionView {
+function viewOf(s: SessionSummary, like: MockView, rawKeys: readonly string[]): MockView {
   return {
     ...like,
     tool: s.tool,
@@ -342,7 +347,7 @@ export async function createMock(opts: MockOptions = {}) {
   for (const o of fixtureObjects({ at: new Date(now.getTime() - 45 * DAY_MS), sources: ["codex"] })) await store.put(o.key, o.body);
 
   const claudeSummary = SessionSummarySchema.parse(rebaseTimes(readExample("session-summary.json"), shift));
-  const exampleView = SessionViewSchema.parse(rebaseTimes(readExample("session-view.json"), shift));
+  const exampleView = MockViewSchema.parse(rebaseTimes(readExample("session-view.json"), shift));
   // The Codex session ran in a second repo, so the Coding Sessions repo filter has two to pick from.
   const exampleRollup = SpendRollupSchema.parse(rebaseTimes(readExample("spend-rollup.json"), shift));
   const rollup: SpendRollup = { ...exampleRollup, rows: exampleRollup.rows.map((r) => (r.tool === "codex" ? { ...r, repo: CODEX_REPO } : r)) };
@@ -377,7 +382,7 @@ export async function createMock(opts: MockOptions = {}) {
   };
   // Codex-shaped insights: everything on the main thread, no subagents or skills, a Codex tool.
   const codexTotals = codexSummary.totals;
-  const codexView: SessionView = {
+  const codexView: MockView = {
     ...viewOf(codexSummary, exampleView, codexKeys),
     insights: {
       ...NO_INSIGHTS,
