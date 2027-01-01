@@ -19,7 +19,7 @@ import { CLICKHOUSE, RAW_TABLES, readWriterPassword } from "@devstation/ingest";
 import { ChQueries, Queries, SERVE_TIMEOUT_MS, decodeObject, httpChReader, verdict, type Diff } from "@devstation/read-path";
 import { S3Store } from "@devstation/store";
 import { z } from "zod";
-import { planSweep, PIN_LAG_MS, type SweepCase, type SweepFacts, type SweepSession } from "./parity-sweep.ts";
+import { planSweep, PIN_LAG_MS, type SweepCase, type SweepFacts, type SweepSession, type SweepTool } from "./parity-sweep.ts";
 import { MAX_PATHS, sweepReport, type CaseResult, type SweepReport } from "./parity-report.ts";
 
 const HOUR = 3_600_000;
@@ -262,7 +262,7 @@ const FACTS_CAP = 8 * 1024 * 1024;
 export interface LiveSweepOptions {
   config: DevstationConfig;
   stateDir: string;
-  tools: readonly BackendTool[];
+  tools: readonly SweepTool[];
   seed: number;
   /** Progress lines (stderr); never record content. */
   progress?: (line: string) => void;

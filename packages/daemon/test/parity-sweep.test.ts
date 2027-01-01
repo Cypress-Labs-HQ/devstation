@@ -6,7 +6,6 @@
 import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
 import {
-  BACKEND_TOOLS,
   BadRequestError,
   NotFoundError,
   SpendGroupBySchema,
@@ -24,7 +23,7 @@ import {
   type TokenSpendInput,
   type TokenSpendOutput,
 } from "@devstation/contracts";
-import { FOLLOW_SESSIONS, PIN_LAG_MS, getSessions, parseTools, planSweep, prng, type SweepCase, type SweepFacts, type SweepSession } from "../src/parity-sweep.ts";
+import { FOLLOW_SESSIONS, PIN_LAG_MS, SWEEP_TOOLS, getSessions, parseTools, planSweep, prng, type SweepCase, type SweepFacts, type SweepSession } from "../src/parity-sweep.ts";
 import { formatReport, percentile, summarize, sweepReport, type CaseResult } from "../src/parity-report.ts";
 import { runSweep, spanKey, type SweepSide } from "../src/parity-run.ts";
 
@@ -84,7 +83,7 @@ describe("planSweep", () => {
 
   it("property: --tools keeps exactly the tools named", async () => {
     await fc.assert(
-      fc.property(factsArb, fc.integer(), fc.subarray([...BACKEND_TOOLS], { minLength: 1 }), (f, seed, tools) => {
+      fc.property(factsArb, fc.integer(), fc.subarray([...SWEEP_TOOLS], { minLength: 1 }), (f, seed, tools) => {
         const plan = planSweep(f, seed, tools);
         expect(new Set(plan.map((c) => c.tool))).toEqual(new Set(tools.filter((t) => planSweep(f, seed).some((c) => c.tool === t))));
         expect(plan).toEqual(planSweep(f, seed).filter((c) => tools.includes(c.tool)));
@@ -161,7 +160,7 @@ describe("planSweep", () => {
   });
 
   it("parseTools", () => {
-    expect(parseTools(undefined)).toEqual([...BACKEND_TOOLS]);
+    expect(parseTools(undefined)).toEqual([...SWEEP_TOOLS]);
     expect(parseTools("telemetry_search,token_spend")).toEqual(["token_spend", "telemetry_search"]);
     expect(() => parseTools("token_spend,nope")).toThrow("unknown tool nope");
     expect(() => parseTools(true)).toThrow("--tools needs a list");

@@ -16,7 +16,7 @@
  *   exact attributes (strings, booleans), tool filters, strings that match nothing, `verbose` and
  *   `fields`; the runner follows every page.
  */
-import { BACKEND_TOOLS, INSIGHT_SECTIONS, SpendGroupBySchema, type AgentTool, type BackendTool, type TelemetryGetInput, type TelemetryListInput, type TelemetrySearchInput, type TokenSpendInput } from "@devstation/contracts";
+import { INSIGHT_SECTIONS, SpendGroupBySchema, type AgentTool, type BackendTool, type TelemetryGetInput, type TelemetryListInput, type TelemetrySearchInput, type TokenSpendInput } from "@devstation/contracts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -257,25 +257,32 @@ function searchCases(f: SweepFacts, ws: readonly SweepWindow[], rand: () => numb
   return out;
 }
 
+/**
+ * The tools the sweep compares (M5-M7). agent_insights' parts (M8) are backend tools too but not swept:
+ * their parity is the harness's insights.int.test.ts and M8's live check.
+ */
+export const SWEEP_TOOLS = ["token_spend", "telemetry_list", "telemetry_get", "telemetry_search"] as const satisfies readonly BackendTool[];
+export type SweepTool = (typeof SWEEP_TOOLS)[number];
+
 /** The sweep's calls for `tools` (see the module comment); the same facts, seed and tools give the same plan. */
-export function planSweep(f: SweepFacts, seed: number, tools: readonly BackendTool[] = BACKEND_TOOLS): SweepCase[] {
+export function planSweep(f: SweepFacts, seed: number, tools: readonly SweepTool[] = SWEEP_TOOLS): SweepCase[] {
   const rand = prng(seed);
   const ws = sweepWindows(f.now, rand);
-  const all: Record<BackendTool, SweepCase[]> = {
+  const all: Record<SweepTool, SweepCase[]> = {
     token_spend: spendCases(f, ws, rand),
     telemetry_list: listCases(f, ws),
     telemetry_get: getCases(f, rand),
     telemetry_search: searchCases(f, ws, rand),
   };
-  return BACKEND_TOOLS.filter((t) => tools.includes(t)).flatMap((t) => all[t]);
+  return SWEEP_TOOLS.filter((t) => tools.includes(t)).flatMap((t) => all[t]);
 }
 
-/** `--tools a,b`: the tools named, in the order BACKEND_TOOLS has them; an unknown name is an error. */
-export function parseTools(v: string | true | undefined): BackendTool[] {
-  if (v === undefined) return [...BACKEND_TOOLS];
-  if (v === true) throw new Error(`--tools needs a list: ${BACKEND_TOOLS.join(",")}`);
+/** `--tools a,b`: the tools named, in the order SWEEP_TOOLS has them; an unknown name is an error. */
+export function parseTools(v: string | true | undefined): SweepTool[] {
+  if (v === undefined) return [...SWEEP_TOOLS];
+  if (v === true) throw new Error(`--tools needs a list: ${SWEEP_TOOLS.join(",")}`);
   const names = v.split(",").map((s) => s.trim()).filter((s) => s !== "");
-  const unknown = names.filter((n) => !BACKEND_TOOLS.some((t) => t === n));
-  if (unknown.length > 0 || names.length === 0) throw new Error(`unknown tool ${unknown.join(", ") || "(none)"}: --tools takes ${BACKEND_TOOLS.join(",")}`);
-  return BACKEND_TOOLS.filter((t) => names.includes(t));
+  const unknown = names.filter((n) => !SWEEP_TOOLS.some((t) => t === n));
+  if (unknown.length > 0 || names.length === 0) throw new Error(`unknown tool ${unknown.join(", ") || "(none)"}: --tools takes ${SWEEP_TOOLS.join(",")}`);
+  return SWEEP_TOOLS.filter((t) => names.includes(t));
 }
