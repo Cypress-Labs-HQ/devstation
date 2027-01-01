@@ -71,8 +71,14 @@ export const USAGE = `usage: devstation <command> [--json]
   reap [--dry-run] | db reset <id> [--from-scratch]
   agents setup [--dry-run] | shell-init [zsh|bash]
   index rebuild | open [ui-path] | e2e [--replay]
-  outcomes backfill [--dry-run]
+  outcomes backfill [--dry-run]   (outcomes --help for details)
   telemetry purge --older-than <days> [--tool claude-code|codex] [--dry-run | --yes]`;
+
+export const OUTCOMES_USAGE = `usage: devstation outcomes backfill [--dry-run] [--json]
+
+  Links the stored agent sessions to the commits and PRs they made: the daemon scans the stored agent
+  logs, replaces <state dir>/links/backfill.jsonl and asks gh for the PRs. --dry-run writes nothing and
+  prints the coverage counts.`;
 
 /** Finds the repo name from the nearest devstation.json above `dir`. */
 export function repoFromCwd(dir: string): string | null {
@@ -95,6 +101,28 @@ class CliError extends Error {
     super(message);
     this.code = code;
   }
+}
+
+/** Flags each `outcomes` subcommand takes (all boolean). */
+const OUTCOMES_FLAGS: Record<string, readonly string[]> = { backfill: ["dry-run", "json"] };
+
+/**
+ * `outcomes …`: `--help`/`-h` prints the usage and does nothing else; an unknown subcommand or flag,
+ * or a value on a boolean flag, is a usage error before anything is sent to the daemon.
+ */
+function outcomesHelp(words: readonly string[], flags: Parsed["flags"]): boolean {
+  if (flags.help !== undefined || words.includes("-h")) return true;
+  const [sub, ...extra] = words.slice(1);
+  const allowed = sub === undefined ? undefined : OUTCOMES_FLAGS[sub];
+  if (sub === undefined || allowed === undefined || extra.length > 0) {
+    const stray = [sub, ...extra].find((w) => w?.startsWith("-") === true);
+    throw new CliError(EXIT.usage, `${stray === undefined ? "" : `unknown flag ${stray}\n`}${OUTCOMES_USAGE}`);
+  }
+  const unknown = Object.keys(flags).filter((f) => !allowed.includes(f));
+  if (unknown.length > 0) throw new CliError(EXIT.usage, `unknown flag ${unknown.map((f) => `--${f}`).join(", ")}\n${OUTCOMES_USAGE}`);
+  const valued = Object.entries(flags).find(([, v]) => v !== true);
+  if (valued !== undefined) throw new CliError(EXIT.usage, `--${valued[0]} takes no value\n${OUTCOMES_USAGE}`);
+  return false;
 }
 
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
@@ -200,9 +228,14 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       case cmd === "index rebuild":
         print(await call("indexRebuild"));
         return EXIT.ok;
-      case cmd === "outcomes backfill":
+      case words[0] === "outcomes": {
+        if (outcomesHelp(words, flags)) {
+          io.out(OUTCOMES_USAGE);
+          return EXIT.ok;
+        }
         print(await call("outcomesBackfill", {}, { dry_run: flags["dry-run"] === true }));
         return EXIT.ok;
+      }
       case cmd === "telemetry purge": {
         const parsed = AgentPurgeInputSchema.safeParse({
           older_than_days: typeof flags["older-than"] === "string" ? Number(flags["older-than"]) : Number.NaN,

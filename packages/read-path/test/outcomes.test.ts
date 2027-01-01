@@ -127,6 +127,8 @@ async function station(opts: { links?: readonly LinkEvent[]; prs?: readonly Fake
 }
 
 const window = { from: iso(T0 - 60 * MIN), to: iso(T0 + 2 * 60 * MIN) };
+/** A row's identity: GitHub names are case-insensitive. */
+const key = (r: { repo: string; number: number }): string => `${r.repo.toLowerCase()}#${r.number}`;
 
 describe("agent_outcomes", () => {
   it("one row per PR with its attributed cost, CI and fix rounds; totals; the window's cost split", async () => {
@@ -218,5 +220,140 @@ describe("agent_outcomes", () => {
   it("is registered as an MCP tool with a description that says what it answers", () => {
     expect(MCP_TOOLS.agent_outcomes.description).toMatch(/pull request/);
     expect(MCP_TOOLS.agent_outcomes.description).toMatch(/cost/);
+  });
+});
+
+/**
+ * One row per PR. A renamed repo (or a differently cased remote) gives one PR several spellings: a push
+ * link carries the checkout's remote (`OLD/widgets`, which GitHub redirects), a `gh pr create` link the
+ * owner in the printed URL (`acme/widgets`). The fake gh answers for any spelling with the canonical URL,
+ * as GitHub does.
+ */
+describe("agent_outcomes: one row per PR", () => {
+  const OLD = "old-owner/widgets";
+  const prUrl = { number: 57, url: `https://github.com/${REPO}/pull/57` };
+  const pr58: FakePr = { number: 58, state: "OPEN", branch: "feat/y", created: T0 + 25 * MIN, closed: null };
+
+  it("two sessions linked to one PR under two repo spellings: one row, both sessions, costs summed", async () => {
+    const { rp } = await station({
+      links: [link(S1, T0 + 40 * MIN, { kinds: ["pr_create"], repo: OLD, pr: prUrl }), link(S2, T0 + 6 * MIN, { repo: OLD })],
+    });
+    const out = await rp.outcomes(window);
+    // S1: p1..p3 (1.5 + 2 + 4) before its PR link; S2: q1 (16) before its push.
+    expect(out.rows).toMatchObject([{ repo: REPO, number: 57, sessions: 2, cost_usd: 23.5, requests: 5, turns: 4 }]);
+    expect(out.totals).toMatchObject({ prs: 1, merged: 1, cost_usd: 23.5, cost_per_merged_pr_usd: 23.5, ci_first_pass_rate: 0, ci_runs: 2, ci_failures: 1 });
+  });
+
+  it("two link events of one session to one PR (push under the old owner, then gh pr create): one row, no turn twice", async () => {
+    const { rp } = await station({
+      links: [link(S1, T0 + 20 * MIN, { repo: OLD }), link(S1, T0 + 40 * MIN, { kinds: ["pr_create"], repo: OLD, pr: prUrl })],
+    });
+    const out = await rp.outcomes(window);
+    expect(out.rows).toMatchObject([{ repo: REPO, number: 57, sessions: 1, cost_usd: 7.5, requests: 4, turns: 3 }]);
+    expect(out.totals).toMatchObject({ prs: 1, merged: 1, cost_usd: 7.5, ci_runs: 2, ci_failures: 1 });
+    expect(out.window.pr_cost_usd).toBeCloseTo(7.5, 6);
+  });
+
+  it("the same two links with one spelling, and the repo filter by either owner: still one row", async () => {
+    const { rp } = await station({ links: [link(S1, T0 + 20 * MIN), link(S1, T0 + 40 * MIN, { kinds: ["pr_create"], pr: prUrl })] });
+    expect((await rp.outcomes(window)).rows).toMatchObject([{ number: 57, sessions: 1, cost_usd: 7.5, turns: 3 }]);
+    const renamed = await station({ links: [link(S1, T0 + 20 * MIN, { repo: OLD }), link(S1, T0 + 40 * MIN, { kinds: ["pr_create"], pr: prUrl })] });
+    expect((await renamed.rp.outcomes({ ...window, repo: REPO })).rows).toMatchObject([{ number: 57, cost_usd: 7.5 }]);
+    expect((await renamed.rp.outcomes({ ...window, repo: OLD })).rows).toMatchObject([{ number: 57, cost_usd: 7.5 }]);
+  });
+
+  /** Turn costs of the synthetic `records` (a turn is a prompt id; its start is its first record). */
+  const turnsOf: Record<string, { start: number; cost: number }[]> = {
+    [S1]: [
+      { start: T0, cost: 1.5 },
+      { start: T0 + 10 * MIN, cost: 2 },
+      { start: T0 + 30 * MIN, cost: 4 },
+      { start: T0 + 50 * MIN, cost: 8 },
+    ],
+    [S2]: [{ start: T0 + 5 * MIN, cost: 16 }],
+    [S3]: [{ start: T0 + 7 * MIN, cost: 32 }],
+  };
+  const sessionIds = [S1, S2, S3];
+  const spelling = fc.constantFrom(REPO, OLD, "ACME/Widgets");
+  const linkArb = fc.record({
+    s: fc.integer({ min: 0, max: 2 }),
+    m: fc.integer({ min: -10, max: 70 }),
+    kind: fc.constantFrom("push", "pr_url", "nopr"),
+    pr: fc.constantFrom(57, 58),
+    repo: spelling,
+  });
+
+  it("property: unique row keys, row costs = the distinct attributed turn costs, prs = rows", async () => {
+    await fc.assert(
+      fc.property(fc.uniqueArray(linkArb, { maxLength: 6, selector: (x) => `${x.s}:${x.m}` }), async (spec) => {
+        const ls = spec.map((x, i) => {
+          const session = sessionIds[x.s] ?? S1;
+          const at = T0 + x.m * MIN;
+          if (x.kind === "nopr") return link(session, at, { repo: x.repo, branch: `nopr-${i}` });
+          const branch = x.pr === 57 ? "feat/x" : "feat/y";
+          if (x.kind === "push") return link(session, at, { repo: x.repo, branch });
+          return link(session, at, { kinds: ["pr_create"], repo: x.repo, branch, pr: { number: x.pr, url: `https://github.com/${REPO}/pull/${x.pr}` } });
+        });
+        // Oracle: each turn goes to the first link at or after its start; a link names a PR unless "nopr".
+        const expected = new Map<number, { cost: number; sessions: Set<string> }>();
+        for (const [si, session] of sessionIds.entries()) {
+          const mine = spec.filter((x) => x.s === si).toSorted((a, b) => a.m - b.m);
+          for (const x of mine) {
+            if (x.kind === "nopr") continue;
+            const e = expected.get(x.pr) ?? { cost: 0, sessions: new Set<string>() };
+            e.sessions.add(session);
+            expected.set(x.pr, e);
+          }
+          for (const t of turnsOf[session] ?? []) {
+            const first = mine.find((x) => T0 + x.m * MIN >= t.start);
+            if (first === undefined || first.kind === "nopr") continue;
+            const e = expected.get(first.pr);
+            if (e !== undefined) e.cost += t.cost;
+          }
+        }
+        const { rp } = await station({ links: ls, prs: [pr57, pr58] });
+        const out = await rp.outcomes(window);
+        const keys = out.rows.map(key);
+        expect(new Set(keys).size).toBe(keys.length);
+        expect(out.next_cursor).toBeNull();
+        expect(out.totals.prs).toBe(out.rows.length);
+        expect(out.rows.map((r) => r.number).toSorted()).toEqual([...expected.keys()].toSorted());
+        for (const r of out.rows) {
+          expect(r.repo).toBe(REPO);
+          expect(r.cost_usd).toBeCloseTo(expected.get(r.number)?.cost ?? NaN, 6);
+          expect(r.sessions).toBe(expected.get(r.number)?.sessions.size);
+        }
+        const expectedTotal = [...expected.values()].reduce((n, e) => n + e.cost, 0);
+        expect(out.rows.reduce((n, r) => n + r.cost_usd, 0)).toBeCloseTo(expectedTotal, 6);
+        expect(out.totals.cost_usd).toBeCloseTo(expectedTotal, 6);
+        expect(out.totals.merged).toBe(out.rows.filter((r) => r.state === "merged").length);
+        expect(out.totals.ci_runs).toBe(out.rows.reduce((n, r) => n + (r.ci_runs ?? 0), 0));
+      }),
+      { numRuns: 25 },
+    );
+  });
+
+  it("property: with paging, every PR appears on exactly one page and totals do not depend on the page", async () => {
+    await fc.assert(
+      fc.property(fc.uniqueArray(linkArb, { minLength: 1, maxLength: 6, selector: (x) => `${x.s}:${x.m}` }), async (spec) => {
+        const ls = spec.map((x) =>
+          link(sessionIds[x.s] ?? S1, T0 + x.m * MIN, { kinds: ["pr_create"], repo: x.repo, branch: x.pr === 57 ? "feat/x" : "feat/y", pr: { number: x.pr, url: `https://github.com/${REPO}/pull/${x.pr}` } }),
+        );
+        const { rp } = await station({ links: ls, prs: [pr57, pr58] });
+        const whole = await rp.outcomes(window);
+        const seen: string[] = [];
+        let cursor: string | undefined;
+        for (let i = 0; i < 5; i++) {
+          const page = await rp.outcomes({ ...window, limit: 1, ...(cursor === undefined ? {} : { cursor }) });
+          expect(page.totals).toEqual(whole.totals);
+          seen.push(...page.rows.map(key));
+          if (page.next_cursor === null) break;
+          cursor = page.next_cursor;
+        }
+        expect(seen).toEqual(whole.rows.map(key));
+        expect(new Set(seen).size).toBe(seen.length);
+      }),
+      { numRuns: 15 },
+    );
   });
 });

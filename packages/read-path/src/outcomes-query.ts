@@ -44,6 +44,10 @@ export interface OutcomeSources {
 interface PrAgg {
   repo: string;
   number: number;
+  /** What the checker stored; null until it reached GitHub. */
+  pr: PrOutcome | null;
+  /** Every repo spelling its links used (the filter matches any). */
+  linkRepos: Set<string>;
   sessions: Set<string>;
   cost: number;
   requests: number;
@@ -75,6 +79,28 @@ export async function agentOutcomes(raw: AgentOutcomesInput, src: OutcomeSources
     if (d !== null && tools.includes(d.tool) && d.links.length > 0) linkDocs.set(`${d.tool}/${d.session_id}`, d);
   }
 
+  // ---- one PR, one identity. A link's repo is the checkout's remote, which after a rename (or in another
+  // case) differs from the PR URL's owner: `old/x#5` and `new/x#5` are one PR. The checker stores the
+  // PR under each spelling with GitHub's own `repo`, so that names the PR.
+  const prByLink = new Map<string, PrOutcome | null>();
+  const prOf = async (repo: string, n: number): Promise<PrOutcome | null> => {
+    const k = prOutcomeKey(repo, n);
+    if (!prByLink.has(k)) prByLink.set(k, await getJson(src.store, k, PrOutcomeSchema).catch(() => null));
+    return prByLink.get(k) ?? null;
+  };
+  const canonical = new Map<string, string>();
+  for (const d of linkDocs.values()) {
+    for (const l of d.links) {
+      if (l.pr === null || l.repo === null) continue;
+      const pr = await prOf(l.repo, l.pr);
+      canonical.set(prTarget(l.repo, l.pr), prTarget(pr?.repo ?? l.repo, pr?.number ?? l.pr));
+    }
+  }
+  const targetOf = (repo: string, n: number): string => {
+    const t = prTarget(repo, n);
+    return canonical.get(t) ?? t;
+  };
+
   // ---- sessions to attribute: linked ones (for PR rows) and those in the window (for the split)
   const overlapping = await src.sessionsOverlapping(from, to, tools);
   const sessionRepoOk = new Map<string, boolean>();
@@ -91,12 +117,15 @@ export async function agentOutcomes(raw: AgentOutcomesInput, src: OutcomeSources
     const id = doc?.session_id ?? sk.slice(sk.indexOf("/") + 1);
     const links: AttrLink[] = (doc?.links ?? []).map((l) => ({
       at: Date.parse(l.at),
-      target: l.pr !== null && l.repo !== null ? prTarget(l.repo, l.pr) : `branch:${l.repo ?? "?"}@${l.branch ?? "?"}`,
+      target: l.pr !== null && l.repo !== null ? targetOf(l.repo, l.pr) : `branch:${l.repo ?? "?"}@${l.branch ?? "?"}`,
     }));
     for (const l of doc?.links ?? []) {
-      if (l.pr === null || l.repo === null || !githubRepoMatches(input.repo, l.repo)) continue;
-      const t = prTarget(l.repo, l.pr);
-      const agg = prs.get(t) ?? { repo: l.repo, number: l.pr, sessions: new Set<string>(), cost: 0, requests: 0, turns: 0, linkTimes: [] };
+      if (l.pr === null || l.repo === null) continue;
+      const t = targetOf(l.repo, l.pr);
+      const pr = await prOf(l.repo, l.pr);
+      const agg = prs.get(t) ?? { repo: pr?.repo ?? l.repo, number: l.pr, pr, linkRepos: new Set<string>(), sessions: new Set<string>(), cost: 0, requests: 0, turns: 0, linkTimes: [] };
+      agg.pr ??= pr;
+      agg.linkRepos.add(l.repo);
       agg.sessions.add(sk);
       agg.linkTimes.push(Date.parse(l.at));
       prs.set(t, agg);
@@ -126,7 +155,8 @@ export async function agentOutcomes(raw: AgentOutcomesInput, src: OutcomeSources
   // ---- PR rows
   const rows: { row: OutcomeRow; sortAt: number }[] = [];
   for (const agg of prs.values()) {
-    const pr = await getJson(src.store, prOutcomeKey(agg.repo, agg.number), PrOutcomeSchema).catch(() => null);
+    const pr = agg.pr;
+    if (!githubRepoMatches(input.repo, agg.repo) && ![...agg.linkRepos].some((r) => githubRepoMatches(input.repo, r))) continue;
     const times = [...agg.linkTimes, ...(pr === null ? [] : [pr.created_at, pr.merged_at, pr.closed_at].filter((x): x is string => x !== null).map((x) => Date.parse(x)))];
     if (!times.some(inWindow)) continue;
     if (input.state !== undefined && pr?.state !== input.state) continue;

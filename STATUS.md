@@ -1120,3 +1120,52 @@ stored index object changed). Nothing was run against the real HOME or the live 
   - The backfill and checker on live data or the live store, and against real GitHub (fake gh only).
   - Codex hooks: the Codex 0.178 fixture shows `codex.hooks.*` spans, so a Codex hook engine may exist, but it is
     not documented where setup could register it.
+
+## Outcomes fixes: one row per PR, `outcomes --help` (2026-12-31, branch `fix/outcomes-dedupe`)
+
+- **Duplicate `agent_outcomes` rows: the cause.** The cause was a renamed repo, not several sessions or hook
+  and backfill events. A link's `repo` is the checkout's remote (`roark-dev/bookbuilder`, which GitHub
+  still redirects), but the checker takes a `gh pr create` link's repo from the printed URL
+  (`Cypress-Labs-HQ/bookbuilder`). `outcomes-query.ts` keyed PRs by the link's repo, so one PR got two
+  attribution targets and two rows: `pr:roark-dev/bookbuilder#111` and `pr:cypress-labs-hq/bookbuilder#111`.
+  Each row had only its own links' turns and sessions, and both rows came from the same PR object. The
+  checker stores that object under each spelling (`index/outcomes/pr/roark-dev/…` and
+  `…/cypress-labs-hq/…`), each with GitHub's own `repo`. Costs were split between the rows, not counted
+  twice, so `totals.cost_usd` was right. `prs`, `merged`, `open`, CI counts and `cost_per_merged_pr_usd`
+  counted those PRs twice.
+- **Fix** (read side only, no rerun or rebuild): the query loads each link's PR object first. It names
+  the PR by the object's `repo` (GitHub's canonical name), falling back to the link's repo before the
+  checker reached GitHub. It uses that name for both the attribution target and the row key, so a turn
+  still has exactly one target. The `repo` filter matches the canonical name or any spelling the links
+  used.
+  - Left as is: the checker still keeps one PR object per spelling and asks `gh` once per spelling. The
+    query needs the old-spelling object to resolve the alias.
+  - Left as is: a PR whose old-spelling object is missing (gh failed for that spelling only) shows as a
+    separate `unknown` row until the next pass.
+- **Tests** (`read-path/test/outcomes.test.ts`):
+  - Two sessions, and two link events from one session, under two spellings of one PR: one row with the
+    sessions and costs summed.
+  - The repo filter by either owner.
+  - fast-check over 3 sessions × up to 6 links (push/PR URL/no PR, 3 spellings, 2 PRs): row keys are
+    unique; each row's cost and sessions equal an independent oracle (first link at or after each turn);
+    the rows' cost sum is the distinct attributed turn cost; `prs` is the row count.
+  - Paging: every PR appears on exactly one page, and the totals are the same on every page.
+- **Live check** (read-only, the fixed `Queries` over the real store through a store wrapper that throws
+  on any write, since 2026-01-01):
+  - The running daemon returned 31 rows (28 distinct PRs), with duplicates bookbuilder #105, #111 and
+    ts-service-template #41.
+  - The fixed code returned 28 rows with 28 distinct keys. #111 = 15.4988801 (14.741439 + 0.7574411,
+    6 turns); #105 = 21.8728005 (17.5832701 + 4.2895304); total cost unchanged at 647.75488835; merged 24
+    (= the daemon's distinct merged PRs); ci_runs 60 against the daemon's 67.
+  - The daemon still runs the old code until it is restarted.
+- **`devstation outcomes backfill --help` ran the backfill.** `parseArgs` turns `--help` into a flag,
+  and no command checked for unknown flags, so `--help` was ignored and the real backfill was posted.
+  `-h` is a word and fell through to the general usage (exit 2). No CLI command handles `--help`,
+  so there was no existing pattern to follow.
+  - Now, for `outcomes …`, `--help`/`-h` prints `OUTCOMES_USAGE` and exits 0 without calling the daemon.
+  - These are usage errors (exit 2) that send nothing: an unknown flag (`--bogus`, `-n`), a value on a
+    boolean flag (`--dry-run=false`), an unknown or missing subcommand, or an extra word.
+  - Daemon CLI tests with injected IO check that `--help` makes no daemon call (so no scan, no gh, no link
+    file), runs no command, needs no store and writes nothing to the state dir or HOME.
+  - **Still open:** other commands ignore unknown flags the same way. `devstation reap --help` runs a
+    real reap, and `worktree rm <id> --help` removes the worktree. They were left unchanged here.

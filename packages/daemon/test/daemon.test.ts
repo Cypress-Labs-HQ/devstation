@@ -305,6 +305,54 @@ describe("cli", () => {
     ]);
   });
 
+  it("outcomes --help / -h prints usage and exits 0: no daemon call (so no scan, no gh, no link file), nothing written, no command run", async () => {
+    for (const argv of [
+      ["outcomes", "backfill", "--help"],
+      ["outcomes", "backfill", "-h"],
+      ["outcomes", "backfill", "--dry-run", "--help"],
+      ["outcomes", "--help"],
+      ["outcomes", "-h"],
+    ]) {
+      const state = tmp();
+      const home = tmp();
+      const calls: { url: string; body: unknown }[] = [];
+      const ran: string[][] = [];
+      const exec: Exec = (cmd, args) => {
+        ran.push([cmd, ...args]);
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      };
+      const io = { ...fakeIo(state, home, calls), exec, store: () => { throw new Error("no store for --help"); } };
+      expect(await runCli(argv, io), argv.join(" ")).toBe(0);
+      expect(io.outs.join("\n")).toMatch(/usage: devstation outcomes backfill \[--dry-run\]/);
+      expect(io.errs).toEqual([]);
+      expect(calls).toEqual([]);
+      expect(ran).toEqual([]);
+      expect(fs.readdirSync(state)).toEqual([]);
+      expect(fs.readdirSync(home)).toEqual([]);
+    }
+  });
+
+  it("outcomes: an unknown flag, a value on --dry-run or an unknown subcommand is a usage error (exit 2) and does nothing", async () => {
+    for (const argv of [
+      ["outcomes", "backfill", "--bogus"],
+      ["outcomes", "backfill", "--dry-run=false"],
+      ["outcomes", "backfill", "-n"],
+      ["outcomes", "backfill", "extra"],
+      ["outcomes", "frobnicate"],
+      ["outcomes"],
+    ]) {
+      const calls: { url: string; body: unknown }[] = [];
+      const io = fakeIo(tmp(), tmp(), calls);
+      expect(await runCli(argv, io), argv.join(" ")).toBe(2);
+      expect(io.errs.join("\n")).toMatch(/usage: devstation outcomes backfill/);
+      expect(io.outs).toEqual([]);
+      expect(calls).toEqual([]);
+    }
+    const io = fakeIo(tmp(), tmp());
+    await runCli(["outcomes", "backfill", "--bogus"], io);
+    expect(io.errs.join("\n")).toContain("unknown flag --bogus");
+  });
+
   it("worktree keep sends hours (default 24) or null with --clear", async () => {
     const calls: { url: string; body: unknown }[] = [];
     const io = fakeIo(tmp(), tmp(), calls);
