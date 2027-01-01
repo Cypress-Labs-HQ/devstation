@@ -545,7 +545,7 @@ describe("ClickHouse (clickhouse.enabled)", () => {
     const before = ch.statements.length;
     await m.up();
     expect(ch.statements.slice(before).every((s) => /IF NOT EXISTS/.test(s))).toBe(true);
-    expect(ch.rows).toHaveLength(latest);
+    expect(ch.rows).toHaveLength(loadMigrations(MIGRATIONS_DIR).length);
   });
 
   it("on: doctor fails with a fix when ClickHouse does not answer or its schema is behind", async () => {

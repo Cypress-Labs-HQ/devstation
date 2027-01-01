@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as fc from "fast-check";
 import { stringify } from "yaml";
 import { AGENT_IDENTITY_ATTRS, IMAGES, prOutcomeKey, sessionLinksKey, type IngestModule, type PrOutcome, type SessionLinks } from "@devstation/contracts";
-import { MIGRATIONS_DIR, MIGRATIONS_TABLE, loadMigrations, migrate, schemaVersion } from "../src/ch-migrate.ts";
+import { MIGRATIONS_DIR, MIGRATIONS_TABLE, latestVersion, loadMigrations, migrate, schemaVersion } from "../src/ch-migrate.ts";
 import { DIM_TABLES, codexPriceRows, locateSessions, outcomeDimRows, refreshOutcomeDims, syncCodexPrices } from "../src/ch-dims.ts";
 import { clickhouseRedactProcessor, insertSql, logLine, logRows, spanLine, spanRows } from "../src/ch-rows.ts";
 import { RAW_TABLES, rebuildFromArchive } from "../src/ch-replay.ts";
@@ -276,8 +276,8 @@ describe("migration 002", () => {
     expect(await schemaVersion(writer)).toBe(2);
   }, 120_000);
 
-  it("a fresh database equals one migrated 1 -> 2 -> 3 (SHOW CREATE of every table)", async () => {
-    expect(await migrate(writer, MIGRATIONS, new Date())).toMatchObject({ from: 2, to: 3, applied: [3] });
+  it("a fresh database equals one migrated 1 -> 2 -> latest (SHOW CREATE of every table and view)", async () => {
+    expect(await migrate(writer, MIGRATIONS, new Date())).toMatchObject({ from: 2, to: latestVersion(MIGRATIONS), applied: MIGRATIONS.filter((m) => m.version > 2).map((m) => m.version) });
     // 003 recreates the raw tables empty: the replay refills them (ch-sync).
     expect(await count(RAW_TABLES.logs)).toBe(0);
     const showAll = async (): Promise<Record<string, string>> => {

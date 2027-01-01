@@ -26,6 +26,8 @@ import type {
   TelemetryListOutput,
   TelemetrySearchInput,
   TelemetrySearchOutput,
+  TelemetrySqlInput,
+  TelemetrySqlOutput,
   TokenSpendInput,
   TokenSpendOutput,
 } from "./mcp.ts";
@@ -184,6 +186,8 @@ export interface ReadPathModule {
   spend(input: TokenSpendInput): Promise<TokenSpendOutput>;
   insights(input: AgentInsightsInput): Promise<AgentInsightsOutput>;
   outcomes(input: AgentOutcomesInput): Promise<AgentOutcomesOutput>;
+  /** `telemetry_sql` as agent_ro; NotFoundError while it is off (mcp.sql_enabled, clickhouse.enabled). */
+  sql(input: TelemetrySqlInput): Promise<TelemetrySqlOutput>;
   /** The outcome checker job: link files to index objects, PR state and CI through gh. */
   checkOutcomes(): Promise<OutcomeCheckResult>;
   /** Link events from past agent logs, then (unless a dry run) a checker pass. */

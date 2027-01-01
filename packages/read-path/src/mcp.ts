@@ -9,10 +9,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { McpServer, createMcpHandler, type CallToolResult } from "@modelcontextprotocol/server";
 import { localhostHostValidation, localhostOriginValidation, toNodeHandler } from "@modelcontextprotocol/node";
-import { MCP_SERVER_NAME, MCP_TOOLS, NotFoundError, type Logger } from "@devstation/contracts";
+import { BadRequestError, MCP_SERVER_NAME, MCP_TOOLS, NotFoundError, type Logger } from "@devstation/contracts";
 import { z } from "zod";
 import { jsonBytes } from "./cap.ts";
 import type { Queries } from "./queries.ts";
+import type { SqlTool } from "./sql.ts";
 import { IndexOutdatedError } from "./store-json.ts";
 
 export const SERVER_VERSION = "0.1.0";
@@ -40,15 +41,19 @@ async function guarded(log: Logger, tool: string, fn: () => Promise<CallToolResu
   try {
     return await fn();
   } catch (err) {
-    if (err instanceof NotFoundError || err instanceof IndexOutdatedError) return toolError(err.message);
+    // The caller's to fix (telemetry_sql: a refused statement, a ClickHouse error): not logged, it may quote the input.
+    if (err instanceof NotFoundError || err instanceof IndexOutdatedError || err instanceof BadRequestError) return toolError(err.message);
     if (err instanceof z.ZodError) return toolError(`invalid input: ${err.issues.map((i) => i.message).join("; ")}`);
     log.error("mcp tool failed", { tool, error: String(err) });
     return toolError(`${tool} failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-/** A fresh McpServer with the tools registered (one per request or connection). */
-export function buildMcpServer(queries: Queries, cap: number, log: Logger): McpServer {
+/**
+ * A fresh McpServer with the tools registered (one per request or connection). `telemetry_sql` only
+ * when `sql` is given and enabled (`mcp.sql_enabled` and `clickhouse.enabled`).
+ */
+export function buildMcpServer(queries: Queries, cap: number, log: Logger, sql: SqlTool | null = null): McpServer {
   const server = new McpServer({ name: MCP_SERVER_NAME, version: SERVER_VERSION });
   const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
   const t = MCP_TOOLS;
@@ -82,6 +87,14 @@ export function buildMcpServer(queries: Queries, cap: number, log: Logger): McpS
     { description: t.agent_outcomes.description, inputSchema: t.agent_outcomes.input, outputSchema: t.agent_outcomes.output, annotations },
     (input) => guarded(log, "agent_outcomes", () => cappedResult(cap, (c) => queries.outcomes(input, c))),
   );
+  if (sql?.enabled() === true) {
+    server.registerTool(
+      "telemetry_sql",
+      { description: t.telemetry_sql.description, inputSchema: t.telemetry_sql.input, outputSchema: t.telemetry_sql.output, annotations },
+      // ClickHouse is asked once; a retry with a smaller cap only re-fits the rows already read.
+      (input) => guarded(log, "telemetry_sql", () => cappedResult(cap, sql.runner(input))),
+    );
+  }
   return server;
 }
 
@@ -89,9 +102,9 @@ export function buildMcpServer(queries: Queries, cap: number, log: Logger): McpS
  * Node http handler for streamable-HTTP MCP. Stateless: a new McpServer per request. Host and
  * Origin are checked against localhost (DNS-rebinding protection); the daemon binds 127.0.0.1.
  */
-export function createMcpHttpHandler(queries: Queries, cap: () => number, log: Logger): (req: IncomingMessage, res: ServerResponse) => void {
-  // `cap` is read per request: the response cap is a live setting.
-  const handler = createMcpHandler(() => buildMcpServer(queries, cap(), log));
+export function createMcpHttpHandler(queries: Queries, cap: () => number, log: Logger, sql: SqlTool | null = null): (req: IncomingMessage, res: ServerResponse) => void {
+  // `cap` and the SQL toggle are read per request: both are live settings.
+  const handler = createMcpHandler(() => buildMcpServer(queries, cap(), log, sql));
   const node = toNodeHandler(handler, {
     onerror: (err) => {
       log.error("mcp transport error", { error: err.message });

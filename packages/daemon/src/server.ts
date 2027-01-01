@@ -116,6 +116,7 @@ export function handlers(d: ServerDeps): Record<RouteName, Handler> {
     tokenSpend: (_p, b) => readPath.spend(parse(R.tokenSpend.request, b)),
     agentInsights: (_p, b) => readPath.insights(parse(R.agentInsights.request, b)),
     agentOutcomes: (_p, b) => readPath.outcomes(parse(R.agentOutcomes.request, b)),
+    telemetrySql: (_p, b) => readPath.sql(parse(R.telemetrySql.request, b)),
     outcomesBackfill: (_p, b) => readPath.backfillOutcomes(parse(R.outcomesBackfill.request, b)),
     indexRebuild: () => readPath.rebuildIndex(),
     storage: () => views.storage(),

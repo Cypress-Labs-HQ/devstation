@@ -132,6 +132,11 @@ export const ConfigSchema = z
         response_cap_bytes: z.number().int().min(MIN_RESPONSE_CAP_BYTES).default(50 * 1024),
         default_window_hours: z.number().positive().default(24),
         max_search_window_days: z.number().positive().default(7),
+        /**
+         * The `telemetry_sql` tool (docs/plans/clickhouse.md section 4), served only while
+         * `clickhouse.enabled` is on too. Off: the tool is not listed and the API route refuses.
+         */
+        sql_enabled: z.boolean().default(true),
       })
       .prefault({}),
     /**

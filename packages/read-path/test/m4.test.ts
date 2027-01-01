@@ -237,9 +237,9 @@ describe("MCP server over streamable HTTP (official SDK client)", () => {
     await new Promise<void>((resolve) => server.close(() => { resolve(); }));
   });
 
-  it("lists exactly the four contract tools, read-only", async () => {
+  it("lists exactly the contract tools, read-only (telemetry_sql only with ClickHouse on: sql.test.ts)", async () => {
     const { tools } = await client.listTools();
-    expect(tools.map((t) => t.name).toSorted()).toEqual(Object.keys(MCP_TOOLS).toSorted());
+    expect(tools.map((t) => t.name).toSorted()).toEqual(Object.keys(MCP_TOOLS).filter((n) => n !== "telemetry_sql").toSorted());
     expect(tools.every((t) => t.annotations?.readOnlyHint === true)).toBe(true);
   });
 

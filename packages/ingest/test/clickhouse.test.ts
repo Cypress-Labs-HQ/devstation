@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { parse, stringify } from "yaml";
 import { ConfigSchema, IMAGES, STATE_FILES, defaultConfig, type DevstationConfig, type DevstationConfigInput } from "@devstation/contracts";
-import { CLICKHOUSE, clickhouseServerXml, clickhouseUsersXml, loadClickHouseSecrets, readClickHouseSecrets, readWriterPassword, type ClickHouseSecrets } from "../src/clickhouse.ts";
+import { CLICKHOUSE, clickhouseServerXml, clickhouseUsersXml, loadClickHouseSecrets, readAgentRoPassword, readClickHouseSecrets, readWriterPassword, type ClickHouseSecrets } from "../src/clickhouse.ts";
 import { archiveServices, composeObject, expectedServices, renderCompose } from "../src/compose.ts";
 
 type Obj = Record<string, unknown>;
@@ -228,8 +228,9 @@ describe("loadClickHouseSecrets", () => {
   it("adds the collector's password to a file from before M3 and keeps the other two (the running server's hashes stay valid)", () => {
     const file = path.join(dir, STATE_FILES.clickhouseSecrets);
     fs.writeFileSync(file, JSON.stringify({ writer_password: "old-writer", agent_ro_password: "old-reader" }), { mode: 0o600 });
-    // The daemon and the CLI need only the writer; the full set waits for devstation up.
+    // The daemon and the CLI need only the writer (and telemetry_sql agent_ro); the full set waits for devstation up.
     expect(readWriterPassword(dir)).toBe("old-writer");
+    expect(readAgentRoPassword(dir)).toBe("old-reader");
     expect(readClickHouseSecrets(dir)).toBeNull();
     const s = loadClickHouseSecrets(dir);
     expect(s).toMatchObject({ writer_password: "old-writer", agent_ro_password: "old-reader" });

@@ -11239,6 +11239,136 @@
       "additionalProperties": false
     }
   },
+  "telemetrySql": {
+    "method": "POST",
+    "path": "/api/telemetry/sql",
+    "module": "read_path",
+    "mutates": false,
+    "guarded": false,
+    "request": {
+      "title": "telemetrySql request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "sql": {
+          "description": "One SELECT, WITH, SHOW, DESCRIBE or EXPLAIN statement. Omit it to get the schema doc.",
+          "type": "string",
+          "maxLength": 65536
+        },
+        "params": {
+          "description": "Values for {name:Type} placeholders in sql.",
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"
+          },
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number"
+            ]
+          }
+        },
+        "max_rows": {
+          "default": 200,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5000
+        }
+      },
+      "additionalProperties": false
+    },
+    "response": {
+      "title": "telemetrySql response",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "doc": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "doc"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "columns": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "type"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {}
+              }
+            },
+            "row_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "truncated_by": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "rows",
+                    "bytes"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "elapsed_ms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "read_rows": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "columns",
+            "rows",
+            "row_count",
+            "truncated",
+            "truncated_by",
+            "elapsed_ms",
+            "read_rows"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
   "outcomesBackfill": {
     "method": "POST",
     "path": "/api/outcomes/backfill",
@@ -12268,12 +12398,17 @@
                   "default": 7,
                   "type": "number",
                   "exclusiveMinimum": 0
+                },
+                "sql_enabled": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "required": [
                 "response_cap_bytes",
                 "default_window_hours",
-                "max_search_window_days"
+                "max_search_window_days",
+                "sql_enabled"
               ],
               "additionalProperties": false
             },
@@ -13004,12 +13139,17 @@
                   "default": 7,
                   "type": "number",
                   "exclusiveMinimum": 0
+                },
+                "sql_enabled": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "required": [
                 "response_cap_bytes",
                 "default_window_hours",
-                "max_search_window_days"
+                "max_search_window_days",
+                "sql_enabled"
               ],
               "additionalProperties": false
             },
@@ -13479,12 +13619,17 @@
                   "default": 7,
                   "type": "number",
                   "exclusiveMinimum": 0
+                },
+                "sql_enabled": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "required": [
                 "response_cap_bytes",
                 "default_window_hours",
-                "max_search_window_days"
+                "max_search_window_days",
+                "sql_enabled"
               ],
               "additionalProperties": false
             },
@@ -13954,12 +14099,17 @@
                   "default": 7,
                   "type": "number",
                   "exclusiveMinimum": 0
+                },
+                "sql_enabled": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "required": [
                 "response_cap_bytes",
                 "default_window_hours",
-                "max_search_window_days"
+                "max_search_window_days",
+                "sql_enabled"
               ],
               "additionalProperties": false
             },
@@ -14052,6 +14202,7 @@
                   "warnings.silent_service_minutes",
                   "mcp.response_cap_bytes",
                   "mcp.max_search_window_days",
+                  "mcp.sql_enabled",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14139,6 +14290,7 @@
               "warnings.silent_service_minutes",
               "mcp.response_cap_bytes",
               "mcp.max_search_window_days",
+              "mcp.sql_enabled",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -14193,6 +14345,7 @@
                   "warnings.silent_service_minutes",
                   "mcp.response_cap_bytes",
                   "mcp.max_search_window_days",
+                  "mcp.sql_enabled",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14269,6 +14422,7 @@
                           "warnings.silent_service_minutes",
                           "mcp.response_cap_bytes",
                           "mcp.max_search_window_days",
+                          "mcp.sql_enabled",
                           "notifications.enabled",
                           "ports.daemon",
                           "ports.otlp_http",
@@ -14408,6 +14562,7 @@
               "warnings.silent_service_minutes",
               "mcp.response_cap_bytes",
               "mcp.max_search_window_days",
+              "mcp.sql_enabled",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -14462,6 +14617,7 @@
                   "warnings.silent_service_minutes",
                   "mcp.response_cap_bytes",
                   "mcp.max_search_window_days",
+                  "mcp.sql_enabled",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14948,12 +15104,17 @@
                       "default": 7,
                       "type": "number",
                       "exclusiveMinimum": 0
+                    },
+                    "sql_enabled": {
+                      "default": true,
+                      "type": "boolean"
                     }
                   },
                   "required": [
                     "response_cap_bytes",
                     "default_window_hours",
-                    "max_search_window_days"
+                    "max_search_window_days",
+                    "sql_enabled"
                   ],
                   "additionalProperties": false
                 },
@@ -15423,12 +15584,17 @@
                       "default": 7,
                       "type": "number",
                       "exclusiveMinimum": 0
+                    },
+                    "sql_enabled": {
+                      "default": true,
+                      "type": "boolean"
                     }
                   },
                   "required": [
                     "response_cap_bytes",
                     "default_window_hours",
-                    "max_search_window_days"
+                    "max_search_window_days",
+                    "sql_enabled"
                   ],
                   "additionalProperties": false
                 },
@@ -15898,12 +16064,17 @@
                       "default": 7,
                       "type": "number",
                       "exclusiveMinimum": 0
+                    },
+                    "sql_enabled": {
+                      "default": true,
+                      "type": "boolean"
                     }
                   },
                   "required": [
                     "response_cap_bytes",
                     "default_window_hours",
-                    "max_search_window_days"
+                    "max_search_window_days",
+                    "sql_enabled"
                   ],
                   "additionalProperties": false
                 },
@@ -15996,6 +16167,7 @@
                       "warnings.silent_service_minutes",
                       "mcp.response_cap_bytes",
                       "mcp.max_search_window_days",
+                      "mcp.sql_enabled",
                       "notifications.enabled",
                       "ports.daemon",
                       "ports.otlp_http",

@@ -35,11 +35,12 @@ import {
   execFileRunner,
   httpChClient,
   isPortFree,
+  readAgentRoPassword,
   readWriterPassword,
   type ChClient,
   type IngestOptions,
 } from "@devstation/ingest";
-import { CODEX_PRICES, LONG_CONTEXT_THRESHOLD, createReadPathModule, homeLocator, type ReadPathOptions, type SessionLocator } from "@devstation/read-path";
+import { CODEX_PRICES, LONG_CONTEXT_THRESHOLD, createReadPathModule, homeLocator, type ReadPathOptions, type SessionLocator, type SqlTarget } from "@devstation/read-path";
 import { S3Store } from "@devstation/store";
 import { createWorktreesModule, type WorktreesAdapters } from "@devstation/worktrees";
 import { loadConfig } from "./config.ts";
@@ -88,12 +89,20 @@ export function realModules(deps: ModuleDeps, opts: ModuleOptions = {}): Modules
     locator: opts.readPath?.locator === undefined ? homeLocator(os.homedir(), deps.stateDir) : opts.readPath.locator,
     // The outcome checker asks GitHub through the owner's gh; the backfill reads the agents' logs under home.
     outcomes: { run: execFileRunner, home: os.homedir(), ...opts.readPath?.outcomes },
+    // telemetry_sql as agent_ro; clickhouse.json is read per call, so the first devstation up is picked up.
+    sql: opts.readPath?.sql ?? { target: () => agentRoTarget(deps) },
   };
   return {
     ingest: createIngestModule(deps, opts.ingest),
     worktrees: createWorktreesModule(deps, opts.worktrees),
     readPath: createReadPathModule(deps, readPath),
   };
+}
+
+/** agent_ro's endpoint and password for telemetry_sql; null before the first `devstation up` with ClickHouse on. */
+function agentRoTarget(deps: ModuleDeps): SqlTarget | null {
+  const password = readAgentRoPassword(deps.stateDir);
+  return password === null ? null : { url: `http://127.0.0.1:${deps.config.ports.clickhouse_http}`, user: CLICKHOUSE.users.reader, password };
 }
 
 export interface StartOptions {

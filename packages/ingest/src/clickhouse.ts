@@ -72,6 +72,11 @@ export function readWriterPassword(stateDir: string): string | null {
   return readSecretsFile(stateDir)?.writer_password ?? null;
 }
 
+/** Only agent_ro's password (telemetry_sql): present since M1. */
+export function readAgentRoPassword(stateDir: string): string | null {
+  return readSecretsFile(stateDir)?.agent_ro_password ?? null;
+}
+
 /**
  * The ClickHouse passwords, generated on first use into `clickhouse.json` (0600); a file from before
  * M3 gets the collector's password added, its other passwords kept. An existing file that cannot be

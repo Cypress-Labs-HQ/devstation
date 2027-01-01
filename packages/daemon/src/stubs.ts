@@ -58,6 +58,7 @@ export function stubReadPath(): ReadPathModule {
     spend: () => reject("read_path.spend"),
     insights: () => reject("read_path.insights"),
     outcomes: () => reject("read_path.outcomes"),
+    sql: () => reject("read_path.sql"),
     checkOutcomes: () => reject("read_path.checkOutcomes"),
     backfillOutcomes: () => reject("read_path.backfillOutcomes"),
     indexOnce: () => reject("read_path.indexOnce"),

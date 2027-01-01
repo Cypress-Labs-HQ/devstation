@@ -8,7 +8,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { ROUTES, STATE_FILES, prOutcomeKey, type Logger } from "@devstation/contracts";
-import { MIGRATIONS_DIR, loadMigrations, type ChClient } from "@devstation/ingest";
+import { MIGRATIONS_DIR, latestVersion, loadMigrations, type ChClient } from "@devstation/ingest";
 import { MemoryStore } from "@devstation/store";
 import { ClickHouseDims, LOCATE_LIMIT } from "../src/clickhouse.ts";
 import { runCli, type CliIo } from "../src/cli.ts";
@@ -29,7 +29,7 @@ const SHIPPED = loadMigrations(MIGRATIONS_DIR);
 class RecordingCh implements ChClient {
   executed: string[] = [];
   queries: string[] = [];
-  version = SHIPPED.length;
+  version = latestVersion(SHIPPED);
   down = false;
   candidates: Record<string, unknown>[] = [];
 
@@ -90,7 +90,7 @@ describe("ClickHouseDims", () => {
     const ch = new RecordingCh();
     ch.version = 1;
     const old = dims(ch);
-    expect(await old.d.locate()).toEqual({ skipped: `schema version 1, this code needs ${SHIPPED.length} (run devstation up)` });
+    expect(await old.d.locate()).toEqual({ skipped: `schema version 1, this code needs ${latestVersion(SHIPPED)} (run devstation up)` });
     expect(await old.d.outcomes()).toMatchObject({ skipped: expect.stringMatching(/schema version 1/) as unknown });
     expect(old.log.lines.filter((l) => l.startsWith("warn"))).toHaveLength(1);
     ch.down = true;
@@ -196,7 +196,7 @@ describe("devstation clickhouse rebuild", () => {
     const dir = stateWith(true);
     const io = cliIo(dir, ch, await archive());
     expect(await runCli(["clickhouse", "rebuild", "--dry-run", "--json"], io)).toBe(0);
-    expect(JSON.parse(io.outs.join(""))).toMatchObject({ schema: { version: 1, latest: SHIPPED.length, pending: SHIPPED.slice(1).map((m) => m.version) }, dry_run: true, objects: 1, rows: { otel_logs: 1, otel_traces: 0 } });
+    expect(JSON.parse(io.outs.join(""))).toMatchObject({ schema: { version: 1, latest: latestVersion(SHIPPED), pending: SHIPPED.slice(1).map((m) => m.version) }, dry_run: true, objects: 1, rows: { otel_logs: 1, otel_traces: 0 } });
     expect(ch.executed).toEqual([]);
     expect(fs.existsSync(path.join(dir, STATE_FILES.auditLog))).toBe(false);
   });
@@ -207,7 +207,7 @@ describe("devstation clickhouse rebuild", () => {
     const io = cliIo(dir, ch, await archive());
     expect(await runCli(["clickhouse", "rebuild", "--from", "2026-12-21", "--json"], io)).toBe(0);
     const out = JSON.parse(io.outs.join("")) as Record<string, unknown>;
-    expect(out).toMatchObject({ schema: { version: SHIPPED.length, applied: [] }, dry_run: false, from: "2026-12-21T00:00:00.000Z", to: null, rows: { otel_logs: 1 }, rows_after: { otel_logs: 2 } });
+    expect(out).toMatchObject({ schema: { version: latestVersion(SHIPPED), applied: [] }, dry_run: false, from: "2026-12-21T00:00:00.000Z", to: null, rows: { otel_logs: 1 }, rows_after: { otel_logs: 2 } });
     expect(ch.executed).toContain("OPTIMIZE TABLE otel.otel_logs PARTITION ID '20261221' FINAL");
     const audit = fs.readFileSync(path.join(dir, STATE_FILES.auditLog), "utf8").trim().split("\n").map((l) => JSON.parse(l) as { action: string; ok: boolean });
     expect(audit).toMatchObject([{ action: "clickhouseRebuild", ok: true }]);
@@ -235,7 +235,7 @@ describe("devstation clickhouse rebuild and the replay a migration needs (M3)", 
     const marker = path.join(dir, STATE_FILES.clickhouseReplay);
     const io = cliIo(dir, ch, await archive());
     expect(await runCli(["clickhouse", "rebuild", "--dry-run", "--json"], io)).toBe(0);
-    expect(JSON.parse(io.outs.join(""))).toMatchObject({ schema: { pending: [3], replay: { from: null, reason: "migration 3 (live_rows)" } } });
+    expect(JSON.parse(io.outs.join(""))).toMatchObject({ schema: { pending: SHIPPED.filter((m) => m.version > 2).map((m) => m.version), replay: { from: null, reason: "migration 3 (live_rows)" } } });
     expect(fs.existsSync(marker)).toBe(false);
 
     const windowed = cliIo(dir, ch, await archive());
@@ -244,7 +244,7 @@ describe("devstation clickhouse rebuild and the replay a migration needs (M3)", 
     expect(JSON.parse(fs.readFileSync(marker, "utf8"))).toEqual({ from: null, reason: "migration 3 (live_rows)" });
     expect(windowed.errs.join("\n")).toContain("ClickHouse still needs a replay from the start of the archive");
 
-    ch.version = SHIPPED.length;
+    ch.version = latestVersion(SHIPPED);
     const full = cliIo(dir, ch, await archive());
     expect(await runCli(["clickhouse", "rebuild", "--json"], full)).toBe(0);
     expect(fs.existsSync(marker)).toBe(false);

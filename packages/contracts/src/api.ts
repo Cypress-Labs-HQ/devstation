@@ -36,6 +36,8 @@ import {
   TelemetryListOutputSchema,
   TelemetrySearchInputSchema,
   TelemetrySearchOutputSchema,
+  TelemetrySqlInputSchema,
+  TelemetrySqlOutputSchema,
   TokenSpendInputSchema,
   TokenSpendOutputSchema,
 } from "./mcp.ts";
@@ -319,6 +321,8 @@ export const ROUTES = {
   tokenSpend: { method: "POST", path: "/api/telemetry/spend", request: TokenSpendInputSchema, response: TokenSpendOutputSchema, module: "read_path", mutates: false },
   agentInsights: { method: "POST", path: "/api/telemetry/insights", request: AgentInsightsInputSchema, response: AgentInsightsOutputSchema, module: "read_path", mutates: false },
   agentOutcomes: { method: "POST", path: "/api/telemetry/outcomes", request: AgentOutcomesInputSchema, response: AgentOutcomesOutputSchema, module: "read_path", mutates: false },
+  /** `telemetry_sql`: refused (404) while mcp.sql_enabled or clickhouse.enabled is off. */
+  telemetrySql: { method: "POST", path: "/api/telemetry/sql", request: TelemetrySqlInputSchema, response: TelemetrySqlOutputSchema, module: "read_path", mutates: false },
   /** One-off: link events from past agent logs (`devstation outcomes backfill`), then an outcome check. */
   outcomesBackfill: { method: "POST", path: "/api/outcomes/backfill", request: OutcomesBackfillInputSchema, response: OutcomesBackfillResultSchema, module: "read_path", mutates: true },
   indexRebuild: { method: "POST", path: "/api/index/rebuild", request: Empty, response: IndexRebuildResponseSchema, module: "read_path", mutates: true },

@@ -883,6 +883,12 @@ export async function createMock(opts: MockOptions = {}) {
         next_cursor: null,
       });
     },
+    // The mock has no ClickHouse: a fixed one-row answer, and a one-line doc without sql.
+    telemetrySql: (_p, b) => {
+      const q = R.telemetrySql.request.parse(b);
+      if (q.sql === undefined) return Promise.resolve({ doc: "The mock has no ClickHouse: telemetry_sql answers every query with one row." });
+      return Promise.resolve({ columns: [{ name: "n", type: "UInt8" }], rows: [[1]], row_count: 1, truncated: false, truncated_by: null, elapsed_ms: 0, read_rows: 0 });
+    },
     // The mock has no linked sessions: no PRs, and every cost in the window is unshipped.
     agentOutcomes: (_p, b) => {
       const q = R.agentOutcomes.request.parse(b);

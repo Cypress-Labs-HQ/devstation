@@ -211,6 +211,7 @@ describe("the shipped migrations", () => {
       [1, "88fd13410d47a8d19a2704df124604554a0ba54b7c245c3278484ab6ec355860"],
       [2, "ad9fdcd9e4a790501a652370cc257a98121d03976b0a167d42e96ba3a439e99d"],
       [3, "f8980dad4c3f0b1999a6574dead962eb2fbec6e798ab14d446a2b9fc71ace509"],
+      [4, "410e043ab97724749a572abf134e0bbab87fb5fc2cb1875f3168abf4b0d5f54c"],
     ]);
   });
 });

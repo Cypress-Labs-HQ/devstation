@@ -17,6 +17,7 @@ import { registeredWorktrees, scanBackfill, writeBackfill } from "./outcome-back
 import { OutcomeChecker, noRun, type Run } from "./outcome-checker.ts";
 import { createMcpHttpHandler } from "./mcp.ts";
 import { Queries } from "./queries.ts";
+import { SqlTool, type SqlTarget } from "./sql.ts";
 import { StorageAccountant } from "./storage.ts";
 import { getJson } from "./store-json.ts";
 
@@ -33,6 +34,11 @@ export interface ReadPathOptions {
    * folder each call ran in (default none). `git`: how the backfill reads checkouts (default real git).
    */
   outcomes?: { run?: Run; home?: string | null; git?: (dir: string, args: readonly string[]) => string | null };
+  /**
+   * `telemetry_sql`: agent_ro's endpoint and password (the daemon reads `clickhouse.json`). None
+   * (the default): no target, so a call says to run devstation up.
+   */
+  sql?: { target: () => SqlTarget | null; fetch?: typeof fetch };
 }
 
 export interface ReadPath extends ReadPathModule {
@@ -45,6 +51,7 @@ export function createReadPathModule(deps: ModuleDeps, opts: ReadPathOptions = {
   const indexer = new Indexer({ store, clock, log, locator: opts.locator ?? null }, opts.indexer);
   const queries = new Queries({ store, clock, config, log });
   const storage = new StorageAccountant({ store, clock, config });
+  const sql = new SqlTool({ config, log, target: opts.sql?.target ?? (() => null), ...(opts.sql?.fetch === undefined ? {} : { fetch: opts.sql.fetch }) });
   const checker = new OutcomeChecker({ store, clock, log, stateDir: deps.stateDir, run: opts.outcomes?.run ?? noRun });
   // The job and a backfill can ask for a pass at once: one at a time.
   let checking: Promise<OutcomeCheckResult> = Promise.resolve({ link_events: 0, sessions_written: 0, prs_refreshed: 0, prs_final: 0, gh_available: true, gh_errors: 0 });
@@ -62,6 +69,7 @@ export function createReadPathModule(deps: ModuleDeps, opts: ReadPathOptions = {
     spend: (input) => queries.spend(input),
     insights: (input) => queries.insights(input),
     outcomes: (input) => queries.outcomes(input),
+    sql: (input) => sql.call(input, config.mcp.response_cap_bytes),
     checkOutcomes,
 
     async backfillOutcomes(raw) {
@@ -130,6 +138,6 @@ export function createReadPathModule(deps: ModuleDeps, opts: ReadPathOptions = {
       return { checkpoint_at: cp.updated_at, lag_seconds: Math.max(0, (clock.now().getTime() - Date.parse(cp.updated_at)) / 1000) };
     },
 
-    mcpHandler: () => createMcpHttpHandler(queries, () => config.mcp.response_cap_bytes, log),
+    mcpHandler: () => createMcpHttpHandler(queries, () => config.mcp.response_cap_bytes, log, sql),
   };
 }

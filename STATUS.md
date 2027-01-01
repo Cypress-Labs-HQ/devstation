@@ -1732,3 +1732,80 @@ now also asserts the stack collector's own ClickHouse rows equal the bare export
 **Deploy (owner).** See the report; in short: merge, restart devstationd, `devstation up` (applies 003 and replays
 the whole archive in the background, which also fills 05:59:59Z → now), then `devstation doctor`.
 Undo: `clickhouse.enabled=false` and `devstation up` (the collector renders as before M3).
+
+## ClickHouse M4: `telemetry_sql`, the schema doc, the base views (2027-01-01, branch `feat/clickhouse-m4`)
+
+Plan: `docs/plans/clickhouse.md` §4 and milestone M4. Rebased onto M3 (f1d9e67, migration 003): 004 follows it.
+003 dropped `EventName` (logs) and `ScopeAttributes` (spans) and recreated the raw tables; no view used either.
+
+**Migration 004** (`packages/ingest/clickhouse/migrations/004_views.sql`, `-- apply: alter`, checksum pinned):
+`MODIFY COMMENT` on the seven tables, and three views, every column declared with a type and a `COMMENT`:
+- `v_requests`: one row per model call. Claude `api_request` (cost as reported when `cost_usd` is present), Codex
+  `response.completed` (uncached = input − cached, cost computed from `codex_prices` with the long-context rates
+  past `long_context_threshold`). Repo and worktree: the record's tag, else `session_location`.
+- `v_tool_calls`: one row per finished tool call (`tool_result`, `codex.tool_result`): the MCP label
+  `mcp__server__tool`, success, error, `bash_class` (the classes of `bash-class.ts`), command, skill, sizes,
+  `nested` (Codex code-mode `exec-` calls).
+- `v_sessions`: one row per session, lifetime totals from the other two and `otel_logs`, with location and source.
+- All reads are `FINAL`; no `engineer`/team columns and no identity keys (they were never written, M2).
+- `bash_class` is SQL generated from `bash-class.ts` (`bashClassSql`, RE2 port: JS `\s` spelled out); a unit test
+  keeps the migration equal to the generator, and an int property (fast-check, Unicode spaces included) checks
+  ClickHouse's answer equals `bashCommandClass` on generated commands.
+
+**`telemetry_sql`** (MCP over HTTP, and `POST /api/telemetry/sql`; `packages/read-path/src/sql.ts`):
+- Input `{ sql?, params?, max_rows? }` (default 200, max 5000); no `sql` returns the schema doc. Output as §4:
+  `{ columns, rows (arrays), row_count, truncated, truncated_by: "rows"|"bytes"|null, elapsed_ms, read_rows }`.
+- Before sending: a lexer (nested `/* */`, `--`, `#`, three quote kinds with both escapes, `$` refused) and one
+  statement starting SELECT/WITH/SHOW/DESCRIBE/DESC/EXPLAIN, with no write, admin, SET/SETTINGS or
+  FORMAT/INTO keyword as code (`format(` and `system.columns` are names). Refused queries never reach ClickHouse.
+- Runs as `agent_ro` (credentials in headers, `?database=otel&param_…`), format by the `X-ClickHouse-Format`
+  header (an appended FORMAT binds to the inner query of an EXPLAIN). SELECT/WITH are wrapped
+  `SELECT * FROM (…) LIMIT min(max_rows+1, 5000)`: without it the server throws at 5001 rows before sending any.
+- **Byte cap**: the body is read as a stream and stops (reader cancelled, request aborted) when the kept lines
+  reach the budget or a pending line outgrows it, so a single 1 MB-per-row block is never buffered past the budget;
+  the budget is the `cappedResult` inner cap (`response_cap_bytes − 256) / 2.2`, and the final result is re-fitted.
+- Time limit 15 s client side (the profile's 10 s `max_execution_time` first). Errors: `ClickHouse error N (NAME):
+  first line`, ≤ 500 chars, no version, no stack; a mid-stream exception block (HTTP 200) is an error too.
+- Logged as SQL hash, duration, rows, bytes only.
+- Listed only when `mcp.sql_enabled` (default true, live toggle in Settings) **and** `clickhouse.enabled`;
+  stdio MCP does not serve it (no ClickHouse credentials there).
+
+**Schema doc**: built per call from `system.tables`/`system.columns` comments in `otel` (so always the server's);
+views with columns, tables with comments, three examples. 3,380 bytes; cap `SQL_DOC_MAX_BYTES` 3,400 (ratchet),
+and the int test checks the server's doc equals the doc the migration files declare.
+
+**Context cost per session** (from `mcp-tools.json`): description 372 bytes (57 words), input schema 578, output
+schema 893, the listing entry 1,892 bytes in all; the doc (3,453 bytes as JSON) only when fetched.
+
+**Live check** (read-only, branch `SqlTool` as `agent_ro` on 127.0.0.1:8123, schema v3 with dual-write running:
+the views are not there until 004 is applied, so the view examples ran with the view bodies inlined as `WITH`
+CTEs; 5 runs, median): cost by repo and day 8 rows / 63 ms; slowest Bash calls 10 rows / 59 ms; rejections by
+source 2 rows / 8 ms; top 20 of `v_sessions` 20 rows / 237 ms (347k rows read). A 30 MB one-block query: 0 rows,
+`truncated_by: bytes`, 159 ms; `numbers(100000)`: 200 rows, `truncated_by: rows`, 3 ms.
+
+**Tests.** Unit `read-path/test/sql.test.ts` (61): accept/refuse cases; fast-check ground truth over generated
+fragments (strings and comments holding SQL never change the decision), "nothing refused is sent"; headers, URL,
+wrap; byte cap on a 1 GiB lazy one-block stream (reader cancelled) and on many rows; row cap; output fits the cap
+(property); UInt64 beyond 2^53 kept exact; errors; timeout; toggle through a real MCP client (flipped live);
+doc size and drift. Int `daemon/test/telemetry-sql.int.test.ts` (11, throwaway ClickHouse, random free port): 004
+applies and re-runs as a no-op; views return the fixture rows (a duplicate record counted once); bash_class
+property; a 30-row × 1 MB one-block result truncated at a 50 KiB cap, and through MCP under `response_cap_bytes`;
+aborted queries leave the 4 per-user slots free; row cap; lockdown (INSERT/DROP/SET/SETTINGS/TRUNCATE/ALTER refused
+before sending, `system.users`, `system.processes`, `url()`, `file()` → 497); params; timeout → 159; the doc;
+the examples; every accepted generated statement parses in ClickHouse (`EXPLAIN AST`) as a read-only root.
+`clickhouse.int` and `clickhouse-m2.int` now expect the views (fresh = migrated 1 → 2 → latest by `SHOW CREATE`);
+the M3 fake (`ch-fake.ts`) accepts 004's view and comment DDL, and `replayOf` says 004 replays nothing.
+telemetry_sql reads only agent_ro's password (`readAgentRoPassword`), so a pre-M3 `clickhouse.json` works too.
+
+**Deviations from the plan.**
+- Views are versioned in migration 004 (as directed for M4), not `CREATE OR REPLACE`d at every start.
+- Views read with `FINAL` (R2 accepted duplicates; at this size FINAL costs tens of ms).
+- `bash_class` is inlined SQL, not a UDF: the writer cannot `CREATE FUNCTION` (needs `*.*`).
+- The doc is ~3.4 KB, not ~1.5 KB, and built on demand rather than at start.
+- The format is the `X-ClickHouse-Format` header, not `default_format` (a setting `readonly=1` refuses).
+- Not added: `cancel_http_readonly_queries_on_client_close` (the int test shows aborted queries leave no slot).
+
+**Deploy (owner).** M3 is live (v3), so 004 applies next in order: merge, restart devstationd, `devstation up`
+(applies 004 with no replay; as after any applied migration, up restarts the collector; the tool appears on the
+next MCP session). Rollback: `mcp.sql_enabled=false` (Settings, live) hides the tool; the views can
+stay.

@@ -35,7 +35,8 @@ export class FakeCh implements ChClient {
   /** Overrides otel_traces' newest row time (epoch ms) for `latestRowTime`. */
   spanLatest: number | null = null;
   /**
-   * Runs the migration files too: the migrations table is kept, other DDL is recorded and accepted
+   * Runs the migration files too: the migrations table is kept, other DDL (views and comments, 004,
+ * included) is recorded and accepted
    * (`EXISTS TABLE` answers 0, so a rebuild migration creates its tables as written). `DROP TABLE` of a
    * raw table empties it, as migration 003 does.
    */
@@ -120,7 +121,7 @@ export class FakeCh implements ChClient {
       this.tables.set(m[2] ?? "", a);
       return Promise.resolve();
     }
-    if (this.migrations && /^(CREATE (DATABASE|TABLE)|DROP TABLE)/.test(sql)) {
+    if (this.migrations && /^(CREATE (DATABASE|TABLE|OR REPLACE VIEW)|DROP TABLE|ALTER TABLE \S+ MODIFY COMMENT)/.test(sql)) {
       const drop = /^DROP TABLE IF EXISTS (\S+) SYNC$/.exec(sql);
       if (drop !== null) this.tables.delete(drop[1] ?? "");
       return Promise.resolve();
