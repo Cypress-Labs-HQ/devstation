@@ -2255,3 +2255,99 @@ search-perf, 7 files, 43 tests passed (335 s).
 compared) and `parity.log`, then set it to `clickhouse`: agent searches may then span 365 days unless
 `mcp.max_search_window_days` is set. Rollback: set it back to `index` (live); the index stays on 7 days. A client
 holding a ClickHouse cursor then gets a 400 telling it to search again without the cursor.
+
+## Live parity sweep: `devstation clickhouse parity` (2027-01-01, branch `feat/live-parity`)
+
+Evidence for moving `telemetry_list`, `token_spend`, `telemetry_get` and `telemetry_search` from `shadow` to
+`clickhouse`, and a command that repeats it before any later cutover.
+
+**Command** `devstation clickhouse parity [--tools a,b] [--seed n] [--json]` (runs locally like `clickhouse
+rebuild`; `daemon/src/parity-{sweep,run,report}.ts`). Read-only: the index side is `Queries` over the S3 archive
+with no ClickHouse backend (reads objects only), the ClickHouse side `ChQueries` as the writer with `readonly=1`
+(SELECTs only); nothing is written to the store, ClickHouse, `config.json` or `parity.log`. Exit 1 when a case
+differed or errored. Cases run one at a time; a call that fails (not an input error) is asked again once after
+2 s and counted (`retried`), and a second failure makes the case `errored`.
+- Inputs (`planSweep`, deterministic for the facts and seed; every input validates against its tool's schema,
+  property-tested) come from facts read off the data: the sessions of the last 30 days (index list), tool names
+  and models by use, services (SELECTs). Windows: 1 h, 24 h, 7 d and 30 d ending 15 minutes before the run,
+  7 days on day edges, 3 seeded windows on hour edges ±1 ms, and 1 h and 24 h ending at the run's start.
+- token_spend: every window by every `group_by`, plus tool, each repo, a repo list, a repo that matches nothing,
+  each worktree and tool with repo on 7 and 30 days (90 cases).
+- telemetry_list: every window; tool, repo, worktree, service and status filters; limits 1, 5, 10, 20, 50, 200;
+  every page compared on the shared cursor (33 cases).
+- telemetry_get: up to 30 sessions (all 25 of the last 30 days live, 3 of them Codex), the largest of each tool
+  first; summary (default and all sections), turns (every page), timeline and raw first pages, and for 12
+  sessions (the largest of each tool and 10 others) timeline and raw followed on each side's own cursors to the
+  end and compared whole (125 cases; page cap 400).
+- telemetry_search: 50 searches over 24 h and 7 d (common words, rare words and LIKE specials `%`, `_`, a quote,
+  a backslash; tool and model names; exact attributes, string and boolean; tool filters; four strings that match
+  nothing; `verbose`, `fields`, limit 7), every page followed on each side, whole answers compared.
+- Verdicts: the shadow ones (`parity.ts` `verdict`, with `parity-get.ts` and `normalizeSearch`), the session's
+  last record settling telemetry_get views, plus M7's late-span tolerance (spans found in archive objects after
+  the hour after `to` are dropped from ClickHouse's side; none can exist for windows ending under an hour ago).
+  The report prints, per case not equal, its input and the diff paths only, never values.
+
+**Found and fixed: the raw tolerance for a repeated attribute** (a tolerance bug, not ClickHouse's or the index's).
+The first run had 1 differed case: the raw stream of a Codex session, 3 spans whose `thread.id` is sent twice.
+M6's projection kept the last value on the wire; the exporter sorts each map by key with Go's unstable sort
+(`go-sort.ts`), and ClickHouse reads back the last repeat in that order. Up to 12 entries the sort keeps the wire
+order (the harness's spans are that small), above it can reorder the repeats: recomputed with the Go sort, 5 of 5
+repeated keys in that session agree with ClickHouse, with the wire order 2 of 5. `parity-get.ts` now sorts as the
+exporter does before keeping the last value; `go-sort.ts` moved from ingest to contracts for it (failing test
+first in `parity-get.test.ts`). After the fix that stream is equal.
+
+**Live results** (2027-01-01, four runs, all read-only; the table takes list and spend from the full run of
+19:03-19:55 UTC, get and search from the runs of the committed code, `--tools telemetry_get` 20:40-20:47 and
+`--tools telemetry_search` 20:01-20:40; times per case and side, a case being every page of it, in ms):
+
+| tool | cases | equal | unsettled | differed | errored | capped | retried calls | index p50 / p95 | ClickHouse p50 / p95 |
+|---|---|---|---|---|---|---|---|---|---|
+| token_spend | 90 | 90 | 0 | 0 | 0 | 0 | 0 | 67 / 611 | 259 / 308 |
+| telemetry_list | 33 | 23 | 10 | 0 | 0 | 0 | 0 | 46 / 613 | 299 / 600 |
+| telemetry_get | 125 | 121 | 2 | 0 | 0 | 2 | 2 | 6 / 440 | 84 / 3,302 |
+| telemetry_search | 50 | 49 | 0 | 0 | 0 | 1 | 0 | 24,857 / 99,982 | 1,065 / 40,681 |
+
+- **Unsettled**: every one is a session active during the run (this agent's among them): lifetime totals and
+  `last_seen_at` of a session seen within 10 minutes (10 list cases; 2 summaries). No settled answer differed.
+- **Capped** (paging stopped at 400 pages a side, so not compared to the end): the largest session's timeline and
+  raw (about 101k records, M6; their first pages were equal), and one 7-day search of a short tool name that also
+  matches the `hook_execution_*` event names as a substring.
+- **Memory (code 241).** Every failure in the four runs was the server's total memory cap
+  (`max_server_memory_usage` 768 MiB in the 1 GiB container), never a wrong answer: run 1 (18:13-18:55, before the
+  fix and the retry) 7 cases errored (2 lists, the largest session's raw stream, 4 searches); run 2 asked 24 calls
+  again: 19 passed, and the 5 views of the largest session failed twice (its summary needs about 100 MB of fold
+  attributes, M6); the get run asked 2 calls again, the search run none. Six of run 1's failed cases rerun alone
+  passed, with 36-119 MiB of query memory (list 119 MiB, search pages about 40 MiB, raw pages 81 MiB; from
+  `X-ClickHouse-Summary`). Between queries the server held 355-600 MiB resident (`docker stats`), leaving roughly
+  170-400 MiB for queries, merges and inserts together. The writer cannot read `system.*` (M1), so what holds that
+  memory (mark and index caches, query condition cache, allocator) was not measured. Ingest was not affected (`clickhouse_ingest`: failed after retries 0).
+- Speed: ClickHouse is 4-7x slower than the warm index for spend and list (as M5 measured) and about 14x for a
+  get view (median 84 vs 6 ms), and 23x faster for whole searches (median 1.1 s vs 24.9 s). Paging the largest
+  session cost ClickHouse 360-390 ms a page (index 24-37 ms): 400 timeline pages in 145 s, 400 raw pages in 155 s.
+
+**What the evidence supports**
+- token_spend: yes. 90 of 90 equal in both full runs, no failure.
+- telemetry_list: yes. 0 differed in 66 cases over two runs; 10 of 33 were unsettled (active sessions) and every
+  settled session was equal. The 2 memory failures of run 1 would have been answered by the index in `clickhouse`
+  mode (fallback).
+- telemetry_get: the answers support it (0 differed in 250 cases over the two runs after the tolerance fix; run 1's
+  one difference was that tolerance), the headroom does not yet: in run 2 the largest session could not be read on ClickHouse at all, and in
+  `clickhouse` mode a failing first page falls back to the index but a failing ClickHouse timeline or raw cursor is
+  a 400 for the client (M6). Give ClickHouse more memory first (the container and `max_server_memory_usage`, or
+  smaller caches: a stack config change, the owner's), then rerun `devstation clickhouse parity --tools
+  telemetry_get`.
+- telemetry_search: yes on the answers (0 differed in 148 cases over three runs, 49 of 50 equal on the committed
+  code), with the same headroom caveat: a failing ClickHouse cursor is a 400 ("repeat the search without cursor"),
+  and run 1 had 4 searches fail on the memory cap. Switch it with or after the memory fix.
+
+**Tests.** `daemon/test/parity-sweep.test.ts` (plan: determinism and schema validity as properties, `--tools`,
+window, filter, session and search coverage; report: nearest-rank percentiles (property), counts, the text; runner
+over fake backends: cursors followed, verdicts, errors and retries, input errors compared, followed streams, the
+late-span tolerance, page caps, and a property that differing values never reach the result or the report);
+`daemon/test/clickhouse.test.ts` (the command's usage errors, ClickHouse off, tools and seed passed, exit codes);
+`read-path/test/parity-get.test.ts` (the repeated-key order).
+
+**Gates** (2027-01-01, on the branch): `pnpm lint` (oxlint and eslint) clean; `pnpm typecheck` clean; `pnpm schemas
+--check` clean; `pnpm test` 85 files, 983 tests passed; int: `parity.int.test.ts` and `search.int.test.ts` 2 files,
+10 tests passed (173 s), `ingest/test/clickhouse-m2.int.test.ts` (the real exporter against `ch-rows.ts`, after the
+`go-sort.ts` move) 9 tests passed.
