@@ -1212,3 +1212,55 @@ Not live: the running daemon still runs `main`. No index rebuild (no stored obje
   has noise, identity never in any mode, sections = subset of all sections with equal values for overall, rows and
   summary), `outcomes.test.ts` (default fields; projection property). Gates: lint, typecheck, 615/615 unit, 19/19
   int, schemas. Not run: `read-path/test/m4-real-bucket.int.test.ts` (throwaway RustFS).
+
+## Raw archive compression (2027-01-01, branch `fix/archive-compression`)
+
+- **Root cause: gzip at level 0.** Every raw object is valid gzip (magic `1f 8b 08`, RustFS returns
+  `Content-Encoding: gzip`, `ContentLength` = listed size = bytes returned, so RustFS stores and returns it as sent),
+  but every deflate block is BTYPE 00 (stored, uncompressed): read-only sample of 400 live objects under
+  `agent/claude-code/` and `agent/codex/`, inflated/stored 0.999 and 0.989; re-gzipping the same bytes is 12.9×
+  and 3.3× smaller. The rendered config already had `compression: gzip`. In collector-contrib v0.167.0 the
+  awss3exporter factory defaults `compression_settings.level` to `0` (`factory.go`) and
+  `pkg/xcompression/compress_writer.go` passes it unchanged to `gzip.NewWriterLevel`, where 0 is
+  `gzip.NoCompression`. The README at that tag says gzip defaults to `-1`; the code does not.
+  Source: https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.167.0/exporter/awss3exporter/README.md#compression
+  (and `factory.go`, `s3_writer.go`, `pkg/xcompression/compress_writer.go` at the same tag).
+- **Fix.** The collector config sets `s3uploader.compression_settings.level: 6` (zlib's default) next to
+  `compression: gzip`. The key suffix (`.json.gz`) and `Content-Encoding: gzip` are unchanged. Readers detect gzip by
+  magic bytes through one helper, `inflateStored` in `@devstation/store`: the read-path decoder (indexer, search,
+  get incl. the raw view, activity, outcomes backfill, index JSON) already did. Ingest's `readObjectText` (doctor
+  round trip, int-test helpers) went by the `.gz` suffix and now goes by magic bytes too. Storage accounting and
+  purge count listed sizes, i.e. stored bytes; no change was needed, and tests now lock that in.
+- **Tests:** `store/test/stored-bytes.test.ts` (fast-check: plain or gzip at levels 0/1/6/9 round-trips;
+  concatenated members; magic detection), `read-path/test/compression.test.ts` (fast-check: decode(gzip(x)) =
+  decode(x) for generated OTLP logs/traces/metrics at levels 0/1/6/9; a store whose fixtures are mixed
+  plain/level-0/level-6 gives the same index snapshot, list, search, get summary/timeline/raw, spend, activity
+  and backfill report as an all-gzip store, and storage reports stored bytes), `ingest/test/render.test.ts`
+  (rendered config sets `compression: gzip` + level 6, local and remote store),
+  `ingest/test/stored-encoding.test.ts` (`readObjectText` over every encoding under `.json`/`.json.gz`; purge
+  counts stored bytes), `ingest/test/compression.int.test.ts` (throwaway stack: replays the Claude and Codex log
+  fixtures; every object is gzip with a non-stored first block, `Content-Encoding: gzip`, size = bytes). Measured
+  there: 2 objects, 67,437 B JSON stored as 5,255 B, **ratio 12.83**. The same test with the level removed fails
+  on "first block is stored", which reproduces the live finding.
+- **Deploying** (not done; live stack untouched). devstationd runs `packages/daemon/src/main.ts` from the main
+  checkout, so: (1) bring this branch onto `main` there; (2) `launchctl kickstart -k
+  gui/$(id -u)/dev.devstation.devstationd`. At start the daemon runs `up()`, which re-renders
+  `~/.devstation/compose/collector.yaml` and the compose file (config inlined) and, because the collector yaml
+  changed, runs `docker compose up -d --force-recreate collector`. If the daemon is already running the new code,
+  `devstation up` does the same. The file-backed sending queue survives the recreate. (3) Check: `grep -A2
+  'compression: gzip' ~/.devstation/compose/collector.yaml` shows `compression_settings:` / `level: 6`; an object
+  written after the restart under `agent/<tool>/logs/<this hour>/` starts `1f 8b`, its first deflate block is not
+  BTYPE 00, and it is several times smaller than its inflated JSON.
+- **Recompressing the existing archive (proposal, not implemented, off by default).** Live storage panel (read-only GET): `agent/` 3,155,009,088 B in
+  42,691 objects, 3,132,528,130 B of it Claude. At the sampled re-gzip ratios (Claude 12.9×, Codex 3.3×) that is
+  about 250 MB once recompressed. Steps: `devstation archive recompress --dry-run` lists `agent/` and
+  `app/` keys older than 2 hours. For each object whose first deflate block is stored (or that is plain JSON), it
+  reports stored bytes → gzip-6 bytes, with totals per tool/signal, and writes nothing. `--apply` would GET,
+  check the JSON parses, re-gzip at 6, PUT the **same key** with `Content-Encoding: gzip` and content type
+  `application/octet-stream`, re-GET, verify the inflated bytes are identical and only then move on. Progress is
+  resumable by key, so one object at a time is never lost. Effects to accept: the index is keyed by object key,
+  so the checkpoint doesn't re-read rewritten keys (content is identical anyway); retention and purge go by
+  key date and are unaffected. `lastModified` changes: run it with the daemon stopped, or skip `app/` objects of
+  live worktrees so activity/idle detection is not fooled, then `accountStorage({ full: true })` (the
+  incremental job re-lists only the last two hours). A cheaper alternative is to do nothing and let 365-day
+  retention age the old objects out.

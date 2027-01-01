@@ -2,7 +2,7 @@
  * Minimal OTLP/HTTP JSON sender and stored-object reader, used by `doctor`'s round-trip check
  * and by the stack tests.
  */
-import zlib from "node:zlib";
+import { inflateStored } from "@devstation/store";
 import type { StoreClient } from "@devstation/contracts";
 
 export interface TestLog {
@@ -62,9 +62,9 @@ export async function postOtlp(
   if (!res.ok) throw new Error(`OTLP ${signal} export failed: HTTP ${res.status} ${await res.text()}`);
 }
 
-/** Reads a stored object as text, gunzipping `.gz` keys. Null if absent. */
+/** Reads a stored object as text, gunzipping gzip bytes (by magic bytes, not the key suffix). Null if absent. */
 export async function readObjectText(store: StoreClient, key: string): Promise<string | null> {
   const bytes = await store.get(key);
   if (bytes === null) return null;
-  return (key.endsWith(".gz") ? zlib.gunzipSync(bytes) : Buffer.from(bytes)).toString("utf8");
+  return inflateStored(bytes).toString("utf8");
 }

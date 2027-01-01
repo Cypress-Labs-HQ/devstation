@@ -14,9 +14,24 @@ import {
   S3Client,
   type S3ClientConfig,
 } from "@aws-sdk/client-s3";
+import zlib from "node:zlib";
 import type { DevstationConfig, LifecycleRule, ListOptions, StoreClient, StoreObject } from "@devstation/contracts";
 
 export type StoreConfig = DevstationConfig["store"];
+
+/** True when the bytes start with the gzip magic number (1f 8b). */
+export function isGzip(bytes: Uint8Array): boolean {
+  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/**
+ * A stored raw object's content: gunzipped when the bytes are gzip, as-is otherwise. Detects by
+ * magic bytes, not the key: the archive holds plain JSON, gzip with uncompressed (stored) deflate
+ * blocks and real gzip, all keyed `.json.gz`.
+ */
+export function inflateStored(bytes: Uint8Array): Buffer {
+  return isGzip(bytes) ? zlib.gunzipSync(bytes) : Buffer.from(bytes);
+}
 
 /** S3 client from config. With `endpoint: null` the SDK's default resolution applies (AWS S3). */
 export function makeS3Client(cfg: StoreConfig): S3Client {

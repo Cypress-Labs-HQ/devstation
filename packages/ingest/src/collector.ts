@@ -42,6 +42,9 @@ export function collectorConfigObject(config: DevstationConfig): Record<string, 
     s3_partition_format: "%Y/%m/%d/%H",
     s3_partition_timezone: "UTC",
     compression: "gzip",
+    // Explicit: 0.167.0's factory defaults the level to 0 (gzip.NoCompression), so `compression: gzip`
+    // alone writes gzip framing around uncompressed deflate blocks (ratio ~1.0). 6 is zlib's default.
+    compression_settings: { level: 6 },
     unique_key_func_name: "uuidv7",
   };
   if (endpoint !== null) {

@@ -1,8 +1,8 @@
 /**
- * Generic decoding of stored raw objects (gzipped OTLP JSON, one ExportRequest per object)
+ * Generic decoding of stored raw objects (OTLP JSON, gzipped or plain, one ExportRequest per object)
  * into flat records. Tool-agnostic: tool-specific field names live in `normalize.ts`.
  */
-import zlib from "node:zlib";
+import { inflateStored } from "@devstation/store";
 import {
   LogsDataSchema,
   MetricsDataSchema,
@@ -44,14 +44,9 @@ export interface DecodedObject {
   records: DecodedRecord[];
 }
 
-function isGzip(bytes: Uint8Array): boolean {
-  return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
-}
-
-/** Raw bytes as stored (gzipped or plain) to parsed JSON. */
+/** Raw bytes as stored (gzipped or plain, detected by magic bytes) to parsed JSON. */
 export function parseObjectJson(bytes: Uint8Array): unknown {
-  const text = (isGzip(bytes) ? zlib.gunzipSync(bytes) : Buffer.from(bytes)).toString("utf8");
-  return JSON.parse(text) as unknown;
+  return JSON.parse(inflateStored(bytes).toString("utf8")) as unknown;
 }
 
 function nanosToMs(nanos: string | undefined): number | null {

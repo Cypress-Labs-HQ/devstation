@@ -46,6 +46,15 @@ describe("renderCollectorConfig", () => {
     });
   });
 
+  it("sets an explicit gzip level: 0.167.0 defaults compression_settings.level to 0, which stores deflate blocks uncompressed", () => {
+    const up = get(doc, "exporters", "awss3", "s3uploader") as Obj;
+    expect(up.compression).toBe("gzip");
+    expect(up.compression_settings).toEqual({ level: 6 });
+    // Same with a remote store (no endpoint block).
+    const remote = parse(renderCollectorConfig(cfg({ store: { endpoint: null } }))) as Obj;
+    expect(get(remote, "exporters", "awss3", "s3uploader", "compression_settings", "level")).toBe(6);
+  });
+
   it("batches for collector.batch_seconds in a file-backed sending queue that retries without a deadline", () => {
     const d = parse(renderCollectorConfig(cfg({ collector: { batch_seconds: 3 } }))) as Obj;
     const q = get(d, "exporters", "awss3", "sending_queue") as Obj;
