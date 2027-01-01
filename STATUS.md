@@ -1284,7 +1284,7 @@ failed to get Info from …/ha.sock … connection refused` and exited 1, so lau
   | Docker up, all Devstation services running | nothing |
   | Docker up, a service stopped or missing | `docker compose -p <project> -f <state>/compose/compose.yaml up -d --no-recreate --wait` (start-only). With no compose file yet (first install) the full `ingest.up` runs, as `devstation up` does |
   | Docker unreachable < 60 s | wait (boot, wake). A gap of over 90 s between checks (the Mac slept) restarts the 60 s |
-  | ≥ 60 s, colima crashed | remove `ha.sock` (only if no live holder), `colima start`, wait up to 180 s for Docker, then the compose start |
+  | ≥ 60 s, colima crashed | remove `ha.sock` (only if no live holder) and, when `ha.pid`'s pid was reused by a non-lima process, `ha.pid`; `colima start`, wait up to 180 s for Docker, then the compose start |
   | ≥ 60 s, colima cleanly stopped | nothing started; one notification: "colima is stopped; Devstation is down. Run `devstation up` to start it." |
   | ≥ 60 s, a live holder, or the signal is unclear | nothing removed or started; notify once Docker has been unreachable 5 min (a live hostagent is usually colima still booting) |
   | ≥ 60 s, colima reports running | colima left alone; notify |
@@ -1296,11 +1296,18 @@ failed to get Info from …/ha.sock … connection refused` and exited 1, so lau
 
 **Crashed vs cleanly stopped: the signal.** The signal is lima's hostagent files in `~/.colima/_lima/colima/` (the
 instance dir follows `$COLIMA_HOME`):
-- `ha.pid` names a live process, or lsof shows a holder of `ha.sock`: **held**.
+- `ha.pid` names a live lima process, or lsof shows any holder of `ha.sock`: **held**.
 - Neither `ha.pid` nor `ha.sock` exists: **cleanly stopped**.
-- `ha.sock` (a socket) or `ha.pid` is left with no live holder: **crashed**.
-- Anything unclear (unparsable `ha.pid`, `ha.sock` not a socket, lsof errors): treated as held, so notify and never
-  start.
+- `ha.sock` (a socket) or `ha.pid` is left and its pid is dead: **crashed**.
+- `ha.pid` names a live process that `ps` shows is **not** lima, and lsof shows no holder of `ha.sock`: **crashed,
+  reused pid** (owner-approved 2027-01-01). Both files are stale and removed.
+- Identity check: `ps -o comm=,args= -p <pid>`. Any `limactl` in the output counts as lima: the hostagent of this
+  or any other instance, or a `limactl start`/`stop` in progress. That is broader than "`limactl hostagent …
+  colima`", so it is held more often, never less. On this Mac the hostagent's line is
+  `/opt/homebrew/bi /opt/homebrew/bin/limactl hostagent --pidfile …/ha.pid --socket …/ha.sock … colima` (comm is
+  cut at 16 characters, so args carries the match).
+- Anything unclear is treated as held, so notify and never start: unparsable `ha.pid`, `ha.sock` not a socket, lsof
+  errors, `ps` failing or printing nothing for a live pid.
 
 Evidence, read-only, against colima 0.10.3 / lima 2.1.4 (Homebrew) and their source at those tags:
 - `cmd/limactl/hostagent.go`: the hostagent writes `ha.pid` with `defer os.RemoveAll(pidfile)`, listens on
@@ -1330,8 +1337,14 @@ Evidence, read-only, against colima 0.10.3 / lima 2.1.4 (Homebrew) and their sou
 **Safety rules, each enforced in code and tested:**
 1. Colima is never stopped, restarted or killed. The only colima commands are `colima status` and `colima start`.
    `colima start` runs only when `colima status` says not running, asked again right before the start.
-2. Only `ha.sock` is ever deleted, and only when `ha.pid` is absent or dead and lsof succeeds with no holder. This is
-   re-checked right before the unlink. `ha.pid` and everything else under `~/.colima` are never touched.
+2. Only `ha.sock` and `ha.pid` are ever deleted, and only:
+   - after Docker has been unreachable 60 s (`devstation up` refuses a reused-pid deletion inside that window too);
+   - when lsof succeeds with no holder of `ha.sock`;
+   - when `ha.pid` is absent, dead, or names a live process that `ps` verifies is not lima. `ha.pid` itself is
+     deleted only in that last (reused pid) case; lima drops a dead one itself.
+
+   The whole classification is re-run right before the unlinks. The reused process is never signalled.
+   `realHost.unlink` refuses any name but `ha.sock`/`ha.pid`, and everything else under `~/.colima` is never touched.
 3. Containers: only `compose up -d --no-recreate` on the Devstation project (or the first-install `ingest.up`). No
    stop, restart, rm, down or recreate.
 4. Every action, decision transition, removal and critical notification is logged (`supervisor: …` in
@@ -1362,7 +1375,10 @@ with no `DOCKER_HOST`. Only colima's default profile is handled.
 
 **Tests** (`packages/daemon/test/supervisor.test.ts`, a fake World for Docker, compose, colima, files, pids, lsof,
 clock and notifications; nothing real is run, and files are written only in temp dirs):
-- One test per table row. Also: boot (Docker at 20 s, no colima action), the 12-28 scenario, a live `ha.pid` pid, an
+- One test per table row. Also: boot (Docker at 20 s, no colima action), a crash with a dead pid, a live lima
+  hostagent in `ha.pid`, a reused pid (both files removed, colima started; under 60 s: nothing; with an lsof
+  holder: held), `ps` failing or printing nothing (held), the 12-28 scenario end to end (login, stale sock, pid
+  reused by a system daemon: stack back, no critical notice, the process untouched), `up` with a reused pid, an
   lsof holder, lsof failing, clean stop (one notification over 6 h), colima running with Docker dead, no colima, a
   non-colima Docker context, wake from sleep, and wanted down (zero commands).
 - Backoff gaps of exactly 30 s / 1 min / 2 min / 5 min, with notifications at most hourly. "Success" that does not
@@ -1375,11 +1391,12 @@ clock and notifications; nothing real is run, and files are written only in temp
   failing starts, concurrent ticks):
   - no forbidden verb or flag, and colima only ever `status` or `start`;
   - `colima start` never while running or cleanly stopped;
-  - unlink only of `ha.sock`, only with the holder dead;
+  - deletions only of `ha.sock`/`ha.pid`, only when no lsof holder and `ha.pid`'s pid is dead or a verified
+    non-lima process (the random crashes mix dead, live-lima, live-other pids, `ps` failures and lsof holders);
   - no command while wanted is down;
   - action spacing ≥ the backoff until a healthy check;
   - at most one command in flight;
-  - a non-vacuity check that the generator reaches restarts, removals and compose starts.
+  - a non-vacuity check that the generator reaches restarts, `ha.sock` and `ha.pid` removals and compose starts.
 
 **Verified vs not.**
 - Verified: the unit and property tests above, and the read-only colima/lima inspection and source reading above.
@@ -1390,9 +1407,8 @@ clock and notifications; nothing real is run, and files are written only in temp
   - `colima start` from under launchd;
   - the lsof output format while colima is stopped;
   - a real wake from sleep.
-- **Known gap.** The 12-28 evidence points to a *live, reused* pid in `ha.pid`. The supervisor treats that as
-  "held": it notifies after 5 min and does not recover, because rule 2 forbids deleting `ha.pid`. A full automatic
-  recovery there needs an owner decision: allow removing `ha.pid` when its pid is alive but is not
-  `limactl hostagent`.
+- **Reused pid (the 12-28 case).** The 12-28 evidence points to a *live, reused* pid in `ha.pid`. With the
+  owner-approved rule, the supervisor now removes both stale files and recovers. This is tested against the fake
+  only. `ps` output for a reused root-owned pid was not exercised live; a `ps` failure falls back to held.
 - The daemon runs the old code until it is restarted; nothing was deployed.
 

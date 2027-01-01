@@ -9,7 +9,8 @@
  * - Docker up, a container stopped or missing: `docker compose up -d --no-recreate` (start-only).
  * - Docker unreachable under 60 s: wait (boot, wake from sleep).
  * - Docker unreachable 60 s or more, colima crashed: remove a stale `ha.sock` (only when nothing
- *   holds it), `colima start`, wait for Docker, start the stack.
+ *   holds it) and a stale `ha.pid` (only when its pid is a live process that `ps` shows is not
+ *   lima: a pid reused after a reboot), `colima start`, wait for Docker, start the stack.
  * - colima cleanly stopped, or anything ambiguous: notify, never start it.
  *
  * Crashed vs stopped: lima's hostagent removes `ha.pid` (deferred `os.RemoveAll`) and `ha.sock`
@@ -20,7 +21,7 @@
  *
  * Safety: colima is only started when `colima status` says it is not running (checked again right
  * before the start); nothing is ever stopped, restarted, killed, recreated or removed, except a
- * stale `ha.sock`; failed actions back off 30 s, 1 min, 2 min, then every 5 min; only one action
+ * stale `ha.sock` / `ha.pid`; failed actions back off 30 s, 1 min, 2 min, then every 5 min; only one action
  * runs at a time; the wanted state is read before every step, so `devstation down` stops an
  * in-flight recovery at its next step.
  */
@@ -76,7 +77,7 @@ export interface Host {
   exists(file: string): boolean;
   readText(file: string): string | null;
   isSocket(file: string): boolean;
-  /** Only ever called with the lima instance's `ha.sock`. */
+  /** Only ever called with the lima instance's `ha.sock` or `ha.pid`. */
   unlink(file: string): void;
   /** True when a process with this pid exists (EPERM counts as alive). */
   alive(pid: number): boolean;
@@ -103,6 +104,8 @@ export function realHost(exec: Exec): Host {
       }
     },
     unlink: (f) => {
+      const name = path.basename(f);
+      if (name !== "ha.sock" && name !== "ha.pid") throw new Error(`refusing to delete ${f}: only ha.sock and ha.pid`);
       fs.unlinkSync(f);
     },
     alive: (pid) => {
@@ -171,7 +174,16 @@ export interface SupervisorOptions {
 /** The message `devstation up` and the colima-stopped notification carry. */
 export const COLIMA_STOPPED_BODY = "colima is stopped; Devstation is down. Run `devstation up` to start it.";
 
-type ColimaVerdict = { kind: "stopped" } | { kind: "crashed"; sock: boolean } | { kind: "held"; detail: string };
+/**
+ * `crashed.sock`: a stale ha.sock to remove. `crashed.stalePid`: ha.pid names a live process that is
+ * verifiably not lima (the pid was reused), so ha.pid is stale too and is removed.
+ */
+type ColimaVerdict = { kind: "stopped" } | { kind: "crashed"; sock: boolean; stalePid: number | null } | { kind: "held"; detail: string };
+
+/** lima's own processes (the hostagent of any instance, or a `limactl start|stop` in progress): never treated as stale. */
+export function isLimaProcess(psLine: string): boolean {
+  return /\blimactl\b/.test(psLine);
+}
 type ColimaStatus = "running" | "not_running" | "absent";
 type AlertKind = "restart_failed" | "docker_down" | "colima_held" | "colima_stopped";
 
@@ -260,6 +272,12 @@ export class StackSupervisor {
         if (colima === "running") throw new Error("colima is running but Docker does not answer; it is left alone (it may host other containers). Check `colima status`, then run `devstation up`");
         const v = await this.classify();
         if (v.kind === "held") throw new Error(`${v.detail}; colima is not started. Check \`colima status\``);
+        // ha.pid is only deleted after Docker has been unreachable 60 s, here as in the check loop.
+        const now = this.h.now();
+        this.unreachableSince ??= now;
+        if (v.kind === "crashed" && v.stalePid !== null && now - this.unreachableSince < DOCKER_GRACE_MS) {
+          throw new Error(`ha.pid names process ${v.stalePid}, which is not lima (a reused pid); it is removed only after Docker has been unreachable for a minute. Run \`devstation up\` again in a minute (the supervisor also does it on its own)`);
+        }
         await this.recoverColima(v, "devstation up");
         this.transition("acting", "Docker is back; running the full bring-up");
       }
@@ -482,9 +500,11 @@ export class StackSupervisor {
   }
 
   /**
-   * Crashed vs cleanly stopped, from lima's own files: a live pid in ha.pid or any lsof holder of
-   * ha.sock is `held`; no ha.pid and no ha.sock is `stopped`; leftovers with no live holder are
-   * `crashed`. Anything unclear (unparsable ha.pid, ha.sock not a socket, lsof cannot say) is `held`.
+   * Crashed vs cleanly stopped, from lima's own files. `held`: ha.pid names a live lima process (or a
+   * live process whose identity `ps` cannot give), or lsof shows any holder of ha.sock. `stopped`: no
+   * ha.pid and no ha.sock. `crashed`: leftovers whose pid is dead, or is alive but verifiably not lima
+   * (a pid reused after a reboot: 12-28). Anything unclear (unparsable ha.pid, ha.sock not a socket,
+   * lsof or ps cannot say) is `held`.
    */
   private async classify(): Promise<ColimaVerdict> {
     const dir = this.o.colimaDir;
@@ -492,17 +512,30 @@ export class StackSupervisor {
     const pidFile = path.join(dir, "ha.pid");
     const sock = path.join(dir, "ha.sock");
     const pidText = this.h.readText(pidFile);
+    let stalePid: number | null = null;
     if (pidText !== null) {
       const pid = Number(pidText.trim());
       if (!Number.isInteger(pid) || pid <= 0) return { kind: "held", detail: `${pidFile} does not hold a pid; cannot tell whether lima's hostagent is alive` };
-      if (this.h.alive(pid)) return { kind: "held", detail: `${pidFile} names process ${pid}, which is alive` };
+      if (this.h.alive(pid)) {
+        const who = await this.processIdentity(pid);
+        if (who === null) return { kind: "held", detail: `${pidFile} names live process ${pid}, and ps cannot say what it is` };
+        if (isLimaProcess(who)) return { kind: "held", detail: `${pidFile} names process ${pid}, a live lima process (${who.slice(0, 120)})` };
+        stalePid = pid;
+      }
     }
-    if (!this.h.exists(sock)) return pidText === null ? { kind: "stopped" } : { kind: "crashed", sock: false };
+    if (!this.h.exists(sock)) return pidText === null ? { kind: "stopped" } : { kind: "crashed", sock: false, stalePid };
     if (!this.h.isSocket(sock)) return { kind: "held", detail: `${sock} is not a socket; left alone` };
     const holders = await this.sockHolders(sock);
     if (holders === null) return { kind: "held", detail: `lsof could not say whether a process holds ${sock}` };
     if (holders.length > 0) return { kind: "held", detail: `${sock} is held by process ${holders.join(", ")}` };
-    return { kind: "crashed", sock: true };
+    return { kind: "crashed", sock: true, stalePid };
+  }
+
+  /** `ps -o comm=,args=` for a pid, or null when ps fails or prints nothing. */
+  private async processIdentity(pid: number): Promise<string | null> {
+    const r = await this.h.exec("ps", ["-o", "comm=,args=", "-p", String(pid)], { timeoutMs: 15_000 });
+    const out = r.stdout.trim();
+    return r.code === 0 && out !== "" ? out : null;
   }
 
   /** Pids lsof says have the socket open, or null when lsof cannot say. */
@@ -522,14 +555,23 @@ export class StackSupervisor {
     const dir = this.o.colimaDir;
     if (dir === null) throw new Error("colima is not managed here");
     const sock = path.join(dir, "ha.sock");
-    if (v.kind === "crashed" && v.sock) {
+    const pidFile = path.join(dir, "ha.pid");
+    if (v.kind === "crashed" && (v.sock || v.stalePid !== null)) {
       this.guard();
-      // Checked again right before the removal: ha.pid dead and lsof shows no holder.
+      // Checked again right before the removal: ha.pid dead or verifiably not lima, and lsof shows no holder.
       const again = await this.classify();
-      if (again.kind !== "crashed") throw new Error(`${again.kind === "held" ? again.detail : "colima state changed"}; ${sock} not removed`);
+      if (again.kind !== "crashed" || again.stalePid !== v.stalePid) {
+        throw new Error(`${again.kind === "held" ? again.detail : "colima state changed while checking"}; nothing removed`);
+      }
       this.guard();
-      this.h.unlink(sock);
-      this.o.log.warn("supervisor: removed stale ha.sock (no live holder)", { file: sock, by });
+      if (again.sock) {
+        this.h.unlink(sock);
+        this.o.log.warn("supervisor: removed stale ha.sock (no live holder)", { file: sock, by });
+      }
+      if (again.stalePid !== null) {
+        this.h.unlink(pidFile);
+        this.o.log.warn("supervisor: removed stale ha.pid (its pid is a live process that is not lima: reused)", { file: pidFile, pid: again.stalePid, by });
+      }
     }
     this.guard();
     // Never start a running colima: asked again right before the start.

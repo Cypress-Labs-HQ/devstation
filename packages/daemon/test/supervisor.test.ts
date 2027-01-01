@@ -41,6 +41,10 @@ const SOCK = `${COLIMA_DIR}/ha.sock`;
 const PID = `${COLIMA_DIR}/ha.pid`;
 /** The pid a successful `colima start` gives lima's hostagent. */
 const HOSTAGENT_PID = 9000;
+/** `ps -o comm=,args=` for lima's hostagent (comm is cut at 16 characters, as on macOS). */
+const LIMA_PS = `/opt/homebrew/bi /opt/homebrew/bin/limactl hostagent --pidfile ${PID} --socket ${SOCK} colima`;
+/** A system daemon that got ha.pid's pid after a reboot. */
+const OTHER_PS = "/usr/libexec/tru /usr/libexec/trustd --agent";
 
 const tmpDirs: string[] = [];
 function tmp(): string {
@@ -73,6 +77,10 @@ class World {
   /** Files under the fake colima dir: `sock` is a socket, anything else is text content. */
   files = new Map<string, string>();
   alive = new Set<number>();
+  /** What `ps -o comm=,args=` prints per live pid. */
+  identity = new Map<number, string>([[HOSTAGENT_PID, LIMA_PS]]);
+  /** `ps` errors (permission, anything). */
+  psFails = false;
   /** Pids lsof reports holding ha.sock; null: lsof fails. */
   lsof: number[] | null = [];
   composeFileExists = true;
@@ -112,14 +120,32 @@ class World {
     }
   }
 
-  /** No live process owns ha.pid's pid or has ha.sock open. */
-  holderDead(): boolean {
+  /** The live process ha.pid names, or null (no file, or the pid is dead). */
+  private pidOwner(): number | null {
     const pidText = this.files.get(PID);
-    const pidAlive = pidText !== undefined && this.alive.has(Number(pidText));
-    return !pidAlive && this.lsof !== null && this.lsof.length === 0;
+    if (pidText === undefined) return null;
+    const pid = Number(pidText);
+    return this.alive.has(pid) ? pid : null;
   }
 
-  crash(opts: { pid?: number; pidAlive?: boolean; lsof?: number[] | null } = {}): void {
+  /** No live process owns ha.pid's pid or has ha.sock open: lima can start (it drops a dead pid file itself). */
+  holderDead(): boolean {
+    return this.pidOwner() === null && this.lsof !== null && this.lsof.length === 0;
+  }
+
+  /**
+   * Deleting ha.pid / ha.sock is allowed: nothing has ha.sock open (lsof worked), and ha.pid's pid is dead
+   * or is a live process that is verifiably not lima (ps works and shows no limactl).
+   */
+  deletable(): boolean {
+    if (this.lsof === null || this.lsof.length > 0) return false;
+    const owner = this.pidOwner();
+    if (owner === null) return true;
+    const who = this.identity.get(owner) ?? "";
+    return !this.psFails && who.trim() !== "" && !who.includes("limactl");
+  }
+
+  crash(opts: { pid?: number; pidAlive?: boolean; pidIdentity?: "lima" | "other"; psFails?: boolean; lsof?: number[] | null } = {}): void {
     this.docker = false;
     this.running.clear();
     this.colima = "crashed";
@@ -128,8 +154,12 @@ class World {
     this.files.set(SOCK, "sock");
     if (opts.pid !== undefined) {
       this.files.set(PID, String(opts.pid));
-      if (opts.pidAlive === true) this.alive.add(opts.pid);
+      if (opts.pidAlive === true) {
+        this.alive.add(opts.pid);
+        this.identity.set(opts.pid, opts.pidIdentity === "other" ? OTHER_PS : LIMA_PS);
+      }
     }
+    this.psFails = opts.psFails ?? false;
     this.lsof = opts.lsof === undefined ? [] : opts.lsof;
   }
 
@@ -178,6 +208,11 @@ class World {
       this.dockerAt = this.now + this.dockerBootMs;
       return ok();
     }
+    if (cmd === "ps" && args.join(" ").startsWith("-o comm=,args= -p ")) {
+      if (this.psFails) return fail(1, "ps: operation not permitted");
+      const pid = Number(args.at(-1));
+      return this.alive.has(pid) ? ok(`${this.identity.get(pid) ?? ""}\n`) : { code: 1, stdout: "", stderr: "" };
+    }
     if (cmd === "lsof") {
       if (this.lsof === null) return fail(1, "lsof: WARNING: can't stat()");
       return this.lsof.length === 0 ? { code: 1, stdout: "", stderr: "" } : ok(this.lsof.map((p) => `${p}\n`).join(""));
@@ -206,8 +241,8 @@ class World {
       isSocket: (f) => this.files.get(f) === "sock",
       unlink: (f) => {
         this.unlinks.push(f);
-        if (f !== SOCK) this.violations.push(`unlink of ${f}`);
-        if (!this.holderDead()) this.violations.push("ha.sock removed while a live process held it");
+        if (f !== SOCK && f !== PID) this.violations.push(`unlink of ${f}`);
+        if (!this.deletable()) this.violations.push(`deletion of ${f} while a live lima process, an unverified process or an lsof holder had it`);
         this.files.delete(f);
       },
       alive: (pid) => this.alive.has(pid),
@@ -258,7 +293,7 @@ class World {
 
 function isReadOnly(argv: string[]): boolean {
   const s = argv.join(" ");
-  return s.startsWith("docker info") || s === "docker context show" || s.endsWith(" ps --all --format json") || s === "colima status" || argv[0] === "lsof";
+  return s.startsWith("docker info") || s === "docker context show" || s.endsWith(" ps --all --format json") || s === "colima status" || argv[0] === "lsof" || argv[0] === "ps";
 }
 
 /** Ticks every 30 s for `ms`, as the real timer does. */
@@ -367,7 +402,7 @@ describe("check loop: one row of the table per test", () => {
     expect(sup.status().state).toBe("ok");
   });
 
-  it("the 12-28 scenario: stale ha.sock, dead ha.pid: removes ha.sock, starts colima, waits for Docker, starts the stack", async () => {
+  it("crash with a dead ha.pid: removes ha.sock only (lima drops the dead pid file itself), starts colima, waits for Docker, starts the stack", async () => {
     const w = world();
     w.crash({ pid: 4242, pidAlive: false });
     const sup = w.supervisor();
@@ -383,9 +418,9 @@ describe("check loop: one row of the table per test", () => {
     expect(w.violations).toEqual([]);
   });
 
-  it("a live process holds ha.sock (pid in ha.pid alive): no removal, no start, a critical notification", async () => {
+  it("ha.pid names a live lima hostagent: held, nothing deleted or started, a critical notification", async () => {
     const w = world();
-    w.crash({ pid: 4242, pidAlive: true });
+    w.crash({ pid: 4242, pidAlive: true, pidIdentity: "lima" });
     const sup = w.supervisor();
     await runFor(w, sup, 10 * 60_000);
     expect(w.unlinks).toEqual([]);
@@ -394,6 +429,78 @@ describe("check loop: one row of the table per test", () => {
     expect(w.sent).toHaveLength(1);
     expect(w.sent[0]?.critical).toBe(true);
     expect(w.sent[0]?.n.body).toContain("4242");
+  });
+
+  it("reused pid: ha.pid names a live process that is not lima: both files removed, colima started, stack up", async () => {
+    const w = world();
+    w.crash({ pid: 312, pidAlive: true, pidIdentity: "other" });
+    const sup = w.supervisor();
+    await runFor(w, sup, DOCKER_GRACE_MS);
+    expect(w.unlinks).toEqual([SOCK, PID]);
+    expect(w.calls.map((c) => c.argv.join(" "))).toContain("ps -o comm=,args= -p 312");
+    expect(w.actions.map((a) => a.what)).toEqual(["colima start", "compose up"]);
+    expect(w.violations).toEqual([]);
+  });
+
+  it("reused pid, but under 60 s of Docker being unreachable: nothing deleted yet", async () => {
+    const w = world();
+    w.crash({ pid: 312, pidAlive: true, pidIdentity: "other" });
+    const sup = w.supervisor();
+    await runFor(w, sup, DOCKER_GRACE_MS - 1);
+    expect(w.unlinks).toEqual([]);
+    expect(w.actions).toEqual([]);
+  });
+
+  it("reused pid, but lsof shows a live holder of ha.sock: held, nothing deleted", async () => {
+    const w = world();
+    w.crash({ pid: 312, pidAlive: true, pidIdentity: "other", lsof: [HOSTAGENT_PID] });
+    w.alive.add(HOSTAGENT_PID);
+    const sup = w.supervisor();
+    await runFor(w, sup, 10 * 60_000);
+    expect(w.unlinks).toEqual([]);
+    expect(w.actions).toEqual([]);
+    expect(sup.status().state).toBe("colima_held");
+  });
+
+  it("ps fails on ha.pid's live pid (identity unknown): held, nothing deleted, notify", async () => {
+    const w = world();
+    w.crash({ pid: 312, pidAlive: true, pidIdentity: "other", psFails: true });
+    const sup = w.supervisor();
+    await runFor(w, sup, 10 * 60_000);
+    expect(w.unlinks).toEqual([]);
+    expect(w.actions).toEqual([]);
+    expect(sup.status().state).toBe("colima_held");
+    expect(w.sent.map((x) => x.critical)).toEqual([true]);
+    expect(w.sent[0]?.n.body).toContain("312");
+  });
+
+  it("ps prints nothing for ha.pid's live pid: held", async () => {
+    const w = world();
+    w.crash({ pid: 312, pidAlive: true, pidIdentity: "other" });
+    w.identity.set(312, "");
+    const sup = w.supervisor();
+    await runFor(w, sup, 10 * 60_000);
+    expect(w.unlinks).toEqual([]);
+    expect(sup.status().state).toBe("colima_held");
+  });
+
+  it("the 12-28 scenario end to end: login after an unclean shutdown, stale ha.sock, ha.pid's pid reused by a system daemon; the stack is back without anyone acting", async () => {
+    const w = world();
+    // colima's login start already failed (exit 1, launchd does not retry): Docker is unreachable from the daemon's first check.
+    w.crash({ pid: 312, pidAlive: true, pidIdentity: "other" });
+    const sup = w.supervisor();
+    await runFor(w, sup, 5 * 60_000);
+    expect(w.unlinks).toEqual([SOCK, PID]);
+    expect(w.colima).toBe("running");
+    expect(w.docker).toBe(true);
+    expect([...w.running].toSorted()).toEqual([...SERVICES].toSorted());
+    expect(sup.status().state).toBe("ok");
+    // The unrelated process is never signalled.
+    expect(w.alive.has(312)).toBe(true);
+    expect(w.calls.some((c) => c.argv[0] === "kill")).toBe(false);
+    expect(w.sent.filter((x) => x.critical)).toEqual([]);
+    expect(w.sent.map((x) => x.n.title)).toEqual(["Devstation stack is back up"]);
+    expect(w.violations).toEqual([]);
   });
 
   it("lsof shows a holder of ha.sock (no ha.pid): no removal, no start, notify", async () => {
@@ -456,7 +563,7 @@ describe("check loop: one row of the table per test", () => {
 
   it("a live hostagent (colima still booting) is not alerted on until Docker has been unreachable 5 minutes", async () => {
     const w = world();
-    w.crash({ pid: 4242, pidAlive: true });
+    w.crash({ pid: 4242, pidAlive: true, pidIdentity: "lima" });
     const sup = w.supervisor();
     await runFor(w, sup, HELD_ALERT_MS - 1);
     expect(w.sent).toEqual([]);
@@ -574,9 +681,21 @@ describe("devstation up and down", () => {
     expect(w.colimaCalls()).toEqual(["colima status"]);
   });
 
+  it("up with a reused pid waits out the 60 s window, then removes both files and starts colima", async () => {
+    const w = world();
+    w.crash({ pid: 312, pidAlive: true, pidIdentity: "other" });
+    const sup = w.supervisor();
+    await expect(sup.up()).rejects.toThrow(/a minute/);
+    expect(w.unlinks).toEqual([]);
+    w.advance(DOCKER_GRACE_MS);
+    await sup.up();
+    expect(w.unlinks).toEqual([SOCK, PID]);
+    expect(w.actions.map((a) => a.what)).toEqual(["colima start", "full up"]);
+  });
+
   it("up refuses when a live process holds ha.sock", async () => {
     const w = world();
-    w.crash({ pid: 99, pidAlive: true });
+    w.crash({ pid: 99, pidAlive: true, pidIdentity: "lima" });
     const sup = w.supervisor();
     await expect(sup.up()).rejects.toThrow(/99/);
     expect(w.unlinks).toEqual([]);
@@ -696,7 +815,7 @@ describe("status channel", () => {
 type Step =
   | { kind: "wait"; ms: number }
   | { kind: "tick2" }
-  | { kind: "crash"; pid: number; pidAlive: boolean; lsof: number[] | null }
+  | { kind: "crash"; pid: number; pidAlive: boolean; pidIdentity: "lima" | "other"; psFails: boolean; lsof: number[] | null }
   | { kind: "cleanStop" }
   | { kind: "dockerBack" }
   | { kind: "containerStops"; service: (typeof SERVICES)[number] }
@@ -707,7 +826,13 @@ type Step =
 const stepArb: fc.Arbitrary<Step> = fc.oneof(
   { weight: 6, arbitrary: fc.record({ kind: fc.constant("wait" as const), ms: fc.integer({ min: 1, max: 12 }).map((k) => k * 10_000) }) },
   { weight: 1, arbitrary: fc.constant({ kind: "tick2" as const }) },
-  { weight: 1, arbitrary: fc.record({ kind: fc.constant("crash" as const), pid: fc.integer({ min: 2, max: 5 }), pidAlive: fc.boolean(), lsof: fc.oneof({ weight: 3, arbitrary: fc.constant<number[]>([]) }, fc.subarray([11, 12], { minLength: 1 }), fc.constant(null)) }) },
+  { weight: 1, arbitrary: fc.record({
+      kind: fc.constant("crash" as const),
+      pid: fc.integer({ min: 2, max: 5 }),
+      pidAlive: fc.boolean(),
+      pidIdentity: fc.constantFrom("lima" as const, "other" as const),
+      psFails: fc.oneof({ weight: 4, arbitrary: fc.constant(false) }, fc.constant(true)),
+      lsof: fc.oneof({ weight: 3, arbitrary: fc.constant<number[]>([]) }, fc.subarray([11, 12], { minLength: 1 }), fc.constant(null)) }) },
   { weight: 1, arbitrary: fc.constant({ kind: "cleanStop" as const }) },
   { weight: 1, arbitrary: fc.constant({ kind: "dockerBack" as const }) },
   { weight: 2, arbitrary: fc.record({ kind: fc.constant("containerStops" as const), service: fc.constantFrom(...SERVICES) }) },
@@ -749,7 +874,7 @@ async function simulate(steps: Step[]): Promise<Run> {
         if (sup.status().state === "ok") okAt.push(w.now);
         break;
       case "crash":
-        w.crash({ pid: s.pid, pidAlive: s.pidAlive, lsof: s.lsof });
+        w.crash({ pid: s.pid, pidAlive: s.pidAlive, pidIdentity: s.pidIdentity, psFails: s.psFails, lsof: s.lsof });
         break;
       case "cleanStop":
         w.cleanStop();
@@ -792,12 +917,12 @@ describe("properties over random observation and clock sequences", () => {
     );
   });
 
-  it("`colima start` only when colima is not running and not cleanly stopped; ha.sock removed only when its holder is dead; nothing else unlinked", async () => {
+  it("`colima start` only when colima is not running and not cleanly stopped; ha.pid / ha.sock deleted only when the holder is dead or a verified non-lima process; nothing else ever deleted", async () => {
     await fc.assert(
       fc.property(stepsArb, async (steps) => {
         const { w } = await simulate(steps);
-        expect(w.violations.filter((v) => v.startsWith("colima start") || v.startsWith("ha.sock") || v.startsWith("unlink"))).toEqual([]);
-        for (const u of w.unlinks) expect(u).toBe(SOCK);
+        expect(w.violations.filter((v) => v.startsWith("colima start") || v.startsWith("deletion") || v.startsWith("unlink"))).toEqual([]);
+        for (const u of w.unlinks) expect([SOCK, PID]).toContain(u);
       }),
       { numRuns: 150 },
     );
@@ -838,15 +963,18 @@ describe("properties over random observation and clock sequences", () => {
   it("the generator reaches colima restarts, ha.sock removals and failed-start backoff (the properties are not vacuous)", async () => {
     let starts = 0;
     let unlinks = 0;
+    let pidRemovals = 0;
     let composeStarts = 0;
     for (const steps of await fc.sample(stepsArb, { numRuns: 200, seed: 1 })) {
       const { w } = await simulate(steps);
       starts += w.actions.filter((a) => a.what === "colima start").length;
       composeStarts += w.actions.filter((a) => a.what === "compose up").length;
       unlinks += w.unlinks.length;
+      pidRemovals += w.unlinks.filter((u) => u === PID).length;
     }
     expect(starts).toBeGreaterThan(5);
     expect(unlinks).toBeGreaterThan(5);
+    expect(pidRemovals).toBeGreaterThan(0);
     expect(composeStarts).toBeGreaterThan(20);
   });
 });
