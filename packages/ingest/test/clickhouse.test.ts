@@ -12,7 +12,7 @@ import path from "node:path";
 import { parse, stringify } from "yaml";
 import { ConfigSchema, IMAGES, STATE_FILES, defaultConfig, type DevstationConfig, type DevstationConfigInput } from "@devstation/contracts";
 import { CLICKHOUSE, clickhouseServerXml, clickhouseUsersXml, loadClickHouseSecrets, type ClickHouseSecrets } from "../src/clickhouse.ts";
-import { composeObject, expectedServices, renderCompose } from "../src/compose.ts";
+import { archiveServices, composeObject, expectedServices, renderCompose } from "../src/compose.ts";
 
 type Obj = Record<string, unknown>;
 const cfg = (input: DevstationConfigInput = {}): DevstationConfig => ConfigSchema.parse(input);
@@ -108,6 +108,11 @@ describe("ClickHouse on", () => {
 
   it("is an expected service, started with the infrastructure before the collector", () => {
     expect(expectedServices(on())).toEqual(["rustfs", "postgres", "elasticmq", CLICKHOUSE.service, "collector"]);
+  });
+
+  it("is not an archive service: nothing that keeps the archive up waits on it", () => {
+    expect(archiveServices(on())).toEqual(["rustfs", "postgres", "elasticmq", "collector"]);
+    expect(archiveServices(defaultConfig())).toEqual(expectedServices(defaultConfig()));
   });
 
   it("refuses to render without credentials", () => {

@@ -28,6 +28,14 @@ export function expectedServices(config: DevstationConfig): string[] {
 }
 
 /**
+ * The services the archive path needs: all but ClickHouse. `up` waits on these, the stack counts as
+ * running when these run, and the supervisor restarts only these. ClickHouse is best-effort.
+ */
+export function archiveServices(config: DevstationConfig): string[] {
+  return expectedServices(config).filter((s) => s !== SERVICES.clickhouse);
+}
+
+/**
  * The ClickHouse service (docs/plans/clickhouse.md): HTTP on 127.0.0.1 only (the native port stays
  * inside the Compose network), 1 GiB, configs inlined like the collector's. No service depends on
  * it, so a broken ClickHouse never stops the archive.

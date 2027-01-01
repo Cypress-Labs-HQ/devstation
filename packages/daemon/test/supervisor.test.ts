@@ -87,6 +87,8 @@ class World {
   /** What `docker context show` prints: `colima` for colima's default profile. */
   dockerContext = "colima";
   composeUpFails = false;
+  /** Containers of the project outside the supervised set (e.g. ClickHouse, best-effort in M1). */
+  others: { service: string; state: string }[] = [];
   colimaStartFails = false;
   /** Docker answers this long after a successful `colima start`. */
   dockerBootMs = 20_000;
@@ -180,7 +182,12 @@ class World {
     if (cmd === "docker" && args[0] === "info") return this.docker ? ok("29.5.2\n") : fail(1, "Cannot connect to the Docker daemon");
     if (cmd === "docker" && args[0] === "compose" && args.includes("ps")) {
       if (!this.docker) return fail(1, "Cannot connect to the Docker daemon");
-      return ok(SERVICES.map((s) => JSON.stringify({ Service: s, State: this.running.has(s) ? "running" : "exited", Health: "" })).join("\n"));
+      return ok(
+        [
+          ...SERVICES.map((s) => JSON.stringify({ Service: s, State: this.running.has(s) ? "running" : "exited", Health: "" })),
+          ...this.others.map((o) => JSON.stringify({ Service: o.service, State: o.state, Health: "unhealthy" })),
+        ].join("\n"),
+      );
     }
     if (cmd === "docker" && args[0] === "compose" && args.includes("up")) {
       this.actions.push({ at: this.now, what: "compose up" });
@@ -254,7 +261,7 @@ class World {
     };
   }
 
-  supervisor(opts: { colimaDir?: string | null } = {}): StackSupervisor {
+  supervisor(opts: { colimaDir?: string | null; nameServices?: boolean } = {}): StackSupervisor {
     return new StackSupervisor({
       host: this.host(),
       log: quiet,
@@ -262,6 +269,7 @@ class World {
       project: PROJECT,
       composeFile: () => (this.composeFileExists ? path.join(this.stateDir, "compose", "compose.yaml") : null),
       services: SERVICES,
+      nameServices: opts.nameServices ?? false,
       colimaDir: opts.colimaDir === undefined ? COLIMA_DIR : opts.colimaDir,
       fullUp: () => {
         this.fullUps += 1;
@@ -351,6 +359,26 @@ describe("check loop: one row of the table per test", () => {
     expect(sup.status().state).toBe("ok");
     // Recovery notice is informational: it honors the notifications setting.
     expect(w.sent.map((s) => [s.n.title, s.critical])).toEqual([["Devstation stack is back up", false]]);
+  });
+
+  it("a down or unhealthy container outside the supervised set (ClickHouse in M1) is never acted on", async () => {
+    const w = world();
+    w.others.push({ service: "clickhouse", state: "exited" });
+    const sup = w.supervisor({ nameServices: true });
+    await runFor(w, sup, 5 * 60_000);
+    expect(w.mutating()).toEqual([]);
+    expect(sup.status().state).toBe("ok");
+    expect(w.sent).toEqual([]);
+  });
+
+  it("with nameServices, the start-only command names the supervised services, so another service's health wait cannot fail it", async () => {
+    const w = world();
+    w.running.delete("collector");
+    const sup = w.supervisor({ nameServices: true });
+    await sup.tick();
+    expect(w.mutating()).toEqual([
+      `docker compose -p ${PROJECT} -f ${path.join(w.stateDir, "compose", "compose.yaml")} up -d --no-recreate --wait --wait-timeout 180 ${SERVICES.join(" ")}`,
+    ]);
   });
 
   it("Docker up, containers missing and no compose file yet (first install): the full bring-up", async () => {

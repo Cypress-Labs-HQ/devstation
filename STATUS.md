@@ -1457,8 +1457,23 @@ and nothing in the repo or the live config used it.
   migration (the split waits for the milestone that needs it); runner and SQL live in `packages/ingest` instead of a
   new `packages/chstore`.
 
+**Best-effort: a broken ClickHouse never stops the archive** (review fix). `ingest.up` with ClickHouse on:
+1. archive infrastructure (`--wait`, as before), bucket, lifecycle;
+2. the archive services by name (`up -d --wait rustfs postgres elasticmq collector`), so ClickHouse's health wait is
+   not part of it (off: the same unnamed `up -d --wait` as before);
+3. the archive health wait;
+4. then `up -d --wait clickhouse` and the migrations, in a catch: a failure (unhealthy container, held
+   `ports.clickhouse_http`, a migration error) is logged as a warning and kept for `doctor`
+   (`...; last devstation up: <error>`), never thrown. The next `devstation up` retries both.
+`status().running` and the health list count only the archive services (`archiveServices(config)`).
+
+**Supervisor choice: ClickHouse excluded.** Its service set is `archiveServices(config)` (ClickHouse never counts as
+"not running"), and with ClickHouse on its start-only command names those services (`nameServices`), so `--wait`
+cannot fail on an unhealthy ClickHouse and trigger backoff. ClickHouse itself relies on `restart: unless-stopped` and
+`devstation up`.
+
 **Migrations** (`packages/ingest/src/ch-migrate.ts`, SQL in `packages/ingest/clickhouse/migrations/NNN_name.sql`):
-- `ingest.up` applies them as `devstation` after the infrastructure is healthy and before the collector starts.
+- `ingest.up` applies them as `devstation` once ClickHouse is healthy, after the collector has started.
 - Bootstrap creates `otel` and `otel.schema_migrations(version, name, checksum, applied_at)`; each migration is
   recorded with its file's SHA-256 after all its statements succeed.
 - A re-run is a no-op. A database newer than the code is refused ("refusing to downgrade"), as are an applied
@@ -1479,7 +1494,10 @@ config.json)" when off; when on, `/ping` plus the schema version as `devstation`
 - `ingest/test/ch-migrate.test.ts` (fake client): ordering, idempotence, downgrade refused, checksum, failure
   mid-migration, and the fast-check property "applying any prefix twice equals applying it once" (and the rest then
   equals applying all at once).
-- `ingest/test/module.test.ts`: up/doctor on and off.
+- `ingest/test/module.test.ts`: up/doctor on and off; with ClickHouse's compose up failing, a migration throwing, or
+  its port held, `up` resolves with the collector started and `doctor` reports the problem; the next `up` heals.
+- `daemon/test/supervisor.test.ts`: a down ClickHouse container outside the set is never acted on; `nameServices`
+  names the services in the start command.
 - `ingest/test/clickhouse.int.test.ts`: throwaway stack, free ports, torn down. ClickHouse starts, migrations apply
   and re-apply as a no-op, only the HTTP port is published on 127.0.0.1, 1 GiB cap, no passwordless default user.
   `agent_ro` can SELECT and SHOW COLUMNS on `otel`; INSERT, DROP, TRUNCATE, ALTER DELETE and CREATE are refused (164
@@ -1492,11 +1510,13 @@ config.json)" when off; when on, `/ping` plus the schema version as `devstation`
 
 **Enabling it on the live stack** (owner step; not done): set `"clickhouse": {"enabled": true}` in
 `~/.devstation/config.json`, restart devstationd, run `devstation up` (renders the service, generates
-`clickhouse.json`, applies migration 1), then `devstation doctor`. The restart alone does not add the service:
-the stack supervisor starts only what the existing compose file has, with its own service list; `devstation up`
-re-renders. Follow-up (not M1): the supervisor's `services` list in `daemon.ts` should come from
-`expectedServices(config)` once the supervisor re-renders the compose file, or an enabled ClickHouse after a
-config change would count as "not running" and back off forever. Undo: flag off and restart devstationd; `up` does not remove orphans, so remove the container
+`clickhouse.json`, applies migration 1), then `devstation doctor`. The restart alone does not add the service (the
+supervisor does not re-render the compose file and does not supervise ClickHouse); `devstation up` does.
+
+**Pre-existing flaky property (not this change).** `supervisor.test.ts` "action spacing respects the backoff" fails
+rarely: reproduced on unmodified `main` (`cbb5e28`) with numRuns raised to 4000, seed -1593326010, counterexample
+`[containerStops rustfs, tick2, tick2, containerStops rustfs, tick2, wait 10000]`: "expected 0 to be ≥ 30000" (two
+actions at the same instant). It is the one unit failure seen before the rebase. Undo: flag off and restart devstationd; `up` does not remove orphans, so remove the container
 (`docker compose -p devstation rm -s -f clickhouse`), then `docker volume rm devstation_clickhouse-data` and
 `~/.devstation/clickhouse.json`.
 

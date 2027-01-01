@@ -30,7 +30,7 @@ import { MIGRATIONS_DIR, latestVersion, loadMigrations, migrate, schemaVersion }
 import { CLICKHOUSE, httpChClient, loadClickHouseSecrets, type ChClient, type ClickHouseSecrets } from "./clickhouse.ts";
 import { CONTAINER, renderCollectorConfig, usesLocalStore } from "./collector.ts";
 import { Compose, DEFAULT_COMPOSE_PROJECT_ENV, execFileRunner, isPortFree, publishedPorts, type Exec, type PortPublisher } from "./docker.ts";
-import { DEFAULT_PROJECT, SERVICES, VOLUMES, expectedServices, renderCompose, usesLocalQueue } from "./compose.ts";
+import { DEFAULT_PROJECT, SERVICES, VOLUMES, archiveServices, renderCompose, usesLocalQueue } from "./compose.ts";
 import { otlpLogs, postOtlp, readObjectText } from "./otlp-client.ts";
 import { lifecycleMatches, lifecycleRules, sweep } from "./retention.ts";
 import { hookInstalled, rcLine } from "./shell.ts";
@@ -129,13 +129,16 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
   const otlpBase = `http://127.0.0.1:${config.ports.otlp_http}`;
   /** Rendered on every use: retention settings change live (the daemon updates `config` in place). */
   const rules = (): ReturnType<typeof lifecycleRules> => lifecycleRules(config);
-  const expected: string[] = expectedServices(config);
+  /** The archive path's services; ClickHouse is started best-effort after them and never counts here. */
+  const expected: string[] = archiveServices(config);
   const clickhouseOn = config.clickhouse.enabled;
   const clickhouseUrl = `http://127.0.0.1:${config.ports.clickhouse_http}`;
   /** The ClickHouse passwords, generated on first use; undefined when ClickHouse is off. */
   const clickhouseSecrets = (): ClickHouseSecrets | undefined => (clickhouseOn ? loadClickHouseSecrets(deps.stateDir) : undefined);
   const clickhouse = (secrets: ClickHouseSecrets): ChClient =>
     opts.clickhouseClient ?? httpChClient({ url: clickhouseUrl, user: CLICKHOUSE.users.writer, password: secrets.writer_password, fetch: fetchImpl });
+  /** Why the last `up` could not start or migrate ClickHouse; null when it did. `doctor` shows it. */
+  let clickhouseProblem: string | null = null;
 
   /** Lifecycle rules read back and the store is AWS S3: no sweeper needed. Null until checked. */
   let lifecycleTrusted: boolean | null = null;
@@ -339,14 +342,16 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     const waitSecs = String(Math.ceil(upTimeoutMs / 1000));
     const running = await runningServices();
     let publishers: Map<number, PortPublisher[]> | null | undefined;
+    /** A held ClickHouse port skips ClickHouse; it never stops the archive path. */
+    let clickhousePortHeld: string | null = null;
     for (const p of published()) {
       if (running.has(p.service)) continue;
       if (!(await portFree(p.port))) {
         publishers ??= await publishedPorts(exec);
         const problem = publishers === null ? null : await portProblem(p, publishers);
-        throw new ConflictError(
-          problem === null ? `port ${p.port} (${p.key}) is in use by another process; free it or set ${p.key} in config.json` : `${problem.detail}; ${problem.fix}`,
-        );
+        const message = problem === null ? `port ${p.port} (${p.key}) is in use by another process; free it or set ${p.key} in config.json` : `${problem.detail}; ${problem.fix}`;
+        if (p.service === SERVICES.clickhouse) clickhousePortHeld = message;
+        else throw new ConflictError(message);
       }
     }
     const collectorYaml = renderCollectorConfig(config);
@@ -361,17 +366,37 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     await compose.must(["up", "-d", "--wait", "--wait-timeout", waitSecs, ...infra], upTimeoutMs);
     await ensureBucket(deadline);
     await applyLifecycle();
-    if (secrets !== undefined) {
-      const r = await migrate(clickhouse(secrets), loadMigrations(MIGRATIONS_DIR), deps.clock.now());
-      deps.log.info("clickhouse migrations", { from: r.from, to: r.to, applied: r.applied });
-    }
-    await compose.must(["up", "-d", "--wait", "--wait-timeout", waitSecs], upTimeoutMs);
+    // With ClickHouse on, the archive services are named, so ClickHouse's health wait is not part of this one.
+    await compose.must(["up", "-d", "--wait", "--wait-timeout", waitSecs, ...(secrets === undefined ? [] : expected)], upTimeoutMs);
     if (previous !== null && previous !== collectorYaml && running.has(SERVICES.collector)) {
       await compose.must(["up", "-d", "--wait", "--wait-timeout", waitSecs, "--force-recreate", SERVICES.collector], upTimeoutMs);
     }
     await waitHealthy(deadline);
+    if (secrets !== undefined) await clickhouseUp(secrets, waitSecs, clickhousePortHeld);
     deps.log.info("stack up", { project });
     return status();
+  }
+
+  /**
+   * Best-effort, after the archive path is up: start ClickHouse and apply its migrations. A failure
+   * is logged and kept for `doctor`, never thrown; the next `up` tries again.
+   */
+  async function clickhouseUp(secrets: ClickHouseSecrets, waitSecs: string, portHeld: string | null): Promise<void> {
+    let problem = portHeld;
+    if (problem === null) {
+      const r = await compose.run(["up", "-d", "--wait", "--wait-timeout", waitSecs, SERVICES.clickhouse], upTimeoutMs);
+      if (r.code !== 0) problem = `docker compose up ${SERVICES.clickhouse} failed (${r.code}): ${r.stderr.trim()}`;
+    }
+    if (problem === null) {
+      try {
+        const r = await migrate(clickhouse(secrets), loadMigrations(MIGRATIONS_DIR), deps.clock.now());
+        deps.log.info("clickhouse migrations", { from: r.from, to: r.to, applied: r.applied });
+      } catch (err) {
+        problem = errorMessage(err);
+      }
+    }
+    clickhouseProblem = problem;
+    if (problem !== null) deps.log.warn("clickhouse not ready; the archive path is unaffected", { error: problem });
   }
 
   async function down(): Promise<StackStatus> {
@@ -406,6 +431,8 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     return roundTripFailed(`test record did not land under ${prefix} within ${probeTimeoutMs / 1000} s`);
   }
 
+  const lastUp = (): string => (clickhouseProblem === null ? "" : `; last devstation up: ${clickhouseProblem}`);
+
   /** ClickHouse answers, as the writer, and its schema is this code's version; "disabled" when off. */
   async function checkClickHouse(): Promise<{ ok: boolean; skipped: boolean; detail: string }> {
     const secrets = clickhouseSecrets();
@@ -416,12 +443,12 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
       await client.ping();
       version = await schemaVersion(client);
     } catch (err) {
-      return { ok: false, skipped: false, detail: `ClickHouse at ${clickhouseUrl} not answering: ${errorMessage(err)}` };
+      return { ok: false, skipped: false, detail: `ClickHouse at ${clickhouseUrl} not answering: ${errorMessage(err)}${lastUp()}` };
     }
     const latest = latestVersion(loadMigrations(MIGRATIONS_DIR));
     return version === latest
       ? { ok: true, skipped: false, detail: `healthy at ${clickhouseUrl}; schema version ${version} (current)` }
-      : { ok: false, skipped: false, detail: `answers at ${clickhouseUrl}, but schema version ${version}, expected ${latest}` };
+      : { ok: false, skipped: false, detail: `answers at ${clickhouseUrl}, but schema version ${version}, expected ${latest}${lastUp()}` };
   }
 
   async function onPath(bin: string): Promise<boolean> {

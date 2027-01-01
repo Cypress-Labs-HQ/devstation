@@ -35,6 +35,8 @@ interface Harness {
   foreign: { container: string; project: string; service: string; port: number }[];
   /** Host ports held by a process outside Docker. */
   nonDocker: Set<number>;
+  /** Services whose `compose up` fails (their health wait times out). */
+  failUp: Set<string>;
   opts: IngestOptions;
 }
 
@@ -58,6 +60,7 @@ function harness(configInput: DevstationConfigInput = {}, over: Partial<IngestOp
   const collectorUp = { value: true };
   const foreign: Harness["foreign"] = [];
   const nonDocker = new Set<number>();
+  const failUp = new Set<string>();
   const ownPorts = (svc: string): number[] =>
     ({
       collector: [config.ports.otlp_http, config.ports.otlp_grpc],
@@ -82,6 +85,8 @@ function harness(configInput: DevstationConfigInput = {}, over: Partial<IngestOp
     }
     if (cmd === "docker" && a.includes(" up -d")) {
       const named = args.slice(args.indexOf("--wait-timeout") + 2);
+      const failing = named.find((s) => failUp.has(s));
+      if (failing !== undefined) return Promise.resolve({ code: 1, stdout: "", stderr: `container ds-unit-${failing}-1 is unhealthy` });
       for (const s of named.length > 0 ? named : ["rustfs", "postgres", "elasticmq", ...(config.clickhouse.enabled ? ["clickhouse"] : []), "collector"]) running.add(s);
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     }
@@ -144,7 +149,7 @@ function harness(configInput: DevstationConfigInput = {}, over: Partial<IngestOp
     probeTimeoutMs: 500,
     ...over,
   };
-  return { deps, store, calls, notes, running, collectorUp, foreign, nonDocker, opts };
+  return { deps, store, calls, notes, running, collectorUp, foreign, nonDocker, failUp, opts };
 }
 
 const composeCalls = (h: Harness): string[] => h.calls.filter((c) => c[1] === "compose").map((c) => c.slice(2).join(" "));
@@ -484,8 +489,11 @@ class FakeClickHouse implements ChClient {
   async ping(): Promise<void> {
     await this.alive();
   }
+  /** Every statement after the bootstrap fails (a broken migration). */
+  failExec = false;
   async exec(sql: string): Promise<void> {
     await this.alive();
+    if (this.failExec && !/^CREATE DATABASE IF NOT EXISTS otel$|schema_migrations/.test(sql)) throw new Error("Code: 62. DB::Exception: Syntax error");
     this.statements.push(sql);
   }
   async query(): Promise<Record<string, unknown>[]> {
@@ -510,7 +518,7 @@ describe("ClickHouse (clickhouse.enabled)", () => {
     expect(check?.detail).toMatch(/^disabled/);
   });
 
-  it("on: up generates the credentials, starts ClickHouse with the infrastructure, applies the migrations; doctor reports health and schema version", async () => {
+  it("on: up generates the credentials, starts ClickHouse after the archive path, applies the migrations; doctor reports health and schema version", async () => {
     const h = harness({ clickhouse: { enabled: true } });
     const ch = new FakeClickHouse(() => h.running.has("clickhouse"));
     const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
@@ -519,7 +527,10 @@ describe("ClickHouse (clickhouse.enabled)", () => {
     expect(fs.readFileSync(path.join(dir, STATE_FILES.compose), "utf8")).toBe(renderCompose(h.deps.config, "ds-unit", secrets));
     expect(m.renderCompose()).toBe(renderCompose(h.deps.config, "ds-unit", secrets));
     const ups = composeCalls(h).filter((c) => c.includes("up -d"));
-    expect(ups[0]).toMatch(/up -d --wait --wait-timeout \d+ rustfs postgres elasticmq clickhouse$/);
+    // The archive path first and on its own; ClickHouse last, separately, so its health wait never blocks the collector.
+    expect(ups[0]).toMatch(/up -d --wait --wait-timeout \d+ rustfs postgres elasticmq$/);
+    expect(ups[1]).toMatch(/up -d --wait --wait-timeout \d+ rustfs postgres elasticmq collector$/);
+    expect(ups[2]).toMatch(/up -d --wait --wait-timeout \d+ clickhouse$/);
     const latest = latestVersion(loadMigrations(MIGRATIONS_DIR));
     expect(ch.rows.map((r) => r.version)).toEqual(loadMigrations(MIGRATIONS_DIR).map((x) => x.version));
     const check = (await m.doctor()).checks.find((c) => c.name === "clickhouse");
@@ -543,9 +554,53 @@ describe("ClickHouse (clickhouse.enabled)", () => {
     expect(down.ok).toBe(false);
   });
 
-  it("on: up refuses when the ClickHouse port is held by something else", async () => {
+  it("on: a held ClickHouse port does not stop up; the collector starts and doctor names the port", async () => {
     const h = harness({ clickhouse: { enabled: true }, ports: { clickhouse_http: 18123 } });
     h.nonDocker.add(18123);
-    await expect(createIngestModule(h.deps, { ...h.opts, clickhouseClient: new FakeClickHouse(() => true) }).up()).rejects.toThrow(/18123 \(ports\.clickhouse_http\)/);
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: new FakeClickHouse(() => h.running.has("clickhouse")) });
+    const status = await m.up();
+    expect(status.running).toBe(true);
+    expect(h.running.has("collector")).toBe(true);
+    expect(h.running.has("clickhouse")).toBe(false);
+    const check = (await m.doctor()).checks.find((c) => c.name === "clickhouse");
+    expect(check).toMatchObject({ ok: false, skipped: false, fix: "devstation up" });
+    expect(check?.detail).toMatch(/18123 \(ports\.clickhouse_http\)/);
+  });
+
+  it("on: a ClickHouse that fails its health wait does not stop up; the collector starts and doctor reports it", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    h.failUp.add("clickhouse");
+    const warnings: string[] = [];
+    h.deps.log.warn = (msg) => {
+      warnings.push(msg);
+    };
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: new FakeClickHouse(() => h.running.has("clickhouse")) });
+    const status = await m.up();
+    expect(status.running).toBe(true);
+    expect(status.services.every((c) => c.ok)).toBe(true);
+    expect(h.running.has("collector")).toBe(true);
+    expect(warnings.some((w) => /clickhouse/i.test(w))).toBe(true);
+    const check = (await m.doctor()).checks.find((c) => c.name === "clickhouse");
+    expect(check).toMatchObject({ ok: false, skipped: false, fix: "devstation up" });
+    expect(check?.detail).toMatch(/unhealthy/);
+  });
+
+  it("on: a migration that throws does not stop up; doctor reports the error; the next up retries and heals", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const ch = new FakeClickHouse(() => h.running.has("clickhouse"));
+    ch.failExec = true;
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
+    const status = await m.up();
+    expect(status.running).toBe(true);
+    expect(h.running.has("collector")).toBe(true);
+    const check = (await m.doctor()).checks.find((c) => c.name === "clickhouse");
+    expect(check).toMatchObject({ ok: false, fix: "devstation up" });
+    expect(check?.detail).toMatch(/schema version 0, expected \d+/);
+    expect(check?.detail).toMatch(/migration 1 \(otel_schema\) failed.*Code: 62/);
+    ch.failExec = false;
+    await m.up();
+    const healed = (await m.doctor()).checks.find((c) => c.name === "clickhouse");
+    expect(healed).toMatchObject({ ok: true, fix: null });
+    expect(healed?.detail).not.toMatch(/failed/);
   });
 });

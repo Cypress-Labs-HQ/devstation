@@ -29,12 +29,10 @@ import {
 import {
   DEFAULT_COMPOSE_PROJECT_ENV,
   DEFAULT_PROJECT,
-  SERVICES,
+  archiveServices,
   createIngestModule,
   execFileRunner,
   isPortFree,
-  usesLocalQueue,
-  usesLocalStore,
   type IngestOptions,
 } from "@devstation/ingest";
 import { createReadPathModule, homeLocator, type ReadPathOptions } from "@devstation/read-path";
@@ -357,8 +355,10 @@ export async function startDaemon(opts: StartOptions): Promise<RunningDaemon> {
     log,
     stateDir: opts.stateDir,
     project: opts.moduleOptions?.ingest?.project ?? (process.env[DEFAULT_COMPOSE_PROJECT_ENV] || DEFAULT_PROJECT),
-    // The same services `ingest.up` brings up.
-    services: [...(usesLocalStore(config) ? [SERVICES.store] : []), SERVICES.postgres, ...(usesLocalQueue(config) ? [SERVICES.queue] : []), SERVICES.collector],
+    // The archive path's services, as `ingest.up` brings them up. ClickHouse (M1) is not supervised: it is
+    // best-effort, started by `devstation up`, and its container's own `restart: unless-stopped`.
+    services: archiveServices(config),
+    nameServices: config.clickhouse.enabled,
     composeFile: () => (fs.existsSync(composeFile) ? composeFile : null),
     colimaDir: opts.stack?.colimaDir === undefined ? colimaInstanceDir(process.env, os.homedir()) : opts.stack.colimaDir,
     fullUp: () => modules.ingest.up(),

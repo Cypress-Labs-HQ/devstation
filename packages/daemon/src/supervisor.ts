@@ -159,6 +159,11 @@ export interface SupervisorOptions {
   /** Compose project name and the services that must be running. */
   project: string;
   services: readonly string[];
+  /**
+   * Name `services` in the start-only command. Needed when the compose file has a service outside
+   * them (ClickHouse): otherwise `--wait` would also wait on, and fail with, that service.
+   */
+  nameServices?: boolean;
   /** The rendered compose file, or null before the first full bring-up wrote it. */
   composeFile(): string | null;
   /** colima's lima instance dir; null never runs a colima command (no colima, or tests). */
@@ -479,7 +484,10 @@ export class StackSupervisor {
       await this.o.fullUp();
       return;
     }
-    const args = ["compose", "-p", this.o.project, "-f", file, "up", "-d", "--no-recreate", "--wait", "--wait-timeout", String(COMPOSE_WAIT_SECONDS)];
+    const args = [
+      "compose", "-p", this.o.project, "-f", file, "up", "-d", "--no-recreate", "--wait", "--wait-timeout", String(COMPOSE_WAIT_SECONDS),
+      ...(this.o.nameServices === true ? this.o.services : []),
+    ];
     this.o.log.info("supervisor: running", { command: `docker ${args.join(" ")}` });
     const r = await this.h.exec("docker", args, { timeoutMs: (COMPOSE_WAIT_SECONDS + 60) * 1000 });
     if (r.code !== 0) throw new Error(`docker compose up failed (${r.code}): ${r.stderr.trim()}`);
