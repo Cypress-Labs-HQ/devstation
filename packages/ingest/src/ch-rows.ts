@@ -1,7 +1,11 @@
 /**
  * Archive records to ClickHouse rows (docs/plans/clickhouse.md M2): the rows the OpenTelemetry
  * ClickHouse exporter (collector-contrib v0.167.0, `exporter_logs.go` / `exporter_traces.go`) inserts
- * for the same OTLP records, after the ClickHouse branch's identity redaction.
+ * for the same OTLP records, after the ClickHouse branch's identity redaction and time fix.
+ *
+ * The tables have no exporter "feature" columns (`EventName` on logs, `ScopeAttributes` on spans,
+ * dropped by migration 003): the exporter checks for them once at start and leaves them out when
+ * ClickHouse did not answer then, so with them its rows would depend on start order.
  *
  * The rebuild maps in TypeScript instead of replaying through a collector: it needs no extra
  * container, batches and resumes on its own terms, and counts without writing on a dry run. The rows
@@ -12,8 +16,10 @@
  * - attribute values become strings with pdata's `Value.AsString()` (ints in decimal, doubles as Go
  *   formats them, bytes base64, arrays and maps as JSON without HTML escaping);
  * - Map columns are sorted by key with Go's (unstable) sort, and keep a repeated key (`attrs`);
- * - a log without `timeUnixNano` takes `observedTimeUnixNano`; ids are lowercase hex, all-zero ids
- *   are empty; a span's `Duration` is end minus start in unsigned 64-bit arithmetic;
+ * - a log without `timeUnixNano` takes its `event.timestamp` attribute when that is an ISO time with
+ *   milliseconds (the ClickHouse branch's time fix, `clickhouseTimeProcessor`, M3), else
+ *   `observedTimeUnixNano`; ids are lowercase hex, all-zero ids are empty; a span's `Duration` is
+ *   end minus start in unsigned 64-bit arithmetic;
  * - `SpanKind` and `StatusCode` are Go's enum names ("Internal", "Error").
  */
 import { AGENT_IDENTITY_ATTRS } from "@devstation/contracts";
@@ -39,7 +45,6 @@ export interface LogRow {
   ScopeVersion: string;
   ScopeAttributes: Pairs;
   LogAttributes: Pairs;
-  EventName: string;
 }
 
 export interface SpanEventRow {
@@ -67,7 +72,6 @@ export interface SpanRow {
   ResourceAttributes: Pairs;
   ScopeName: string;
   ScopeVersion: string;
-  ScopeAttributes: Pairs;
   SpanAttributes: Pairs;
   Duration: bigint;
   StatusCode: string;
@@ -76,7 +80,7 @@ export interface SpanRow {
   Links: SpanLinkRow[];
 }
 
-/** The exporter's INSERT columns for logs, in its order (with the `EventName` feature column). */
+/** The exporter's INSERT columns for logs, in its order (without the `EventName` feature column). */
 export const LOG_COLUMNS = [
   "Timestamp",
   "TraceId",
@@ -93,10 +97,9 @@ export const LOG_COLUMNS = [
   "ScopeVersion",
   "ScopeAttributes",
   "LogAttributes",
-  "EventName",
 ] as const;
 
-/** The exporter's INSERT columns for traces, in its order (with the `ScopeAttributes` feature column). */
+/** The exporter's INSERT columns for traces, in its order (without the `ScopeAttributes` feature column). */
 export const SPAN_COLUMNS = [
   "Timestamp",
   "TraceId",
@@ -120,11 +123,10 @@ export const SPAN_COLUMNS = [
   "Links.SpanId",
   "Links.TraceState",
   "Links.Attributes",
-  "ScopeAttributes",
 ] as const;
 
 /**
- * The record hash (`rec_hash`, migration 002): `cityHash64` over every column the exporter inserts.
+ * The record hash (`rec_hash`, migrations 002 and 003): `cityHash64` over every column the exporter inserts.
  * Two rows collapse only when all of them are equal, i.e. they are the same record sent twice (an
  * exporter retry, or a replay over live data). The ORDER BY it ends also holds tool, session and
  * timestamp, so a 64-bit collision matters only between records of one session at one nanosecond.
@@ -160,6 +162,44 @@ export function clickhouseRedactProcessor(): Record<string, unknown> {
       { context: "scope", statements: [deleteIdentity("scope.attributes")] },
       { context: "span", statements: [deleteIdentity("span.attributes")] },
       { context: "spanevent", statements: [deleteIdentity("spanevent.attributes")] },
+    ],
+  };
+}
+
+/**
+ * The time fix (docs/plans/clickhouse.md `fix_ts`, M3). Codex sends logs without `timeUnixNano`; the
+ * exporter would then write the observed time, while the read path (`decode.ts` `logTime`) uses the
+ * record's `event.timestamp` attribute. The ClickHouse branch sets the record time from that attribute
+ * when the record has none and the attribute is exactly `YYYY-MM-DDTHH:MM:SS.mmmZ` (years 2000-2099,
+ * as Codex writes it), so both stores put the record at the same millisecond. The pattern is the guard
+ * on both sides: OTTL's `Time` and `Date.parse` agree on every string it admits that is a real
+ * calendar time, and both refuse the rest (day 31 of a short month, hour 24, second 60), which then
+ * keep the observed time.
+ */
+export const EVENT_TIMESTAMP_ATTR = "event.timestamp";
+const EVENT_TIMESTAMP = /^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/;
+
+/** Unix nanoseconds of an `event.timestamp` value the time fix accepts, else null. */
+export function eventTimestampNanos(value: string): bigint | null {
+  if (!EVENT_TIMESTAMP.test(value)) return null;
+  const ms = Date.parse(value);
+  // Date.parse rolls some invalid times over (hour 24 is the next midnight); Go's parser refuses them.
+  if (Number.isNaN(ms) || new Date(ms).toISOString() !== value) return null;
+  return BigInt(ms) * 1_000_000n;
+}
+
+/** The collector processor for the time fix (logs only; spans always carry their start time). */
+export function clickhouseTimeProcessor(): Record<string, unknown> {
+  const attr = `log.attributes["${EVENT_TIMESTAMP_ATTR}"]`;
+  // The OTTL string literal escapes the regex's backslash.
+  const pattern = EVENT_TIMESTAMP.source.replace(/\\/g, "\\\\");
+  return {
+    error_mode: "ignore",
+    log_statements: [
+      {
+        context: "log",
+        statements: [`set(log.time, Time(${attr}, "%Y-%m-%dT%H:%M:%S.%LZ", "UTC")) where log.time_unix_nano == 0 and IsMatch(${attr}, "${pattern}")`],
+      },
     ],
   };
 }
@@ -331,6 +371,18 @@ function attrs(list: unknown, redact: boolean): Pairs {
   return goSortFunc(out, ([a], [b]) => byUtf8(a, b));
 }
 
+/**
+ * The time fix's value for a log without `timeUnixNano`: pcommon's `Map.Get` finds the first
+ * `event.timestamp`; only a string value can match the pattern (OTTL's `IsMatch` renders an int, bool
+ * or double with strconv, none of which can).
+ */
+function fixedTime(list: unknown): bigint | null {
+  const kv = arr(list).find((x) => str(obj(x).key) === EVENT_TIMESTAMP_ATTR);
+  if (kv === undefined) return null;
+  const v = obj(obj(kv).value);
+  return kindOf(v) === "str" ? eventTimestampNanos(str(field(v, "stringValue", "string_value"))) : null;
+}
+
 /** `GetServiceName`: the first `service.name`, as a string. */
 function serviceName(resourceAttrs: unknown): string {
   const kv = arr(resourceAttrs).find((x) => str(obj(x).key) === "service.name");
@@ -356,7 +408,7 @@ export function logRows(request: unknown): LogRow[] {
         const l = obj(lr);
         const time = u64(field(l, "timeUnixNano", "time_unix_nano"));
         rows.push({
-          Timestamp: time === 0n ? u64(field(l, "observedTimeUnixNano", "observed_time_unix_nano")) : time,
+          Timestamp: time !== 0n ? time : (fixedTime(l.attributes) ?? u64(field(l, "observedTimeUnixNano", "observed_time_unix_nano"))),
           TraceId: hexId(field(l, "traceId", "trace_id")),
           SpanId: hexId(field(l, "spanId", "span_id")),
           TraceFlags: Number(u64(l.flags) & 0xffn),
@@ -371,7 +423,6 @@ export function logRows(request: unknown): LogRow[] {
           ScopeVersion: str(scope.version),
           ScopeAttributes: scopeAttrs,
           LogAttributes: attrs(l.attributes, true),
-          EventName: str(field(l, "eventName", "event_name")),
         });
       }
     }
@@ -392,7 +443,6 @@ export function spanRows(request: unknown): SpanRow[] {
     for (const ss of arr(field(r, "scopeSpans", "scope_spans"))) {
       const s = obj(ss);
       const scope = obj(s.scope);
-      const scopeAttrs = attrs(scope.attributes, true);
       for (const sp of arr(s.spans)) {
         const p = obj(sp);
         const start = u64(field(p, "startTimeUnixNano", "start_time_unix_nano"));
@@ -410,7 +460,6 @@ export function spanRows(request: unknown): SpanRow[] {
           ResourceAttributes: resource,
           ScopeName: str(scope.name),
           ScopeVersion: str(scope.version),
-          ScopeAttributes: scopeAttrs,
           SpanAttributes: attrs(p.attributes, true),
           Duration: (((end - start) % U64) + U64) % U64,
           StatusCode: STATUS_GO[enumValue(status.code, STATUS_NAMES)] ?? "",
@@ -456,7 +505,7 @@ export function logLine(r: LogRow): string {
     `"SeverityText":${j(r.SeverityText)},"SeverityNumber":${r.SeverityNumber},"ServiceName":${j(r.ServiceName)},"Body":${j(r.Body)},` +
     `"ResourceSchemaUrl":${j(r.ResourceSchemaUrl)},"ResourceAttributes":${mapJson(r.ResourceAttributes)},"ScopeSchemaUrl":${j(r.ScopeSchemaUrl)},` +
     `"ScopeName":${j(r.ScopeName)},"ScopeVersion":${j(r.ScopeVersion)},"ScopeAttributes":${mapJson(r.ScopeAttributes)},` +
-    `"LogAttributes":${mapJson(r.LogAttributes)},"EventName":${j(r.EventName)}}`
+    `"LogAttributes":${mapJson(r.LogAttributes)}}`
   );
 }
 
@@ -471,8 +520,7 @@ export function spanLine(r: SpanRow): string {
     `"Events.Timestamp":${list(r.Events.map((e) => j(isoNanos(e.Timestamp))))},"Events.Name":${list(r.Events.map((e) => j(e.Name)))},` +
     `"Events.Attributes":${list(r.Events.map((e) => mapJson(e.Attributes)))},` +
     `"Links.TraceId":${list(r.Links.map((l) => j(l.TraceId)))},"Links.SpanId":${list(r.Links.map((l) => j(l.SpanId)))},` +
-    `"Links.TraceState":${list(r.Links.map((l) => j(l.TraceState)))},"Links.Attributes":${list(r.Links.map((l) => mapJson(l.Attributes)))},` +
-    `"ScopeAttributes":${mapJson(r.ScopeAttributes)}}`
+    `"Links.TraceState":${list(r.Links.map((l) => j(l.TraceState)))},"Links.Attributes":${list(r.Links.map((l) => mapJson(l.Attributes)))}}`
   );
 }
 

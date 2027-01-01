@@ -11,13 +11,13 @@ import os from "node:os";
 import path from "node:path";
 import { parse, stringify } from "yaml";
 import { ConfigSchema, IMAGES, STATE_FILES, defaultConfig, type DevstationConfig, type DevstationConfigInput } from "@devstation/contracts";
-import { CLICKHOUSE, clickhouseServerXml, clickhouseUsersXml, loadClickHouseSecrets, type ClickHouseSecrets } from "../src/clickhouse.ts";
+import { CLICKHOUSE, clickhouseServerXml, clickhouseUsersXml, loadClickHouseSecrets, readClickHouseSecrets, readWriterPassword, type ClickHouseSecrets } from "../src/clickhouse.ts";
 import { archiveServices, composeObject, expectedServices, renderCompose } from "../src/compose.ts";
 
 type Obj = Record<string, unknown>;
 const cfg = (input: DevstationConfigInput = {}): DevstationConfig => ConfigSchema.parse(input);
 const on = (input: DevstationConfigInput = {}): DevstationConfig => cfg({ ...input, clickhouse: { enabled: true } });
-const SECRETS: ClickHouseSecrets = { writer_password: "w-secret-for-tests-0123456789", agent_ro_password: "r-secret-for-tests-9876543210" };
+const SECRETS: ClickHouseSecrets = { writer_password: "w-secret-for-tests-0123456789", agent_ro_password: "r-secret-for-tests-9876543210", collector_password: "c-secret-for-tests-5555555555" };
 const sha = (s: string): string => crypto.createHash("sha256").update(s).digest("hex");
 
 function get(o: unknown, ...keys: string[]): unknown {
@@ -171,6 +171,13 @@ describe("clickhouseUsersXml", () => {
     expect(xml).toMatch(new RegExp(`<${CLICKHOUSE.users.writer}>[\\s\\S]*<password_sha256_hex>${sha(SECRETS.writer_password)}</password_sha256_hex>[\\s\\S]*GRANT ALL ON otel\\.\\*[\\s\\S]*</${CLICKHOUSE.users.writer}>`));
   });
 
+  it("gives the collector's otel_writer INSERT (and the exporter's DESC TABLE) on the two raw tables only (M3)", () => {
+    const user = new RegExp(`<${CLICKHOUSE.users.collector}>([\\s\\S]*)</${CLICKHOUSE.users.collector}>`).exec(xml)?.[1] ?? "";
+    expect(user).toContain(`<password_sha256_hex>${sha(SECRETS.collector_password)}</password_sha256_hex>`);
+    expect([...user.matchAll(/<query>([^<]*)<\/query>/g)].map((m) => m[1])).toEqual(["GRANT INSERT, SHOW COLUMNS ON otel.otel_logs", "GRANT INSERT, SHOW COLUMNS ON otel.otel_traces"]);
+    expect(xml).not.toContain(SECRETS.collector_password);
+  });
+
   it("makes agent_ro read-only with the prototype's limits, SELECT on otel only, and a quota", () => {
     expect(CLICKHOUSE.users.reader).toBe("agent_ro");
     expect(xml).toMatch(/<agent_ro>[\s\S]*<password_sha256_hex>[0-9a-f]{64}<\/password_sha256_hex>[\s\S]*GRANT SELECT, SHOW COLUMNS ON otel\.\*[\s\S]*<\/agent_ro>/);
@@ -201,13 +208,14 @@ describe("loadClickHouseSecrets", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("generates two distinct random passwords once, in a 0600 file, and reuses them", () => {
+  it("generates three distinct random passwords once, in a 0600 file, and reuses them", () => {
     const a = loadClickHouseSecrets(dir);
     const file = path.join(dir, STATE_FILES.clickhouseSecrets);
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(a.writer_password).toMatch(/^[A-Za-z0-9_-]{32,}$/);
     expect(a.agent_ro_password).toMatch(/^[A-Za-z0-9_-]{32,}$/);
-    expect(a.writer_password).not.toBe(a.agent_ro_password);
+    expect(a.collector_password).toMatch(/^[A-Za-z0-9_-]{32,}$/);
+    expect(new Set([a.writer_password, a.agent_ro_password, a.collector_password]).size).toBe(3);
     expect(loadClickHouseSecrets(dir)).toEqual(a);
     const other = fs.mkdtempSync(path.join(os.tmpdir(), "ch-secrets-"));
     try {
@@ -215,6 +223,19 @@ describe("loadClickHouseSecrets", () => {
     } finally {
       fs.rmSync(other, { recursive: true, force: true });
     }
+  });
+
+  it("adds the collector's password to a file from before M3 and keeps the other two (the running server's hashes stay valid)", () => {
+    const file = path.join(dir, STATE_FILES.clickhouseSecrets);
+    fs.writeFileSync(file, JSON.stringify({ writer_password: "old-writer", agent_ro_password: "old-reader" }), { mode: 0o600 });
+    // The daemon and the CLI need only the writer; the full set waits for devstation up.
+    expect(readWriterPassword(dir)).toBe("old-writer");
+    expect(readClickHouseSecrets(dir)).toBeNull();
+    const s = loadClickHouseSecrets(dir);
+    expect(s).toMatchObject({ writer_password: "old-writer", agent_ro_password: "old-reader" });
+    expect(s.collector_password).toMatch(/^[A-Za-z0-9_-]{32,}$/);
+    expect(readClickHouseSecrets(dir)).toEqual(s);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   });
 
   it("refuses an unreadable secrets file instead of replacing it (the running server keeps the old hashes)", () => {

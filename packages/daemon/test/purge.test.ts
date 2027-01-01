@@ -50,7 +50,13 @@ interface Running {
   store: MemoryStore;
 }
 
-async function start(): Promise<Running> {
+/** What the ClickHouse half of a purge was asked, and what it answers (throws when `fail`). */
+interface ChPurgeStub {
+  calls: { keep_from: string; tool?: string }[];
+  fail: boolean;
+}
+
+async function start(ch?: ChPurgeStub): Promise<Running> {
   const dir = tmp();
   const uiDir = tmp();
   fs.writeFileSync(path.join(uiDir, "index.html"), "<!doctype html><html><head><title>t</title></head><body></body></html>");
@@ -62,7 +68,21 @@ async function start(): Promise<Running> {
     jobs: false,
     uiDir,
     store,
-    modules: (deps) => ({ ...stubModules(), readPath: createReadPathModule(deps, { locator: null, indexer: { settleMs: 0 } }) }),
+    modules: (deps) => {
+      const stubs = stubModules();
+      const ingest =
+        ch === undefined
+          ? stubs.ingest
+          : {
+              ...stubs.ingest,
+              purgeClickHouse: (input: { keep_from: string; tool?: string }) => {
+                ch.calls.push(input);
+                return ch.fail ? Promise.reject(new Error("fetch failed")) : Promise.resolve({ partitions: 2, rows: 40 });
+              },
+              clickhouseStorage: () => Promise.resolve({ bytes: 5_000, rows: 40 }),
+            };
+      return { ...stubs, ingest, readPath: createReadPathModule(deps, { locator: null, indexer: { settleMs: 0 } }) };
+    },
   });
   daemons.push(d);
   return { d, dir, store };
@@ -214,5 +234,40 @@ describe("agent telemetry purge (guarded like the Settings writes)", () => {
     const out = AgentPurgeResultSchema.parse((await ui(r, "agentPurge", { older_than_days: 30, tool: "codex" })).body);
     expect(out.deleted.total.objects).toBe(old.filter((k) => k.startsWith("agent/codex/")).length);
     expect(agentKeys(r.store).filter((k) => old.includes(k)).every((k) => k.startsWith("agent/claude-code/"))).toBe(true);
+  });
+});
+
+describe("agent telemetry purge with ClickHouse on (M3)", () => {
+  it("purges the same days from ClickHouse after the archive, audits both; the storage panel shows ClickHouse as its own line", async () => {
+    const ch: ChPurgeStub = { calls: [], fail: false };
+    const r = await start(ch);
+    await seed(r);
+    const res = await ui(r, "agentPurge", { older_than_days: 30, tool: "codex" });
+    expect(res.status).toBe(200);
+    const out = AgentPurgeResultSchema.parse(res.body);
+    expect(ch.calls).toEqual([{ keep_from: out.deleted.keep_from, tool: "codex" }]);
+    const [entry] = audit(r.dir).filter((e) => e.action === "agentPurge" && e.ok);
+    expect(entry?.detail).toMatchObject({ tool: "codex", clickhouse: { partitions: 2, rows: 40 } });
+    const storage = StoragePanelSchema.parse((await request(r, "GET", ROUTES.storage.path)).body);
+    expect(storage.clickhouse).toEqual({ bytes: 5_000, rows: 40 });
+  });
+
+  it("a ClickHouse that fails: the archive purge stands and the audit carries the error", async () => {
+    const ch: ChPurgeStub = { calls: [], fail: true };
+    const r = await start(ch);
+    const { recent } = await seed(r);
+    expect((await ui(r, "agentPurge", { older_than_days: 30 })).status).toBe(200);
+    expect(agentKeys(r.store)).toEqual(recent.toSorted());
+    const [entry] = audit(r.dir).filter((e) => e.action === "agentPurge" && e.ok);
+    expect(entry?.detail).toMatchObject({ clickhouse: { error: "fetch failed" } });
+  });
+
+  it("off: no ClickHouse line and no ClickHouse key in the audit", async () => {
+    const r = await start();
+    await seed(r);
+    await ui(r, "agentPurge", { older_than_days: 30 });
+    const [entry] = audit(r.dir).filter((e) => e.action === "agentPurge" && e.ok);
+    expect(entry?.detail).not.toHaveProperty("clickhouse");
+    expect(StoragePanelSchema.parse((await request(r, "GET", ROUTES.storage.path)).body).clickhouse).toBeUndefined();
   });
 });

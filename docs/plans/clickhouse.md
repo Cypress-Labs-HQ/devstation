@@ -2,7 +2,7 @@
 
 Planning document, 2027-01-01. Inputs: DESIGN.md (unchanged), STATUS.md, `packages/read-path/src`, `packages/contracts/src/mcp.ts`, and a local prototype (a tuned schema, SQL functions, dimension tables, seven query patterns, a low-memory server config, load and lockdown results) that is not in the repo.
 
-**State.** M1 and M2 are built (STATUS.md "ClickHouse M1", "ClickHouse M2"). M1: ClickHouse in the stack behind `clickhouse.enabled` (off by default), the users, the migration runner with the v1 schema, and the `doctor` check. M1 differs from the text below in two places, both recorded in STATUS.md:
+**State.** M1, M2 and M3 are built (STATUS.md "ClickHouse M1", "ClickHouse M2", "ClickHouse M3"). M1: ClickHouse in the stack behind `clickhouse.enabled` (off by default), the users, the migration runner with the v1 schema, and the `doctor` check. M1 differs from the text below in two places, both recorded in STATUS.md:
 - **Users.** M1 has two: `devstation` (the writer: DDL and inserts on `otel`, for the daemon now and the collector from M3) and `agent_ro`. They are defined in the server's users config (rendered into the Compose file with SHA-256 passwords only), not created by SQL RBAC in a migration; the default user is removed. The split into `devstation_admin`, `otel_writer` and `devstation_ro` waits for the milestone that needs it.
 - **Files.** Migrations live in `packages/ingest/clickhouse/migrations/` and the runner in `packages/ingest/src/ch-migrate.ts`, next to the stack code, instead of a new `packages/chstore`. M1 had no `-- apply:` header (only additive migrations); M2 added it.
 
@@ -12,6 +12,13 @@ Planning document, 2027-01-01. Inputs: DESIGN.md (unchanged), STATUS.md, `packag
 - **Rebuild migrations** apply automatically (the copy is crash-safe and the tables are derived), not behind `--yes`.
 - **Dimensions.** `session_links` is read from `index/outcomes/session/` objects (names only) and carries `pr_repo_key`; `pr_outcomes` keys on `repo_key` (lowercased GitHub name); `codex_prices` is written by the daemon from `CODEX_PRICES`, not by a migration.
 - **Later.** `trace_session` moves to M5 (with the views), column `COMMENT`s to M4 (with the schema doc), `fix_ts` to M3.
+
+**M3 as built** (STATUS.md "ClickHouse M3"): the collector fans out to `logs/clickhouse` and `traces/clickhouse` (route, agent-only filter, redact, the log time fix) with the `clickhouse` exporter as `otel_writer`, its own disk queue (1 GiB by bytes, `block_on_overflow: false`, retry up to 1 h); metrics stay archive-only. Differences from the text below:
+- **Migration 003** drops `EventName` and the span `ScopeAttributes` and recreates the raw tables, then the daemon replays the whole archive (`-- replay: all`): the exporter inserts those columns only if its one `DESC TABLE` at start succeeded, so with them live and replayed rows would not always hash equal. `up` restarts the collector after any applied migration for the same reason.
+- **Gap replay** runs on every `devstation up` from ClickHouse's newest row minus 1 h (not from failed hours in the collector metrics); rebuild-mode migrations replay their copy window the same way, through a marker file that survives a crash.
+- **`clickhouse_ingest`** reads the exporter's sent/failed/queue metrics and the last catch-up instead of sending a test record; `clickhouse` and `clickhouse_schema` stay one check (M1).
+- **Storage** is one line on the storage panel from `system.tables` (the writer cannot read `system.parts`); the Settings retention preview, `warnings.clickhouse_gb`, the purge's dimension refresh and the nightly `OPTIMIZE` of today's partition are not built.
+- **Collector password** is plaintext in the Compose file's collector env (INSERT-only user; the file is 0600 when ClickHouse is on).
 
 **Goal.** Agent telemetry is queried from ClickHouse, not from index objects or raw scans. The S3 archive stays the source of truth, and the six MCP tools keep their output contracts. Measured on the prototype: a 7-day search went from 39 s to 10–125 ms, and the timeline of a session of about 65,000 rows from 67 s to 39–45 ms.
 

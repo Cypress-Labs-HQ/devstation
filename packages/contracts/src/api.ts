@@ -136,6 +136,11 @@ export const StoragePanelSchema = z.object({
     by_worktree: z.array(SizeRow.extend({ worktree: z.string(), database_bytes: z.number().int().nonnegative().nullable() })),
   }),
   index: SizeRow,
+  /**
+   * ClickHouse, the derived query store (docs/plans/clickhouse.md §6): bytes on disk and rows of the
+   * `otel` tables. Not part of the bucket total. Absent or null when ClickHouse is off or not answering.
+   */
+  clickhouse: z.object({ bytes: z.number().int().nonnegative(), rows: z.number().int().nonnegative() }).nullable().optional(),
   trend: z.array(
     z.object({ date: z.iso.date(), agent_bytes: z.number().int(), app_bytes: z.number().int(), index_bytes: z.number().int() }),
   ),

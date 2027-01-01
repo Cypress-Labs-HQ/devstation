@@ -101,6 +101,7 @@ function storagePanel(s: Overview["storage"], now: Date): Html {
         ${other > 0 ? html`<tr class="segment"><th>Other</th><td class="num">${bytes(other, "other")}</td><td></td><td></td><td></td></tr>` : null}
       </tbody>
     </table>
+    ${s.clickhouse === undefined || s.clickhouse === null ? null : html`<p class="total" data-clickhouse>ClickHouse (query store, not in the bucket) ${bytes(s.clickhouse.bytes, "clickhouse")}, ${formatCount(s.clickhouse.rows)} rows</p>`}
     ${warnings(s.warnings)}
   </section>`;
 }

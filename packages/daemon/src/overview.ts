@@ -49,6 +49,11 @@ export function withDatabaseBytes(storage: StoragePanel, live: readonly Worktree
   };
 }
 
+/** The storage panel with ClickHouse's size as its own line; unchanged when there is none. */
+export function withClickHouse(storage: StoragePanel, clickhouse: { bytes: number; rows: number } | null): StoragePanel {
+  return clickhouse === null ? storage : { ...storage, clickhouse };
+}
+
 export function emptyActivity(id: string): WorktreeActivity {
   return {
     worktree: id,

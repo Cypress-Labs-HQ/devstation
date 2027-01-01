@@ -1,8 +1,9 @@
 /**
  * ClickHouse M2 against a real, throwaway stack (docs/plans/clickhouse.md M2): migration 002 over a
- * v1 database with rows, exporter parity (the rebuild's rows equal what the real clickhouse exporter
- * of the pinned collector-contrib inserts for the same records), idempotent rebuild, live and replay
- * rows collapsing, and the dimension tables. Free ports, a unique Compose project, torn down after.
+ * v1 database with rows (and 003 after it), exporter parity (the rebuild's rows equal what the real
+ * clickhouse exporter of the pinned collector-contrib inserts for the same records, both in a bare
+ * container and in the stack's own collector since M3), idempotent rebuild, live and replay rows
+ * collapsing, and the dimension tables. Free ports, a unique Compose project, torn down after.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as fc from "fast-check";
@@ -28,6 +29,7 @@ const parity = { name: "", port: 0 };
 
 const MIGRATIONS = loadMigrations(MIGRATIONS_DIR);
 const V1 = MIGRATIONS.filter((m) => m.version === 1);
+const TO_V2 = MIGRATIONS.filter((m) => m.version <= 2);
 
 beforeAll(async () => {
   s = await testStack({ clickhouse: { enabled: true } });
@@ -248,7 +250,7 @@ describe("migration 002", () => {
       await writer.exec(insertSql(RAW_TABLES.logs, logs));
       await writer.exec(insertSql(RAW_TABLES.traces, spans));
     }
-    expect(await migrate(writer, MIGRATIONS, new Date())).toMatchObject({ from: 1, to: 2, applied: [2] });
+    expect(await migrate(writer, TO_V2, new Date())).toMatchObject({ from: 1, to: 2, applied: [2] });
     const engines = await writer.query("SELECT name, engine FROM system.tables WHERE database = 'otel' ORDER BY name");
     expect(engines).toEqual([
       { name: "codex_prices", engine: "MergeTree" },
@@ -274,7 +276,10 @@ describe("migration 002", () => {
     expect(await schemaVersion(writer)).toBe(2);
   }, 120_000);
 
-  it("a fresh database equals one migrated 1 -> 2 (SHOW CREATE of every table)", async () => {
+  it("a fresh database equals one migrated 1 -> 2 -> 3 (SHOW CREATE of every table)", async () => {
+    expect(await migrate(writer, MIGRATIONS, new Date())).toMatchObject({ from: 2, to: 3, applied: [3] });
+    // 003 recreates the raw tables empty: the replay refills them (ch-sync).
+    expect(await count(RAW_TABLES.logs)).toBe(0);
     const showAll = async (): Promise<Record<string, string>> => {
       const out: Record<string, string> = {};
       for (const r of await writer.query("SELECT name FROM system.tables WHERE database = 'otel' AND name != 'schema_migrations' ORDER BY name")) {
@@ -287,15 +292,17 @@ describe("migration 002", () => {
     await migrate(writer, MIGRATIONS, new Date());
     expect(await showAll()).toEqual(migrated);
     expect(Object.keys(migrated).some((n) => n.includes("__"))).toBe(false);
-    expect((await writer.query(`SELECT version FROM ${MIGRATIONS_TABLE} ORDER BY version`)).map((r) => r.version)).toEqual([1, 2]);
+    expect((await writer.query(`SELECT version FROM ${MIGRATIONS_TABLE} ORDER BY version`)).map((r) => r.version)).toEqual(MIGRATIONS.map((m) => m.version));
   }, 120_000);
 });
 
 describe("exporter parity and the rebuild", () => {
   let exporterLogs: Record<string, unknown>[] = [];
   let exporterSpans: Record<string, unknown>[] = [];
+  let stackLogs: Record<string, unknown>[] = [];
+  let stackSpans: Record<string, unknown>[] = [];
 
-  it("the fixture reaches the archive through the stack's own collector", async () => {
+  it("the fixture reaches the archive, and ClickHouse (M3 dual-write), through the stack's own collector", async () => {
     const otlp = `http://127.0.0.1:${s.config.ports.otlp_http}`;
     await postOtlp(otlp, "logs", AGENT_LOGS, fetch, 30_000);
     await postOtlp(otlp, "traces", AGENT_SPANS, fetch, 30_000);
@@ -311,6 +318,11 @@ describe("exporter parity and the rebuild", () => {
     };
     await waitFor("archived records", async () => ((await archived("logs")) >= N_LOGS && (await archived("traces")) >= N_SPANS ? true : null), 90_000);
     expect([await archived("logs"), await archived("traces")]).toEqual([N_LOGS, N_SPANS]);
+    // The stack's collector wrote them to ClickHouse as well; nothing of it is still in flight after this.
+    await waitFor("dual-written rows", async () => ((await count(RAW_TABLES.logs)) >= N_LOGS && (await count(RAW_TABLES.traces)) >= N_SPANS ? true : null), 90_000, 500);
+    stackLogs = await rowsOf(LOG_SELECT);
+    stackSpans = await rowsOf(SPAN_SELECT);
+    expect([stackLogs.length, stackSpans.length]).toEqual([N_LOGS, N_SPANS]);
   }, 120_000);
 
   it("the real clickhouse exporter (route, redact, export) inserts the fixture", async () => {
@@ -333,6 +345,9 @@ describe("exporter parity and the rebuild", () => {
     expect(r).toMatchObject({ rows: { otel_logs: N_LOGS, otel_traces: N_SPANS }, rows_after: { otel_logs: N_LOGS, otel_traces: N_SPANS }, unreadable: 0 });
     expect(await rowsOf(LOG_SELECT)).toEqual(exporterLogs);
     expect(await rowsOf(SPAN_SELECT)).toEqual(exporterSpans);
+    // And the stack's own ClickHouse pipeline (filter, redact, time fix, exporter) wrote the same rows.
+    expect(stackLogs).toEqual(exporterLogs);
+    expect(stackSpans).toEqual(exporterSpans);
     expect(await agentKeys()).toEqual(before);
   }, 120_000);
 

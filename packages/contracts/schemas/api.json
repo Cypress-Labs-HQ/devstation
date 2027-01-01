@@ -296,6 +296,33 @@
               ],
               "additionalProperties": false
             },
+            "clickhouse": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "bytes": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "rows": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "bytes",
+                    "rows"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "trend": {
               "type": "array",
               "items": {
@@ -11712,6 +11739,33 @@
             "objects"
           ],
           "additionalProperties": false
+        },
+        "clickhouse": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "rows": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "bytes",
+                "rows"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "trend": {
           "type": "array",

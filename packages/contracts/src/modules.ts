@@ -120,6 +120,16 @@ export interface IngestModule {
    * changed live). Never throws: a store that refuses them is reported.
    */
   applyRetention(): Promise<{ applied: boolean; read_back: boolean; error: string | null }>;
+  /**
+   * ClickHouse's bytes on disk and rows (docs/plans/clickhouse.md §6, the storage line); null when
+   * ClickHouse is off. Throws when it does not answer.
+   */
+  clickhouseStorage?(): Promise<{ bytes: number; rows: number } | null>;
+  /**
+   * The one-off purge's ClickHouse half (M3): event days before `keep_from` dropped, or with a tool its
+   * rows before that day deleted. Null when ClickHouse is off. Throws when it does not answer.
+   */
+  purgeClickHouse?(input: { keep_from: string; tool?: AgentTool }): Promise<{ partitions: number; rows: number } | null>;
 }
 
 // ---------------------------------------------------------------- Worktrees track

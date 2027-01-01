@@ -21,6 +21,10 @@ import { renderCompose } from "../src/compose.ts";
 import { lifecycleRules } from "../src/retention.ts";
 import { MIGRATIONS_DIR, latestVersion, loadMigrations } from "../src/ch-migrate.ts";
 import { loadClickHouseSecrets, type ChClient } from "../src/clickhouse.ts";
+import { RAW_TABLES } from "../src/ch-replay.ts";
+import { logLine, logRows } from "../src/ch-rows.ts";
+import { CATCH_UP_MARGIN_MS, readReplayMarker, writeReplayMarker } from "../src/ch-sync.ts";
+import { FakeCh } from "./ch-fake.ts";
 
 const NOW = new Date("2026-12-17T12:00:00Z");
 
@@ -409,6 +413,7 @@ describe("doctor", () => {
       "postgres",
       "queue",
       "clickhouse",
+      "clickhouse_ingest",
       "retention",
       "otlp_roundtrip",
       "claude_code_settings",
@@ -602,5 +607,205 @@ describe("ClickHouse (clickhouse.enabled)", () => {
     const healed = (await m.doctor()).checks.find((c) => c.name === "clickhouse");
     expect(healed).toMatchObject({ ok: true, fix: null });
     expect(healed?.detail).not.toMatch(/failed/);
+  });
+});
+
+// ---------------------------------------------------------------- M3: live dual-write
+
+const sv = (v: string): { stringValue: string } => ({ stringValue: v });
+const agentLogs = (ms: number[]): unknown => ({
+  resourceLogs: [
+    {
+      resource: { attributes: [{ key: "service.name", value: sv("claude-code") }, { key: "devstation.tool", value: sv("claude-code") }, { key: "devstation.kind", value: sv("agent") }] },
+      scopeLogs: [{ scope: { name: "s" }, logRecords: ms.map((t, i) => ({ timeUnixNano: (BigInt(t) * 1_000_000n).toString(), body: sv(`r${i}`), attributes: [{ key: "session.id", value: sv("s1") }] })) }],
+    },
+  ],
+});
+const agentKey = (ms: number, id: string): string => `agent/claude-code/logs/${hourPartition(new Date(ms))}/${id}.json.gz`;
+const insertLive = (ch: FakeCh, ms: number[]): Promise<void> =>
+  ch.exec(`INSERT INTO ${RAW_TABLES.logs} SETTINGS date_time_input_format = 'best_effort' FORMAT JSONEachRow\n${logRows(agentLogs(ms)).map(logLine).join("\n")}`);
+
+/** A FakeCh that runs the shipped migrations and is up while its container runs. */
+function chFor(h: Harness): FakeCh {
+  const ch = new FakeCh();
+  ch.migrations = true;
+  const real = { exec: ch.exec.bind(ch), query: ch.query.bind(ch), ping: ch.ping.bind(ch) };
+  const gate = (): Promise<void> => (h.running.has("clickhouse") ? Promise.resolve() : Promise.reject(new TypeError("fetch failed")));
+  ch.exec = async (sql) => {
+    await gate();
+    return real.exec(sql);
+  };
+  ch.query = async (sql) => {
+    await gate();
+    return real.query(sql);
+  };
+  ch.ping = async () => {
+    await gate();
+    return real.ping();
+  };
+  return ch;
+}
+
+describe("ClickHouse M3: catch-up from the archive at up", () => {
+  it("a fresh ClickHouse: the replay marker is written before the migrations, the whole archive is replayed, and the marker cleared", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const t = NOW.getTime() - 3 * 86_400_000;
+    await h.store.put(agentKey(t, "a"), zlib.gzipSync(JSON.stringify(agentLogs([t, t + 1]))));
+    const ch = chFor(h);
+    const markers: unknown[] = [];
+    const insert = ch.insert.bind(ch);
+    ch.insert = (table, rows) => {
+      // Recorded as each migration completes: the marker is already on disk.
+      markers.push(readReplayMarker(dir));
+      return insert(table, rows);
+    };
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
+    await m.up();
+    expect(markers[0]).toEqual({ from: null, reason: "migration 3 (live_rows)" });
+    const r = await m.clickhouseCatchUp();
+    expect(r).toMatchObject({ from: null, objects: 1, rows: { otel_logs: 2, otel_traces: 0 }, error: null });
+    expect(ch.finalRows(RAW_TABLES.logs)).toHaveLength(2);
+    expect(readReplayMarker(dir)).toBeNull();
+  });
+
+  it("rebuild-after-migration: a pending marker (a rebuild migration's copy window) is replayed at the next up, and live rows dedupe", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const ch = chFor(h);
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
+    await m.up();
+    await m.clickhouseCatchUp();
+    // Live rows up to now; a rebuild migration's copy two hours ago lost the rows between.
+    const lost = NOW.getTime() - 2 * 3_600_000;
+    await h.store.put(agentKey(lost, "lost"), zlib.gzipSync(JSON.stringify(agentLogs([lost]))));
+    await h.store.put(agentKey(NOW.getTime() - 60_000, "live"), zlib.gzipSync(JSON.stringify(agentLogs([NOW.getTime() - 60_000]))));
+    h.running.add("clickhouse");
+    await insertLive(ch, [NOW.getTime() - 60_000]);
+    writeReplayMarker(dir, { from: new Date(lost - CATCH_UP_MARGIN_MS).toISOString(), reason: "migration 9 (x)" });
+    await m.up();
+    const r = await m.clickhouseCatchUp();
+    expect(r?.from).toBe(new Date(lost - CATCH_UP_MARGIN_MS).toISOString());
+    expect(ch.finalRows(RAW_TABLES.logs)).toHaveLength(2);
+    expect(ch.rows(RAW_TABLES.logs)).toHaveLength(2);
+    expect(readReplayMarker(dir)).toBeNull();
+  });
+
+  it("starts from ClickHouse's newest row as it was before up restarted the collector, minus the margin", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const ch = chFor(h);
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
+    await m.up();
+    await m.clickhouseCatchUp();
+    const newest = NOW.getTime() - 5 * 3_600_000;
+    await insertLive(ch, [newest]);
+    // Rows the new collector writes once up has started it must not move the window.
+    const exec = h.opts.exec;
+    h.opts.exec = async (cmd, args, o) => {
+      const r = await (exec ?? (() => Promise.reject(new Error("no exec"))))(cmd, args, o);
+      if (args.includes("up") && args.includes("collector")) await insertLive(ch, [NOW.getTime()]);
+      return r;
+    };
+    const again = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
+    await again.up();
+    expect((await again.clickhouseCatchUp())?.from).toBe(new Date(newest - CATCH_UP_MARGIN_MS).toISOString());
+  });
+
+  it("after applying migrations, up restarts the collector (its exporter reads the table columns only at start); not when nothing was applied", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: chFor(h) });
+    await m.up();
+    const calls = composeCalls(h);
+    const restart = calls.findIndex((c) => c.endsWith("restart collector"));
+    expect(restart).toBeGreaterThan(calls.findIndex((c) => c.endsWith(" clickhouse")));
+    await m.clickhouseCatchUp();
+    const before = composeCalls(h).length;
+    await m.up();
+    expect(composeCalls(h).slice(before).some((c) => c.includes("restart"))).toBe(false);
+  });
+
+  it("a down ClickHouse at up: the archive path is unaffected and no catch-up runs", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    h.failUp.add("clickhouse");
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: chFor(h) });
+    expect((await m.up()).running).toBe(true);
+    expect(await m.clickhouseCatchUp()).toBeNull();
+  });
+});
+
+describe("ClickHouse M3: retention, purge and storage", () => {
+  it("the TTL follows Settings: set at up, and again when the retention changes live", async () => {
+    const h = harness({ clickhouse: { enabled: true }, retention: { agent_days: 90 } });
+    const ch = chFor(h);
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
+    await m.up();
+    expect([...ch.ttl.values()]).toEqual([90, 90]);
+    h.deps.config.retention.agent_days = 30;
+    await m.applyRetention();
+    expect([...ch.ttl.values()]).toEqual([30, 30]);
+  });
+
+  it("the daily retention job drops ClickHouse days older than retention.agent_days", async () => {
+    const h = harness({ clickhouse: { enabled: true }, retention: { agent_days: 2 } });
+    const ch = chFor(h);
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
+    await m.up();
+    await m.clickhouseCatchUp();
+    const day = 86_400_000;
+    await insertLive(ch, [NOW.getTime() - 5 * day, NOW.getTime() - 3 * day, NOW.getTime() - 2 * day, NOW.getTime()]);
+    await m.sweepRetention();
+    // keep_from for 2 days at 2026-12-17T12:00Z is 2026-12-15: the 14th and 12th are gone.
+    expect(ch.rows(RAW_TABLES.logs).map((l) => (JSON.parse(l) as { Timestamp: string }).Timestamp.slice(0, 10)).toSorted()).toEqual(["2026-12-15", "2026-12-17"]);
+  });
+
+  it("purgeClickHouse drops the days before keep_from; null when ClickHouse is off", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const ch = chFor(h);
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
+    await m.up();
+    await m.clickhouseCatchUp();
+    await insertLive(ch, [Date.parse("2026-12-10T10:00:00Z"), Date.parse("2026-12-16T10:00:00Z")]);
+    expect(await m.purgeClickHouse({ keep_from: "2026-12-16" })).toEqual({ partitions: 1, rows: 1 });
+    expect(ch.rows(RAW_TABLES.logs)).toHaveLength(1);
+    const off = harness();
+    expect(await createIngestModule(off.deps, off.opts).purgeClickHouse({ keep_from: "2026-12-16" })).toBeNull();
+  });
+
+  it("clickhouseStorage reports ClickHouse's bytes and rows; null when off", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const ch = chFor(h);
+    ch.answers.push({ match: "FROM system.tables WHERE database = 'otel'", rows: [{ bytes: "2048", rows: "10" }] });
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: ch });
+    await m.up();
+    expect(await m.clickhouseStorage()).toEqual({ bytes: 2048, rows: 10 });
+    const off = harness();
+    expect(await createIngestModule(off.deps, off.opts).clickhouseStorage()).toBeNull();
+  });
+});
+
+const metrics = (lines: string[]): typeof fetch => (input: string | URL | Request) =>
+  Promise.resolve(new Response((input instanceof Request ? input.url : input.toString()).endsWith("/metrics") ? lines.join("\n") : "{}"));
+
+describe("ClickHouse M3: doctor clickhouse_ingest", () => {
+
+  it("reports the exporter's sends and queue from the collector's metrics; fails on drops with the catch-up as fix", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const ok = [
+      'otelcol_exporter_sent_log_records_total{exporter="clickhouse"} 12',
+      'otelcol_exporter_sent_spans_total{exporter="clickhouse"} 5',
+      'otelcol_exporter_sent_log_records_total{exporter="awss3"} 99',
+      'otelcol_exporter_queue_size{data_type="logs",exporter="clickhouse"} 0',
+      'otelcol_exporter_queue_capacity{data_type="logs",exporter="clickhouse"} 1073741824',
+    ];
+    const check = async (lines: string[]): Promise<{ ok: boolean; detail: string; fix: string | null } | undefined> => {
+      const m = createIngestModule(h.deps, { ...h.opts, fetch: metrics(lines), clickhouseClient: chFor(h) });
+      return (await m.doctor()).checks.find((c) => c.name === "clickhouse_ingest");
+    };
+    const good = await check(ok);
+    expect(good).toMatchObject({ ok: true, fix: null });
+    expect(good?.detail).toContain("sent 12 log records and 5 spans");
+    const bad = await check([...ok, 'otelcol_exporter_send_failed_log_records_total{exporter="clickhouse"} 3', 'otelcol_exporter_enqueue_failed_spans_total{exporter="clickhouse"} 2']);
+    expect(bad).toMatchObject({ ok: false, fix: "devstation up (catches ClickHouse up from the archive)" });
+    expect(bad?.detail).toMatch(/failed after retries 3; refused by a full queue 2/);
+    const off = harness();
+    expect((await createIngestModule(off.deps, off.opts).doctor()).checks.find((c) => c.name === "clickhouse_ingest")).toMatchObject({ skipped: true });
   });
 });

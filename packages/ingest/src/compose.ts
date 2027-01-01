@@ -8,7 +8,7 @@
 import { stringify } from "yaml";
 import { IMAGES, endpointPort, isLocalEndpoint, type DevstationConfig } from "@devstation/contracts";
 import { CLICKHOUSE, clickhouseServerXml, clickhouseUsersXml, type ClickHouseSecrets } from "./clickhouse.ts";
-import { CONTAINER, renderCollectorConfig, usesLocalStore } from "./collector.ts";
+import { CH_PASSWORD_ENV, CONTAINER, renderCollectorConfig, usesLocalStore } from "./collector.ts";
 
 export const DEFAULT_PROJECT = "devstation";
 
@@ -167,11 +167,14 @@ export function composeObject(config: DevstationConfig, project: string, clickho
     command: ["--config", CONTAINER.configPath],
     configs: [{ source: "collector", target: CONTAINER.configPath }],
     ports: [loopback(ports.otlp_http, CONTAINER.otlpHttp), loopback(ports.otlp_grpc, CONTAINER.otlpGrpc), `127.0.0.1::${CONTAINER.metrics}`],
-    volumes: [`${VOLUMES.queue}:${CONTAINER.queueDir}`],
+    volumes: [`${VOLUMES.queue}:${CONTAINER.queueDir}`, ...(ch ? [`${CLICKHOUSE.collectorQueueVolume}:${CONTAINER.chQueueDir}`] : [])],
   };
-  if (store.endpoint !== null) {
-    collector.environment = { AWS_ACCESS_KEY_ID: store.access_key_id, AWS_SECRET_ACCESS_KEY: store.secret_access_key };
-  }
+  const env: Record<string, string> = {
+    ...(store.endpoint !== null ? { AWS_ACCESS_KEY_ID: store.access_key_id, AWS_SECRET_ACCESS_KEY: store.secret_access_key } : {}),
+    // The collector's ClickHouse user (INSERT on the two raw tables only); the collector needs it in plain text.
+    ...(ch && clickhouse !== undefined ? { [CH_PASSWORD_ENV]: clickhouse.collector_password } : {}),
+  };
+  if (Object.keys(env).length > 0) collector.environment = env;
   if (local) collector.depends_on = { [SERVICES.store]: { condition: "service_healthy" } };
   services[SERVICES.collector] = collector;
 
@@ -183,7 +186,13 @@ export function composeObject(config: DevstationConfig, project: string, clickho
       ...(usesLocalQueue(config) ? { elasticmq: { content: renderElasticMqConfig(config) } } : {}),
       ...(ch && clickhouse !== undefined ? { clickhouse_server: { content: clickhouseServerXml() }, clickhouse_users: { content: clickhouseUsersXml(clickhouse) } } : {}),
     },
-    volumes: { [VOLUMES.store]: {}, [VOLUMES.postgres]: {}, [VOLUMES.queue]: {}, [VOLUMES.elasticmq]: {}, ...(ch ? { [CLICKHOUSE.volume]: {} } : {}) },
+    volumes: {
+      [VOLUMES.store]: {},
+      [VOLUMES.postgres]: {},
+      [VOLUMES.queue]: {},
+      [VOLUMES.elasticmq]: {},
+      ...(ch ? { [CLICKHOUSE.volume]: {}, [CLICKHOUSE.collectorQueueVolume]: {} } : {}),
+    },
   }) as Record<string, unknown>;
 }
 

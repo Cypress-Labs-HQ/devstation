@@ -3,10 +3,12 @@
  * server and users config for the Compose stack, the generated passwords, and a minimal client over
  * ClickHouse's HTTP interface (plain `fetch`, no driver dependency).
  *
- * Users: `devstation` (the writer: DDL and inserts on `otel` only; the daemon now, the collector
- * from M3) and `agent_ro` (read-only SELECT on `otel`, the prototype's limits). The default user is
- * removed. Passwords are random, kept in `<state dir>/clickhouse.json` (0600); rendered files carry
- * only their SHA-256.
+ * Users: `devstation` (the daemon's writer: DDL, inserts and deletes on `otel` only), `otel_writer`
+ * (the collector, M3: INSERT into the two raw tables only, so only the collector writes live rows
+ * and only the daemon deletes) and `agent_ro` (read-only SELECT on `otel`, the prototype's limits).
+ * The default user is removed. Passwords are random, kept in `<state dir>/clickhouse.json` (0600);
+ * the users config carries only their SHA-256. The collector's own password is also in the Compose
+ * file's collector environment (the collector needs it in plain text; that file is 0600).
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -17,9 +19,12 @@ export const CLICKHOUSE = {
   service: "clickhouse",
   volume: "clickhouse-data",
   database: "otel",
-  users: { writer: "devstation", reader: "agent_ro" },
+  users: { writer: "devstation", reader: "agent_ro", collector: "otel_writer" },
   /** Container-side ports. Only HTTP is published (on 127.0.0.1); native 9000 stays in the Compose network. */
   http: 8123,
+  native: 9000,
+  /** The collector's ClickHouse queue (M3), apart from the archive queue's volume. */
+  collectorQueueVolume: "collector-clickhouse-queue",
   serverConfigPath: "/etc/clickhouse-server/config.d/devstation.xml",
   usersConfigPath: "/etc/clickhouse-server/users.d/devstation.xml",
 } as const;
@@ -27,6 +32,8 @@ export const CLICKHOUSE = {
 export interface ClickHouseSecrets {
   writer_password: string;
   agent_ro_password: string;
+  /** The collector's `otel_writer` (M3); added to an M1/M2 file at the next `devstation up`. */
+  collector_password: string;
 }
 
 const newPassword = (): string => crypto.randomBytes(24).toString("base64url");
@@ -35,28 +42,49 @@ const newPassword = (): string => crypto.randomBytes(24).toString("base64url");
  * The ClickHouse passwords from `clickhouse.json`; null when the file does not exist yet (the first
  * `devstation up` with ClickHouse on writes it). A file that cannot be read is an error.
  */
-export function readClickHouseSecrets(stateDir: string): ClickHouseSecrets | null {
+const nonEmpty = (v: unknown): v is string => typeof v === "string" && v !== "";
+
+/** The file's passwords; `collector_password` may be missing (written before M3). Throws on a bad file. */
+function readSecretsFile(stateDir: string): Partial<ClickHouseSecrets> & Pick<ClickHouseSecrets, "writer_password" | "agent_ro_password"> | null {
   const file = path.join(stateDir, STATE_FILES.clickhouseSecrets);
   if (!fs.existsSync(file)) return null;
   try {
-    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<ClickHouseSecrets>;
-    if (typeof raw.writer_password === "string" && raw.writer_password !== "" && typeof raw.agent_ro_password === "string" && raw.agent_ro_password !== "") {
-      return { writer_password: raw.writer_password, agent_ro_password: raw.agent_ro_password };
-    }
-    throw new Error("missing writer_password or agent_ro_password");
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<Record<keyof ClickHouseSecrets, unknown>>;
+    if (!nonEmpty(raw.writer_password) || !nonEmpty(raw.agent_ro_password)) throw new Error("missing writer_password or agent_ro_password");
+    if (raw.collector_password !== undefined && !nonEmpty(raw.collector_password)) throw new Error("collector_password is not a password");
+    return { writer_password: raw.writer_password, agent_ro_password: raw.agent_ro_password, ...(raw.collector_password === undefined ? {} : { collector_password: raw.collector_password }) };
   } catch (err) {
     throw new Error(`${file}: ${errorMessage(err)}; fix or remove it (removing it sets new ClickHouse passwords at the next devstation up)`, { cause: err });
   }
 }
 
 /**
- * The ClickHouse passwords, generated on first use into `clickhouse.json` (0600). An existing file
- * that cannot be read is an error, never silently replaced.
+ * The ClickHouse passwords from `clickhouse.json`; null when the file does not exist yet, or lacks the
+ * collector's password (the next `devstation up` writes them). A file that cannot be read is an error.
+ */
+export function readClickHouseSecrets(stateDir: string): ClickHouseSecrets | null {
+  const s = readSecretsFile(stateDir);
+  return s?.collector_password === undefined ? null : { writer_password: s.writer_password, agent_ro_password: s.agent_ro_password, collector_password: s.collector_password };
+}
+
+/** Only the daemon's writer password: present since M1 (the CLI and the daemon need no more). */
+export function readWriterPassword(stateDir: string): string | null {
+  return readSecretsFile(stateDir)?.writer_password ?? null;
+}
+
+/**
+ * The ClickHouse passwords, generated on first use into `clickhouse.json` (0600); a file from before
+ * M3 gets the collector's password added, its other passwords kept. An existing file that cannot be
+ * read is an error, never silently replaced.
  */
 export function loadClickHouseSecrets(stateDir: string): ClickHouseSecrets {
-  const existing = readClickHouseSecrets(stateDir);
-  if (existing !== null) return existing;
-  const secrets: ClickHouseSecrets = { writer_password: newPassword(), agent_ro_password: newPassword() };
+  const existing = readSecretsFile(stateDir);
+  if (existing?.collector_password !== undefined) return { writer_password: existing.writer_password, agent_ro_password: existing.agent_ro_password, collector_password: existing.collector_password };
+  const secrets: ClickHouseSecrets = {
+    writer_password: existing?.writer_password ?? newPassword(),
+    agent_ro_password: existing?.agent_ro_password ?? newPassword(),
+    collector_password: newPassword(),
+  };
   fs.mkdirSync(stateDir, { recursive: true });
   const tmp = path.join(stateDir, `.${STATE_FILES.clickhouseSecrets}.${process.pid}.tmp`);
   fs.writeFileSync(tmp, `${JSON.stringify(secrets, null, 2)}\n`, { mode: 0o600 });
@@ -142,7 +170,7 @@ ${REMOVED_LOGS.map((l) => `    <${l} remove="1"/>`).join("\n")}
  * passed 25 lockdown checks) and its quota, and no default user.
  */
 export function clickhouseUsersXml(secrets: ClickHouseSecrets): string {
-  const { writer, reader } = CLICKHOUSE.users;
+  const { writer, reader, collector } = CLICKHOUSE.users;
   const db = CLICKHOUSE.database;
   return `<clickhouse>
     <profiles>
@@ -176,6 +204,17 @@ export function clickhouseUsersXml(secrets: ClickHouseSecrets): string {
             <quota>default</quota>
             <grants><query>GRANT ALL ON ${db}.*</query></grants>
         </${writer}>
+        <${collector}>
+            <password_sha256_hex>${sha256(secrets.collector_password)}</password_sha256_hex>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <!-- The exporter runs DESC TABLE at start (its schema-feature check), then only INSERTs. -->
+            <grants>
+                <query>GRANT INSERT, SHOW COLUMNS ON ${db}.otel_logs</query>
+                <query>GRANT INSERT, SHOW COLUMNS ON ${db}.otel_traces</query>
+            </grants>
+        </${collector}>
         <${reader}>
             <password_sha256_hex>${sha256(secrets.agent_ro_password)}</password_sha256_hex>
             <networks><ip>::/0</ip></networks>

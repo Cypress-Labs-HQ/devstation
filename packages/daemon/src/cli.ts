@@ -25,7 +25,12 @@ import {
   loadMigrations,
   migrate,
   purgeAgent,
-  readClickHouseSecrets,
+  purgeClickHouse,
+  readReplayMarker,
+  clearReplayMarker,
+  replayFor,
+  writeReplayMarker,
+  readWriterPassword,
   rebuildFromArchive,
   schemaVersion,
   shellInit,
@@ -161,10 +166,10 @@ export function wantsHelp(argv: readonly string[]): boolean {
 
 /** ClickHouse as the writer, with the generated password (never generated here: `devstation up` does). */
 function writerClient(config: DevstationConfig, dir: string): ChClient {
-  const secrets = readClickHouseSecrets(dir);
-  if (secrets === null) throw new CliError(EXIT.failed, `no ClickHouse passwords in ${path.join(dir, STATE_FILES.clickhouseSecrets)} yet: run devstation up first`);
+  const password = readWriterPassword(dir);
+  if (password === null) throw new CliError(EXIT.failed, `no ClickHouse passwords in ${path.join(dir, STATE_FILES.clickhouseSecrets)} yet: run devstation up first`);
   // Long: OPTIMIZE … FINAL of a day can take a while.
-  return httpChClient({ url: `http://127.0.0.1:${config.ports.clickhouse_http}`, user: CLICKHOUSE.users.writer, password: secrets.writer_password, timeoutMs: 600_000 });
+  return httpChClient({ url: `http://127.0.0.1:${config.ports.clickhouse_http}`, user: CLICKHOUSE.users.writer, password, timeoutMs: 600_000 });
 }
 
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
@@ -302,15 +307,26 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         // The index must be rebuilt after deleting: refuse up front rather than leave it stale.
         if (!(await daemonUp())) throw new CliError(EXIT.daemonDown, `devstationd is not reachable at ${base}; it rebuilds the index after a purge: run \`devstation up\` first`);
         const deleted = await purgeAgent(store, parsed.data, now);
+        // ClickHouse (M3): the same days, by event day. The archive half is done either way.
+        let clickhouse: Record<string, unknown> | null = null;
+        if (config.clickhouse.enabled) {
+          try {
+            const client = io.clickhouse?.(config) ?? writerClient(config, stateDir(io.env));
+            clickhouse = { ...(await purgeClickHouse(client, { keep_from: deleted.keep_from, ...(deleted.tool === null ? {} : { tool: deleted.tool }) })) };
+          } catch (err) {
+            clickhouse = { error: errorMessage(err) };
+            io.err(`devstation: ClickHouse not purged (${errorMessage(err)}); run the same purge again once it answers`);
+          }
+        }
         appendJsonLine(path.join(stateDir(io.env), STATE_FILES.auditLog), {
           at: now.toISOString(),
           actor: "cli",
           action: "agentPurge",
           target: null,
           ok: true,
-          detail: { older_than_days: deleted.older_than_days, tool: deleted.tool, keep_from: deleted.keep_from, objects: deleted.total.objects, bytes: deleted.total.bytes },
+          detail: { older_than_days: deleted.older_than_days, tool: deleted.tool, keep_from: deleted.keep_from, objects: deleted.total.objects, bytes: deleted.total.bytes, ...(clickhouse === null ? {} : { clickhouse }) },
         });
-        print({ dry_run: false, deleted, index: await call("indexRebuild") });
+        print({ dry_run: false, deleted, ...(clickhouse === null ? {} : { clickhouse }), index: await call("indexRebuild") });
         return EXIT.ok;
       }
       case cmd === "clickhouse rebuild": {
@@ -333,10 +349,14 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         const migrations = loadMigrations(MIGRATIONS_DIR);
         let schema: Record<string, unknown>;
         try {
+          const version = await schemaVersion(client);
+          const pending = migrations.filter((m) => m.version > version);
           if (dryRun) {
-            const version = await schemaVersion(client);
-            schema = { version, latest: latestVersion(migrations), pending: migrations.filter((m) => m.version > version).map((m) => m.version) };
+            schema = { version, latest: latestVersion(migrations), pending: pending.map((m) => m.version), replay: replayFor(pending, now()) ?? readReplayMarker(dir) };
           } else {
+            // As `devstation up` does: the replay these migrations need is written down before they run.
+            const marker = replayFor(pending, now());
+            if (marker !== null) writeReplayMarker(dir, marker);
             const r = await migrate(client, migrations, now());
             schema = { version: r.to, applied: r.applied };
           }
@@ -360,6 +380,13 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           throw new CliError(EXIT.failed, `clickhouse rebuild stopped (run it again to resume): ${errorMessage(err)}`);
         }
         if (!dryRun) {
+          // A pending replay this run covered is done; one it did not stays for the next `devstation up`.
+          const marker = readReplayMarker(dir);
+          if (marker !== null) {
+            const covered = to === null && (from === null || (marker.from !== null && from.getTime() <= Date.parse(marker.from)));
+            if (covered) clearReplayMarker(dir);
+            else io.err(`devstation: ClickHouse still needs a replay from ${marker.from ?? "the start of the archive"} (${marker.reason}); devstation up runs it, or clickhouse rebuild without --to${marker.from === null ? " and --from" : ` and --from ${marker.from} or earlier`}`);
+          }
           appendJsonLine(path.join(dir, STATE_FILES.auditLog), {
             at: now().toISOString(),
             actor: "cli",

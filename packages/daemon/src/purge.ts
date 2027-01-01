@@ -1,16 +1,19 @@
 /**
  * One-off purge of agent telemetry (Coding Sessions screen): preview, then delete the `agent/`
- * raw objects older than N days by key date (as the retention sweeper does), then rebuild the
- * index so sessions and rollups reflect only what is left, then re-account storage. Config is
- * not changed. Purges run one at a time.
+ * raw objects older than N days by key date (as the retention sweeper does), then the same days from
+ * ClickHouse when it is on (by event day: partitions, or a tool's rows), then rebuild the index so
+ * sessions and rollups reflect only what is left, then re-account storage. Config is not changed.
+ * Purges run one at a time; one audit entry carries both stores.
  */
-import type { AgentPurgeInput, AgentPurgePreview, AgentPurgeResult, Clock, ReadPathModule, StoreClient } from "@devstation/contracts";
+import { errorMessage, type AgentPurgeInput, type AgentPurgePreview, type AgentPurgeResult, type Clock, type IngestModule, type ReadPathModule, type StoreClient } from "@devstation/contracts";
 import { agentPurgePlan, purgeAgent } from "@devstation/ingest";
 
 export interface PurgeDeps {
   store: StoreClient;
   clock: Clock;
   readPath: Pick<ReadPathModule, "rebuildIndex" | "accountStorage">;
+  /** ClickHouse's half of the purge (M3); absent or returning null when ClickHouse is off. */
+  ingest?: Pick<IngestModule, "purgeClickHouse">;
 }
 
 /** What the audit log records: the request, then what was deleted and rebuilt. */
@@ -39,7 +42,15 @@ export class AgentPurgeService {
     audit?.(request);
     const deleted = await purgeAgent(this.d.store, input, this.d.clock.now());
     // Recorded before the rebuild, so a failed rebuild still leaves what was deleted in the log.
-    const counts = { ...request, keep_from: deleted.keep_from, objects: deleted.total.objects, bytes: deleted.total.bytes };
+    let clickhouse: Record<string, unknown> | null = null;
+    try {
+      const r = await this.d.ingest?.purgeClickHouse?.({ keep_from: deleted.keep_from, ...(input.tool === undefined ? {} : { tool: input.tool }) });
+      clickhouse = r === undefined || r === null ? null : { ...r };
+    } catch (err) {
+      // The archive half is done; ClickHouse is derived, and the same purge again deletes only there.
+      clickhouse = { error: errorMessage(err) };
+    }
+    const counts = { ...request, keep_from: deleted.keep_from, objects: deleted.total.objects, bytes: deleted.total.bytes, ...(clickhouse === null ? {} : { clickhouse }) };
     audit?.(counts);
     const index = await this.d.readPath.rebuildIndex();
     audit?.({ ...counts, sessions_written: index.sessions_written, rollups_written: index.rollups_written });

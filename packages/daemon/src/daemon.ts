@@ -35,7 +35,7 @@ import {
   execFileRunner,
   httpChClient,
   isPortFree,
-  readClickHouseSecrets,
+  readWriterPassword,
   type ChClient,
   type IngestOptions,
 } from "@devstation/ingest";
@@ -44,7 +44,7 @@ import { S3Store } from "@devstation/store";
 import { createWorktreesModule, type WorktreesAdapters } from "@devstation/worktrees";
 import { loadConfig } from "./config.ts";
 import { EventBus } from "./events.ts";
-import { composeOverview, composeWorktreeDetail, emptyActivity, notifiableWarnings, withDatabaseBytes, type OverviewInputs } from "./overview.ts";
+import { composeOverview, composeWorktreeDetail, emptyActivity, notifiableWarnings, withClickHouse, withDatabaseBytes, type OverviewInputs } from "./overview.ts";
 import { ClickHouseDims } from "./clickhouse.ts";
 import { Scheduler } from "./scheduler.ts";
 import { createServer, type Views } from "./server.ts";
@@ -228,14 +228,16 @@ class Station {
       }
     };
     const { ingest, worktrees, readPath } = this.m;
-    const [storage, live, checks, collector, indexer, orphans] = await Promise.all([
+    const [bucket, live, checks, collector, indexer, orphans, clickhouse] = await Promise.all([
       safe("storage", () => readPath.storage(), EMPTY_STORAGE),
       safe("worktrees", () => worktrees.liveStatus(), []),
       this.checks === null ? safe("health", () => this.refreshHealth(), []) : Promise.resolve(this.checks),
       safe("collector stats", () => ingest.collectorStats(), null),
       safe("indexer", () => readPath.indexerLag(), { checkpoint_at: null, lag_seconds: null }),
       safe("orphans", () => worktrees.orphans(), NO_ORPHANS),
+      this.clickhouseStorage(),
     ]);
+    const storage = withClickHouse(bucket, clickhouse);
     const activity = await safe("activity", () => readPath.activity(live.map((l) => l.entry.id)), []);
     let diskFreeBytes: number | null = null;
     try {
@@ -271,8 +273,17 @@ class Station {
   }
 
   async storage(): Promise<StoragePanel> {
-    const [storage, live] = await Promise.all([this.m.readPath.storage(), this.m.worktrees.liveStatus().catch(() => [])]);
-    return withDatabaseBytes(storage, live);
+    const [storage, live, clickhouse] = await Promise.all([this.m.readPath.storage(), this.m.worktrees.liveStatus().catch(() => []), this.clickhouseStorage()]);
+    return withClickHouse(withDatabaseBytes(storage, live), clickhouse);
+  }
+
+  /** ClickHouse's size for the storage panel; null when off or not answering (the panel never fails for it). */
+  private async clickhouseStorage(): Promise<{ bytes: number; rows: number } | null> {
+    try {
+      return (await this.m.ingest.clickhouseStorage?.()) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   async worktreeDetail(id: string): Promise<WorktreeDetail> {
@@ -347,10 +358,10 @@ function clickhouseDims(opts: StartOptions, deps: ModuleDeps): ClickHouseDims {
   let cached: { password: string; client: ChClient } | null = null;
   return new ClickHouseDims({
     client: () => {
-      const secrets = readClickHouseSecrets(deps.stateDir);
-      if (secrets === null) return null;
-      if (cached?.password !== secrets.writer_password) {
-        cached = { password: secrets.writer_password, client: httpChClient({ url: `http://127.0.0.1:${deps.config.ports.clickhouse_http}`, user: CLICKHOUSE.users.writer, password: secrets.writer_password }) };
+      const password = readWriterPassword(deps.stateDir);
+      if (password === null) return null;
+      if (cached?.password !== password) {
+        cached = { password, client: httpChClient({ url: `http://127.0.0.1:${deps.config.ports.clickhouse_http}`, user: CLICKHOUSE.users.writer, password }) };
       }
       return cached.client;
     },
@@ -449,7 +460,7 @@ export async function startDaemon(opts: StartOptions): Promise<RunningDaemon> {
     uiDir: opts.uiDir ?? null,
     token: crypto.randomBytes(32).toString("base64url"),
     settings,
-    purge: new AgentPurgeService({ store: deps.store, clock: deps.clock, readPath: modules.readPath }),
+    purge: new AgentPurgeService({ store: deps.store, clock: deps.clock, readPath: modules.readPath, ingest: modules.ingest }),
     restart: () => {
       if (!supervisor.supervised) return { restarting: false, supervised: false, message: manualRestartMessage(process.pid) };
       log.info("devstationd restarting on request; launchd starts it again");

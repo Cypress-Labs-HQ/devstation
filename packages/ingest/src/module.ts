@@ -17,6 +17,7 @@ import {
   endpointPort,
   errorMessage,
   hourPrefix,
+  type AgentPurgeInput,
   type CollectorStats,
   type DevstationConfig,
   type DoctorReport,
@@ -27,7 +28,21 @@ import {
 } from "@devstation/contracts";
 import { checkClaude, checkCodex } from "./agents.ts";
 import { MIGRATIONS_DIR, latestVersion, loadMigrations, migrate, schemaVersion } from "./ch-migrate.ts";
-import { CLICKHOUSE, httpChClient, loadClickHouseSecrets, type ChClient, type ClickHouseSecrets } from "./clickhouse.ts";
+import {
+  catchUp,
+  catchUpFrom,
+  clickhouseSize,
+  dropPartitionsBefore,
+  keepFromDay,
+  latestRowTime,
+  purgeClickHouse,
+  readReplayMarker,
+  replayFor,
+  syncTtl,
+  writeReplayMarker,
+  type ChPurged,
+} from "./ch-sync.ts";
+import { CLICKHOUSE, httpChClient, loadClickHouseSecrets, readWriterPassword, type ChClient, type ClickHouseSecrets } from "./clickhouse.ts";
 import { CONTAINER, renderCollectorConfig, usesLocalStore } from "./collector.ts";
 import { Compose, DEFAULT_COMPOSE_PROJECT_ENV, execFileRunner, isPortFree, publishedPorts, type Exec, type PortPublisher } from "./docker.ts";
 import { DEFAULT_PROJECT, SERVICES, VOLUMES, archiveServices, renderCompose, usesLocalQueue } from "./compose.ts";
@@ -50,6 +65,48 @@ export interface IngestOptions {
   pollMs?: number;
   /** ClickHouse as the writer user. Default: HTTP on `ports.clickhouse_http` with the generated password. Tests pass a fake. */
   clickhouseClient?: ChClient;
+}
+
+/** The last background catch-up of ClickHouse from the archive (`devstation up`), for `doctor` and tests. */
+export interface CatchUpReport {
+  at: string;
+  /** Window start (ISO); null: the whole archive. */
+  from: string | null;
+  objects: number;
+  rows: { otel_logs: number; otel_traces: number };
+  duration_ms: number;
+  error: string | null;
+}
+
+/** The ClickHouse exporter's state from the collector's own metrics (exporter="clickhouse"). */
+export interface ChExporterState {
+  sent: { logs: number; spans: number };
+  /** Batches that failed after their retries (dropped from ClickHouse only). */
+  send_failed: number;
+  /** Records refused by a full queue (block_on_overflow false). */
+  enqueue_failed: number;
+  queue_size: number;
+  queue_capacity: number;
+}
+
+export function clickhouseExporterState(samples: readonly PromSample[]): ChExporterState {
+  const ours = samples.filter((x) => x.labels.exporter === "clickhouse");
+  const sum = (re: RegExp): number => ours.filter((x) => re.test(x.name)).reduce((a, x) => a + x.value, 0);
+  return {
+    sent: { logs: sum(/^otelcol_exporter_sent_log_records(_total)?$/), spans: sum(/^otelcol_exporter_sent_spans(_total)?$/) },
+    send_failed: sum(/^otelcol_exporter_send_failed_(log_records|spans)(_total)?$/),
+    enqueue_failed: sum(/^otelcol_exporter_enqueue_failed_(log_records|spans)(_total)?$/),
+    queue_size: sum(/^otelcol_exporter_queue_size$/),
+    queue_capacity: sum(/^otelcol_exporter_queue_capacity$/),
+  };
+}
+
+/** What the module offers beyond the contract: the ClickHouse catch-up (awaited by tests), and the contract's optional ClickHouse methods, always present. */
+export interface IngestExtras {
+  /** The catch-up in flight, or the last one's report (null before any). */
+  clickhouseCatchUp(): Promise<CatchUpReport | null>;
+  clickhouseStorage(): Promise<{ bytes: number; rows: number } | null>;
+  purgeClickHouse(input: { keep_from: string; tool?: AgentPurgeInput["tool"] }): Promise<ChPurged | null>;
 }
 
 type CheckName = ServiceCheck["name"];
@@ -111,7 +168,7 @@ function roundTripFailed(detail: string): DoctorCheck {
   return { name: "otlp_roundtrip", ok: false, skipped: false, detail, fix: "devstation up" };
 }
 
-export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): IngestModule {
+export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): IngestModule & IngestExtras {
   const config: DevstationConfig = deps.config;
   const project = opts.project ?? (process.env[DEFAULT_COMPOSE_PROJECT_ENV] || DEFAULT_PROJECT);
   const home = opts.home ?? os.homedir();
@@ -135,10 +192,23 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
   const clickhouseUrl = `http://127.0.0.1:${config.ports.clickhouse_http}`;
   /** The ClickHouse passwords, generated on first use; undefined when ClickHouse is off. */
   const clickhouseSecrets = (): ClickHouseSecrets | undefined => (clickhouseOn ? loadClickHouseSecrets(deps.stateDir) : undefined);
-  const clickhouse = (secrets: ClickHouseSecrets): ChClient =>
-    opts.clickhouseClient ?? httpChClient({ url: clickhouseUrl, user: CLICKHOUSE.users.writer, password: secrets.writer_password, fetch: fetchImpl });
+  const writerClient = (password: string, timeoutMs?: number): ChClient =>
+    opts.clickhouseClient ?? httpChClient({ url: clickhouseUrl, user: CLICKHOUSE.users.writer, password, fetch: fetchImpl, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+  const clickhouse = (secrets: ClickHouseSecrets): ChClient => writerClient(secrets.writer_password);
+  /** The writer from the passwords file (an M1/M2 file too), or null while ClickHouse is off or has none. */
+  const existingWriter = (timeoutMs?: number): ChClient | null => {
+    if (!clickhouseOn) return null;
+    try {
+      const password = readWriterPassword(deps.stateDir);
+      return password === null ? null : writerClient(password, timeoutMs);
+    } catch {
+      return null;
+    }
+  };
   /** Why the last `up` could not start or migrate ClickHouse; null when it did. `doctor` shows it. */
   let clickhouseProblem: string | null = null;
+  let catchUpRun: Promise<CatchUpReport | null> | null = null;
+  let lastCatchUp: CatchUpReport | null = null;
 
   /** Lifecycle rules read back and the store is AWS S3: no sweeper needed. Null until checked. */
   let lifecycleTrusted: boolean | null = null;
@@ -354,11 +424,16 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
         else throw new ConflictError(message);
       }
     }
+    // ClickHouse's newest row before the collector (re)starts: once the ClickHouse branch writes live,
+    // the newest row no longer says where the archive is ahead. Undefined: unknown (asked again later).
+    const latestBefore = await latestRowBefore();
     const collectorYaml = renderCollectorConfig(config);
     const previous = fs.existsSync(collectorFile) ? fs.readFileSync(collectorFile, "utf8") : null;
     fs.mkdirSync(path.dirname(composeFile), { recursive: true });
     const secrets = clickhouseSecrets();
     fs.writeFileSync(composeFile, renderCompose(config, project, secrets));
+    // With ClickHouse on, the collector's environment holds its (INSERT-only) ClickHouse password.
+    if (secrets !== undefined) fs.chmodSync(composeFile, 0o600);
     fs.writeFileSync(collectorFile, collectorYaml);
 
     // Store and Postgres first, so the bucket exists before the collector's first upload.
@@ -372,16 +447,28 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
       await compose.must(["up", "-d", "--wait", "--wait-timeout", waitSecs, "--force-recreate", SERVICES.collector], upTimeoutMs);
     }
     await waitHealthy(deadline);
-    if (secrets !== undefined) await clickhouseUp(secrets, waitSecs, clickhousePortHeld);
+    if (secrets !== undefined) await clickhouseUp(secrets, waitSecs, clickhousePortHeld, latestBefore);
     deps.log.info("stack up", { project });
     return status();
   }
 
+  /** ClickHouse's newest row time, if it answers now (null: empty tables); undefined when it cannot be asked. */
+  async function latestRowBefore(): Promise<Date | null | undefined> {
+    const client = existingWriter(5_000);
+    if (client === null) return undefined;
+    try {
+      return await latestRowTime(client);
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
-   * Best-effort, after the archive path is up: start ClickHouse and apply its migrations. A failure
-   * is logged and kept for `doctor`, never thrown; the next `up` tries again.
+   * Best-effort, after the archive path is up: start ClickHouse, apply its migrations (writing down
+   * first the replay they need), set the TTL from Settings, then catch ClickHouse up from the archive in
+   * the background. A failure is logged and kept for `doctor`, never thrown; the next `up` tries again.
    */
-  async function clickhouseUp(secrets: ClickHouseSecrets, waitSecs: string, portHeld: string | null): Promise<void> {
+  async function clickhouseUp(secrets: ClickHouseSecrets, waitSecs: string, portHeld: string | null, latestBefore: Date | null | undefined): Promise<void> {
     let problem = portHeld;
     if (problem === null) {
       const r = await compose.run(["up", "-d", "--wait", "--wait-timeout", waitSecs, SERVICES.clickhouse], upTimeoutMs);
@@ -389,14 +476,61 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     }
     if (problem === null) {
       try {
-        const r = await migrate(clickhouse(secrets), loadMigrations(MIGRATIONS_DIR), deps.clock.now());
-        deps.log.info("clickhouse migrations", { from: r.from, to: r.to, applied: r.applied });
+        const client = clickhouse(secrets);
+        const migrations = loadMigrations(MIGRATIONS_DIR);
+        const now = deps.clock.now();
+        const version = await schemaVersion(client);
+        // Before the migrations run: a daemon stopped before the replay ends still replays at the next up.
+        const marker = replayFor(migrations.filter((m) => m.version > version), now);
+        if (marker !== null) writeReplayMarker(deps.stateDir, marker);
+        const r = await migrate(client, migrations, now);
+        deps.log.info("clickhouse migrations", { from: r.from, to: r.to, applied: r.applied, replay: marker });
+        if (r.applied.length > 0) {
+          // The clickhouse exporter reads the tables' columns once, at its start (DESC TABLE), and inserts
+          // only those it saw then: restarted on the new tables, it never inserts a column a migration
+          // dropped. Its queue and the archive's are on disk and survive the restart.
+          const rc = await compose.run(["restart", SERVICES.collector], upTimeoutMs);
+          if (rc.code !== 0) deps.log.warn("collector restart after the clickhouse migrations failed", { code: rc.code, stderr: rc.stderr.trim() });
+        }
+        const ttl = await syncTtl(client, config.retention.agent_days);
+        if (ttl.changed.length > 0) deps.log.info("clickhouse ttl", ttl);
+        startCatchUp(secrets, latestBefore);
       } catch (err) {
         problem = errorMessage(err);
       }
     }
     clickhouseProblem = problem;
     if (problem !== null) deps.log.warn("clickhouse not ready; the archive path is unaffected", { error: problem });
+  }
+
+  /**
+   * The background catch-up (docs/plans/clickhouse.md M3 "gap fill"): replays the archive from
+   * ClickHouse's newest row minus an hour (or a pending replay's start, or everything when empty) to
+   * now. One at a time; it never blocks `up` or the archive path.
+   */
+  function startCatchUp(secrets: ClickHouseSecrets, latestBefore: Date | null | undefined): void {
+    if (catchUpRun !== null) return;
+    // Long: OPTIMIZE … FINAL of a day can take a while.
+    const client = writerClient(secrets.writer_password, 600_000);
+    const at = deps.clock.now().toISOString();
+    catchUpRun = (async (): Promise<CatchUpReport> => {
+      let from: Date | null = null;
+      try {
+        const latest = latestBefore === undefined ? await latestRowTime(client) : latestBefore;
+        from = catchUpFrom(latest, readReplayMarker(deps.stateDir));
+        const r = await catchUp({ client, store: deps.store, stateDir: deps.stateDir, from });
+        const report: CatchUpReport = { at, from: r.from, objects: r.objects, rows: r.rows, duration_ms: r.duration_ms, error: null };
+        deps.log.info("clickhouse catch-up from the archive", { ...report });
+        return report;
+      } catch (err) {
+        deps.log.warn("clickhouse catch-up failed; the next devstation up retries", { error: errorMessage(err) });
+        return { at, from: from?.toISOString() ?? null, objects: 0, rows: { otel_logs: 0, otel_traces: 0 }, duration_ms: 0, error: errorMessage(err) };
+      }
+    })().then((r) => {
+      lastCatchUp = r;
+      catchUpRun = null;
+      return r;
+    });
   }
 
   async function down(): Promise<StackStatus> {
@@ -478,6 +612,8 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
 
     const ch = await checkClickHouse();
     add("clickhouse", ch.ok, ch.detail, "devstation up", ch.skipped);
+    const ingest = await checkClickHouseIngest();
+    add("clickhouse_ingest", ingest.ok, ingest.detail, "devstation up (catches ClickHouse up from the archive)", ingest.skipped);
 
     const lc = await lifecycleState();
     add(
@@ -510,7 +646,7 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     add(
       "data_location",
       true,
-      `data lives in Docker named volumes ${[...Object.values(VOLUMES), ...(clickhouseOn ? [CLICKHOUSE.volume] : [])]
+      `data lives in Docker named volumes ${[...Object.values(VOLUMES), ...(clickhouseOn ? [CLICKHOUSE.volume, CLICKHOUSE.collectorQueueVolume] : [])]
         .map((v) => `${project}_${v}`)
         .join(", ")} inside the Docker VM (colima); \`colima delete\` or \`docker volume rm\` wipes it`,
       null,
@@ -519,17 +655,43 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     return { ok: checks.every((c) => c.ok || c.skipped), checks };
   }
 
-  async function collectorStats(): Promise<CollectorStats | null> {
+  /** The collector's own metrics (its ephemeral 8888 port), or null when they cannot be read. */
+  async function collectorSamples(): Promise<PromSample[] | null> {
     const addr = await compose.port(SERVICES.collector, CONTAINER.metrics);
     if (addr === null) return null;
-    let samples: PromSample[];
     try {
       const res = await fetchImpl(`http://${addr}/metrics`, { signal: AbortSignal.timeout(3_000) });
       if (!res.ok) return null;
-      samples = parsePrometheus(await res.text());
+      return parsePrometheus(await res.text());
     } catch {
       return null;
     }
+  }
+
+  /** The collector's ClickHouse exporter, from its metrics, and the last catch-up; skipped when off. */
+  async function checkClickHouseIngest(): Promise<{ ok: boolean; skipped: boolean; detail: string }> {
+    if (!clickhouseOn) return { ok: false, skipped: true, detail: "disabled (clickhouse.enabled is false in config.json)" };
+    const samples = await collectorSamples();
+    const last =
+      lastCatchUp === null
+        ? catchUpRun === null
+          ? "no catch-up since devstationd started"
+          : "catch-up from the archive running"
+        : lastCatchUp.error === null
+          ? `last catch-up ${lastCatchUp.at}: ${lastCatchUp.objects} objects from ${lastCatchUp.from ?? "the start of the archive"}`
+          : `last catch-up ${lastCatchUp.at} failed: ${lastCatchUp.error}`;
+    if (samples === null) return { ok: false, skipped: false, detail: `collector metrics not reachable; ${last}` };
+    const e = clickhouseExporterState(samples);
+    const detail =
+      `exporter clickhouse since the collector started: sent ${e.sent.logs} log records and ${e.sent.spans} spans; ` +
+      `queue ${e.queue_size} of ${e.queue_capacity} bytes; failed after retries ${e.send_failed}; refused by a full queue ${e.enqueue_failed}; ${last}`;
+    const ok = e.send_failed === 0 && e.enqueue_failed === 0 && (lastCatchUp === null || lastCatchUp.error === null);
+    return { ok, skipped: false, detail: ok ? detail : `${detail} (the archive has them: devstation up replays them into ClickHouse)` };
+  }
+
+  async function collectorStats(): Promise<CollectorStats | null> {
+    const samples = await collectorSamples();
+    if (samples === null) return null;
     const ours = samples.filter((s) => s.labels.exporter === "awss3");
     const sum = (re: RegExp): number => ours.filter((s) => re.test(s.name)).reduce((a, s) => a + s.value, 0);
     const now = deps.clock.now();
@@ -554,11 +716,54 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
   }
 
   async function sweepRetention(): Promise<{ deleted: number }> {
+    await clickhouseRetention();
     const trusted = lifecycleTrusted ?? (await lifecycleState()).trusted;
     if (trusted) return { deleted: 0 };
     const deleted = await sweep(deps.store, rules(), deps.clock.now());
     if (deleted > 0) deps.log.info("retention sweep", { deleted });
     return { deleted };
+  }
+
+  /**
+   * The daily ClickHouse half of retention (docs/plans/clickhouse.md §6): the TTL from the running
+   * `retention.agent_days`, and the event days before the cutoff dropped, so deletion does not wait for
+   * merges. Best-effort: a down ClickHouse is logged, never thrown.
+   */
+  async function clickhouseRetention(): Promise<void> {
+    const client = existingWriter(120_000);
+    if (client === null) return;
+    try {
+      const ttl = await syncTtl(client, config.retention.agent_days);
+      const dropped = await dropPartitionsBefore(client, keepFromDay(config.retention.agent_days, deps.clock.now()));
+      if (ttl.changed.length > 0 || dropped.partitions > 0) deps.log.info("clickhouse retention", { ttl, dropped });
+    } catch (err) {
+      deps.log.warn("clickhouse retention skipped", { error: errorMessage(err) });
+    }
+  }
+
+  async function applyRetention(): Promise<{ applied: boolean; read_back: boolean; error: string | null }> {
+    const r = await applyLifecycle();
+    const client = existingWriter();
+    if (client !== null) {
+      try {
+        const ttl = await syncTtl(client, config.retention.agent_days);
+        deps.log.info("clickhouse ttl", ttl);
+      } catch (err) {
+        deps.log.warn("clickhouse ttl not applied; the next devstation up applies it", { error: errorMessage(err) });
+      }
+    }
+    return r;
+  }
+
+  async function clickhouseStorage(): Promise<{ bytes: number; rows: number } | null> {
+    const client = existingWriter(5_000);
+    return client === null ? null : clickhouseSize(client);
+  }
+
+  /** The purge's ClickHouse half; null when ClickHouse is off or has no passwords yet. Throws on ClickHouse errors. */
+  async function purgeClickHouseRows(input: { keep_from: string; tool?: AgentPurgeInput["tool"] }): Promise<ChPurged | null> {
+    const client = existingWriter(120_000);
+    return client === null ? null : purgeClickHouse(client, input);
   }
 
   return {
@@ -571,6 +776,9 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     renderCompose: () => renderCompose(config, project, clickhouseSecrets()),
     collectorStats,
     sweepRetention,
-    applyRetention: applyLifecycle,
+    applyRetention,
+    clickhouseStorage,
+    purgeClickHouse: purgeClickHouseRows,
+    clickhouseCatchUp: () => catchUpRun ?? Promise.resolve(lastCatchUp),
   };
 }

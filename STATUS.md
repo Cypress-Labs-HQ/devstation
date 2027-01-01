@@ -1655,3 +1655,80 @@ and its `devstation up` would log "refusing to downgrade" and carry on (ClickHou
 restart devstationd; the location job and the first outcomes pass fill the dimension tables (already filled once
 live). To refill the raw tables at any time: `devstation clickhouse rebuild` (add `--from` for a recent window).
 Undo: `DROP DATABASE otel` as `devstation` and `devstation up` (recreates v1+v2), or flag off as in M1.
+
+## ClickHouse M3: live dual-write, gap fill, retention and purge in both stores (2027-01-01, branch `feat/clickhouse-m3`)
+
+Plan: `docs/plans/clickhouse.md` (milestone M3). Read path and MCP untouched. Sources (v0.167.0):
+[clickhouseexporter README](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.167.0/exporter/clickhouseexporter/README.md),
+[exporterhelper README](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.167.0/exporter/exporterhelper/README.md),
+[OTTL functions](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/v0.167.0/pkg/ottl/ottlfuncs/README.md),
+and the exporter source at that tag (`exporter_logs.go`, `exporter_traces.go`, `internal/clickhouse.go`).
+
+**Collector** (`collector.ts`, only with `clickhouse.enabled`; off renders byte-for-byte what main renders, pinned by
+`test/fixtures/collector-default.yaml`):
+- The OTLP receiver fans out to the unchanged archive pipelines and to `logs/clickhouse`, `traces/clickhouse`:
+  route → `filter/clickhouse_agent` (only `devstation.kind = agent`) → `transform/clickhouse_redact` (identity keys
+  off resource, scope, record and span-event attributes) → logs only `transform/clickhouse_time` → `clickhouse`.
+  Fan-out clones data for mutating processors, so the archive stays raw. No metrics pipeline to ClickHouse.
+- Exporter: `create_schema: false`, `async_insert: false`, timeout 30 s, user `otel_writer` (new: INSERT and
+  SHOW COLUMNS on the two raw tables only; password from env `CLICKHOUSE_COLLECTOR_PASSWORD`). Its own queue:
+  `file_storage/clickhouse_queue` on the volume `collector-clickhouse-queue`, `sizer: bytes`, 1 GiB,
+  `block_on_overflow: false`, retry 5 s..30 s for at most 1 h. No `depends_on`.
+- Time fix: a log with no `timeUnixNano` and an exact `event.timestamp` (`YYYY-MM-DDTHH:MM:SS.mmmZ`) gets that time
+  (OTTL `Time(…, "%Y-%m-%dT%H:%M:%S.%LZ", "UTC")` behind an `IsMatch` guard); `ch-rows.ts` does the same for the
+  rebuild. Checked on the real 0.167 collector: invalid dates, hour 24, 2-digit ms and non-strings keep the observed
+  time. Live (read-only): 42 of 1,051 Codex logs carry `event.timestamp`; Claude Code logs all carry `timeUnixNano`.
+- The compose file holds the collector's plaintext password (INSERT-only user) and is chmod 0600 when ClickHouse is
+  on; the writer and `agent_ro` stay hash-only. `clickhouse.json` gains `collector_password` (added to an M2 file,
+  the others kept).
+
+**Migration 003** (`003_live_rows.sql`, `-- apply: alter`, new header `-- replay: all`): drops and recreates the raw
+tables without `EventName` (logs) and `ScopeAttributes` (traces). Reason, from the exporter source: at start it runs
+`DESC TABLE` once and inserts those two columns only if it saw them; when ClickHouse does not answer then (reboot,
+first `up` starts the collector before ClickHouse) it omits them for its whole life, and its rows would hash
+differently from the rebuild's. Live they held little (EventName: a source location on Codex logs; span
+ScopeAttributes: empty in all 73,509 spans); the archive keeps both. After any applied migration `up` restarts the
+collector so its column check re-reads the tables.
+
+**Replays** (`ch-sync.ts`, in the daemon, background, one at a time, never blocking `up`):
+- Before migrations run, `up` writes `clickhouse-replay.json`: `replay: all` → the whole archive; `apply: rebuild`
+  → from the migration's start − 1 h (the copy window). `clickhouse rebuild` honours it (writes it, clears it
+  only when its window covers it, says so otherwise).
+- Gap fill on every `up` with ClickHouse on: from ClickHouse's newest row as read *before* the collector restarts,
+  − 1 h (empty → everything; the earlier of that and a pending marker), to now, via `rebuildFromArchive`. Dedupe
+  makes overlap free. Limitation: a hole inside an outage (queue overflow, retries expired) is not found by the
+  newest-row rule; doctor shows it and `devstation clickhouse rebuild --from` fills it.
+
+**Retention, purge, storage.** TTL `toDateTime(Timestamp) + INTERVAL agent_days DAY` set at `up` and on every
+retention change (`applyRetention`), only where `engine_full` differs. The daily sweep drops partitions before
+`keepFromDay(agent_days)`. The purge (UI and CLI) runs the ClickHouse half after the archive half, same `keep_from`:
+all tools by `DROP PARTITION ID`, one tool by `DELETE … WHERE tool = … AND Timestamp < …`; best-effort, counts (or
+the error) in the same audit entry. The storage panel shows "ClickHouse (query store, not in the bucket)" bytes
+and rows from `system.tables` (the writer cannot read `system.parts`); absent when off.
+
+**Health.** `doctor` check `clickhouse_ingest`: from the collector's 8888 metrics for `exporter="clickhouse"`:
+sent log records and spans, queue bytes of capacity, `send_failed` (after retries), `enqueue_failed` (full queue),
+and the last catch-up. Fails on any drop, with `devstation up` as the fix.
+
+**Tests.** Unit: `collector-clickhouse.test.ts` (off = fixture bytes; on: archive config unchanged property, redact
+only on ClickHouse pipelines, agent filter, no metrics, queue/retry, compose volume/env), `ch-sync.test.ts` (replay
+modes, marker, catch-up window property, TTL property, partitions, tool purge property, size), `ch-rows.test.ts`
+(time fix property, 003 columns = hash columns), `module.test.ts` (marker before migrate, rebuild-migration replay,
+newest row read before the collector restart, collector restart after migrations, TTL, sweep, purge, doctor),
+daemon purge/CLI tests, UI line. Int: `clickhouse-m3.int.test.ts` (12 tests, below); `clickhouse-m2.int.test.ts`
+now also asserts the stack collector's own ClickHouse rows equal the bare exporter's and the rebuild's.
+
+**Acceptance (throwaway stack, random ports, only its containers stopped/started):**
+- Both stores within 20 s: archive 10.2 s, ClickHouse 10.2 s (the 10 s batch flush).
+- ClickHouse stopped: the archive got the batch; on restart the exporter's queue drained in 7.1 s. Rows deleted
+  from ClickHouse came back at the next `up` (gap fill).
+- RustFS stopped: ClickHouse got the batch in 10.3 s; the archive got it after RustFS returned.
+- Dedupe: after a full rebuild over live rows, per batch rows 2 = distinct `rec_hash` 2 = `FINAL` 2, hash list
+  unchanged; M2 int: stack collector rows = bare exporter rows = rebuild rows (`SELECT *`).
+- Purge: tool purge removed 2 Codex rows and left Claude Code's; purge at 30 days dropped 2 partitions, no row older
+  than the cutoff; the TTL followed 365 → 15 days and the sweep left none older. No identity key in any row;
+  no metric table. M1's key-layout tests unchanged (`stack.int.test.ts` passes).
+
+**Deploy (owner).** See the report; in short: merge, restart devstationd, `devstation up` (applies 003 and replays
+the whole archive in the background, which also fills 05:59:59Z → now), then `devstation doctor`.
+Undo: `clickhouse.enabled=false` and `devstation up` (the collector renders as before M3).

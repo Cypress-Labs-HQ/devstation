@@ -11,8 +11,11 @@
  * change, which ALTER cannot make): create `db.t__rebuild` from the statement, copy the inserted
  * (non-MATERIALIZED) columns both tables have, `EXCHANGE TABLES`, drop the old table. `db.t` holds all
  * rows at every step, so a run stopped anywhere re-runs cleanly (the copy is simply made again).
- * Rows inserted into `db.t` between the copy and the exchange are not carried over: with a live
- * writer (M3 on), replay that window from the archive afterwards (`devstation clickhouse rebuild --from`).
+ * Rows inserted into `db.t` between the copy and the exchange are not carried over: with the live
+ * writer (M3), the caller replays that window from the archive afterwards (`replayOf`, `ch-sync.ts`).
+ *
+ * A header line `-- replay: all` (in the leading comment block) asks for the whole archive to be
+ * replayed once the migration is applied: for a change in how rows are mapped (M3's time fix).
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -105,6 +108,26 @@ export function applyModeOf(sql: string): ApplyMode {
   if (m === null) return "alter";
   if (m[1] === "alter" || m[1] === "rebuild") return m[1];
   throw new MigrationError(`unknown apply mode "${m[1] ?? ""}" (expected alter or rebuild)`);
+}
+
+/** What a migration needs replayed from the archive once applied. */
+export type ReplayMode = "none" | "window" | "all";
+
+const REPLAY = /^-- replay: (\S+)\s*$/;
+
+/**
+ * `all` for a `-- replay: all` header line (the leading comment block); else `window` for a rebuild
+ * migration (the rows written during its copy), `none` for an alter.
+ */
+export function replayOf(m: Migration): ReplayMode {
+  for (const line of m.sql.split("\n")) {
+    if (!line.startsWith("--")) break;
+    const r = REPLAY.exec(line);
+    if (r === null) continue;
+    if (r[1] === "all") return "all";
+    throw new MigrationError(`migration ${m.version} (${m.name}): unknown replay "${r[1] ?? ""}" (expected all)`);
+  }
+  return m.apply === "rebuild" ? "window" : "none";
 }
 
 /** Every `NNN_name.sql` in a directory, in version order. */

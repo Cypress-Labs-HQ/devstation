@@ -69,6 +69,15 @@ describe("screens on mock data (logic level)", () => {
     expect(figure("app:_unassigned")).toBe(await sum(mock, "app/_unassigned/"));
   });
 
+  it("the storage panel shows ClickHouse as a line of its own only when the daemon reports it (M3)", async () => {
+    const mock = await createMock({ now: NOW });
+    const o = await mock.overview();
+    expect(renderScreen({ screen: "overview", overview: o }, NOW).value).not.toContain("data-clickhouse");
+    const out = renderScreen({ screen: "overview", overview: { ...o, storage: { ...o.storage, clickhouse: { bytes: 4_096, rows: 1_234 } } } }, NOW).value;
+    expect(out).toMatch(/data-clickhouse>ClickHouse[^<]*<span class="bytes" data-figure="clickhouse" data-bytes="4096"/);
+    expect(out).toContain("1,234 rows");
+  });
+
   it("the worktree stack lists every worktree with its ports and last log time", async () => {
     const mock = await createMock({ now: NOW });
     const o = await mock.overview();

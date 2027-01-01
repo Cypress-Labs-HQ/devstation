@@ -9,7 +9,7 @@ import * as fc from "fast-check";
 import { AGENT_IDENTITY_ATTRS } from "@devstation/contracts";
 import { MIGRATIONS_DIR, loadMigrations } from "../src/ch-migrate.ts";
 import { logRequest, spanRequest } from "./otlp-arb.ts";
-import { LOG_COLUMNS, SPAN_COLUMNS, asString, clickhouseRedactProcessor, isoNanos, logLine, logRows, recHashSql, spanLine, spanRows, type LogRow, type SpanRow } from "../src/ch-rows.ts";
+import { LOG_COLUMNS, SPAN_COLUMNS, asString, clickhouseRedactProcessor, clickhouseTimeProcessor, eventTimestampNanos, isoNanos, logLine, logRows, recHashSql, spanLine, spanRows, type LogRow, type SpanRow } from "../src/ch-rows.ts";
 
 const sv = (s: string): { stringValue: string } => ({ stringValue: s });
 const kv = (key: string, value: unknown): { key: string; value: unknown } => ({ key, value });
@@ -105,9 +105,10 @@ describe("logRows", () => {
         ["cost_usd", "0.25"],
         ["event.name", "api_request"],
       ],
-      EventName: "",
     } satisfies LogRow);
-    expect(b).toMatchObject({ Timestamp: 1797879010000000000n, TraceId: "", SpanId: "", SeverityNumber: 13, Body: "", EventName: "codex.x", LogAttributes: [] });
+    // eventName is not a column (migration 003): the exporter inserts it only if its start-up check saw the column.
+    expect(b).toEqual({ ...b, Timestamp: 1797879010000000000n, TraceId: "", SpanId: "", SeverityNumber: 13, Body: "", LogAttributes: [] });
+    expect(b === undefined ? "" : logLine(b)).not.toContain("EventName");
   });
 
   it("maps hold their keys in byte order, as the exporter's rows do; the line keeps that order and a repeated key", () => {
@@ -165,7 +166,6 @@ describe("spanRows", () => {
       ResourceAttributes: [["service.name", "codex"]],
       ScopeName: "codex_otel",
       ScopeVersion: "0.179",
-      ScopeAttributes: [],
       SpanAttributes: [
         ["turn.id", "t1"],
         ["turn.id", "t1-dup"],
@@ -199,7 +199,7 @@ describe("isoNanos", () => {
 
 const IDENTITY = new Set(AGENT_IDENTITY_ATTRS);
 const logMaps = (r: LogRow): (readonly [string, string])[][] => [r.ResourceAttributes, r.ScopeAttributes, r.LogAttributes];
-const spanMaps = (r: SpanRow): (readonly [string, string])[][] => [r.ResourceAttributes, r.ScopeAttributes, r.SpanAttributes, ...r.Events.map((e) => e.Attributes)];
+const spanMaps = (r: SpanRow): (readonly [string, string])[][] => [r.ResourceAttributes, r.SpanAttributes, ...r.Events.map((e) => e.Attributes)];
 
 describe("properties", () => {
   it("the mapping is a pure function of the record: same input, same rows and lines; the input is not changed", async () => {
@@ -241,7 +241,6 @@ describe("properties", () => {
       { ...base, severityNumber: 10 },
       { ...base, body: sv("other") },
       { ...base, attributes: [kv("event.name", sv("api_request"))] },
-      { ...base, eventName: "e" },
     ];
     const lineOf = (rec: Record<string, unknown>): string => {
       const req = structuredClone(LOG_REQUEST) as { resourceLogs: { scopeLogs: { logRecords: unknown[] }[] }[] };
@@ -251,6 +250,8 @@ describe("properties", () => {
     };
     const lines = [lineOf(base), ...variants.map(lineOf)];
     expect(new Set(lines).size).toBe(lines.length);
+    // eventName is no column since migration 003: records that differ only there are one row.
+    expect(lineOf({ ...base, eventName: "e" })).toBe(lineOf(base));
   });
 
   it("no identity key reaches a redacted map", async () => {
@@ -283,10 +284,30 @@ const inserted = (stmt: string): string[] =>
 describe("migration 002 agrees with the mapping", () => {
   const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, "002_dedupe_dimensions.sql"), "utf8");
   const v2 = loadMigrations(MIGRATIONS_DIR).find((m) => m.version === 2);
-  const create = (table: string): string => v2?.statements.find((s) => s.startsWith(`CREATE TABLE IF NOT EXISTS otel.${table}`)) ?? "";
   it("is a rebuild migration", () => {
     expect(v2?.apply).toBe("rebuild");
     expect(sql.startsWith("-- apply: rebuild\n")).toBe(true);
+  });
+});
+
+describe("the raw tables as the latest migration creates them agree with the mapping", () => {
+  const latest = loadMigrations(MIGRATIONS_DIR).toReversed();
+  const create = (table: string): string => latest.flatMap((m) => m.statements).find((s) => s.startsWith(`CREATE TABLE IF NOT EXISTS otel.${table}`)) ?? "";
+
+  it("migration 003 recreates both raw tables empty and asks for the whole archive to be replayed", () => {
+    const v3 = latest.find((m) => m.version === 3);
+    expect(v3?.sql.startsWith("-- apply: alter\n-- replay: all\n")).toBe(true);
+    expect(v3?.statements.map((st) => /^(DROP TABLE IF EXISTS|CREATE TABLE IF NOT EXISTS) (\S+)/.exec(st)?.slice(1).join(" "))).toEqual([
+      "DROP TABLE IF EXISTS otel.otel_logs",
+      "CREATE TABLE IF NOT EXISTS otel.otel_logs",
+      "DROP TABLE IF EXISTS otel.otel_traces",
+      "CREATE TABLE IF NOT EXISTS otel.otel_traces",
+    ]);
+  });
+
+  it("no exporter feature column: EventName (logs) and ScopeAttributes (spans) are gone", () => {
+    expect(inserted(create("otel_logs"))).not.toContain("EventName");
+    expect(inserted(create("otel_traces"))).not.toContain("ScopeAttributes");
   });
 
   it("rec_hash hashes exactly the columns the exporter inserts", () => {
@@ -317,5 +338,56 @@ describe("clickhouseRedactProcessor", () => {
     for (const k of AGENT_IDENTITY_ATTRS) expect(new RegExp(re).test(k)).toBe(true);
     expect(new RegExp(re).test("user.emailx")).toBe(false);
     expect(new RegExp(re).test("userXemail")).toBe(false);
+  });
+});
+
+const OBSERVED = "1797567332277483000";
+const ets = (v: unknown): Record<string, unknown> => ({ observedTimeUnixNano: OBSERVED, attributes: [kv("event.timestamp", v)] });
+const one = (record: Record<string, unknown>): bigint => logRows({ resourceLogs: [{ resource: {}, scopeLogs: [{ logRecords: [record] }] }] })[0]?.Timestamp ?? -1n;
+
+describe("the log time fix (M3, clickhouseTimeProcessor)", () => {
+
+  it("a log without timeUnixNano takes its event.timestamp (to the millisecond), as the read path does", () => {
+    expect(one(ets(sv("2026-12-18T04:15:32.277Z")))).toBe(1797567332277000000n);
+  });
+
+  it("keeps the observed time when event.timestamp is missing, not a string, or not a real ISO millisecond time", () => {
+    expect(one({ observedTimeUnixNano: OBSERVED })).toBe(BigInt(OBSERVED));
+    // Each refused by the pattern or by Go's time parser (checked against collector-contrib 0.167.0).
+    for (const v of [{ intValue: "5" }, sv("2026-12-18T04:15:32.27Z"), sv("2026-02-31T00:00:00.000Z"), sv("2026-12-18T24:00:00.000Z"), sv("2026-12-18T23:59:60.000Z"), sv("1999-12-31T23:59:59.999Z"), sv("2026-12-18 04:15:32.277Z")]) {
+      expect(one(ets(v))).toBe(BigInt(OBSERVED));
+    }
+  });
+
+  it("never overrides a record's own time", () => {
+    expect(one({ timeUnixNano: "1797567332000000001", ...ets(sv("2026-12-18T04:15:32.277Z")) })).toBe(1797567332000000001n);
+  });
+
+  it("the first event.timestamp counts (pcommon Map.Get)", () => {
+    expect(one({ observedTimeUnixNano: OBSERVED, attributes: [kv("event.timestamp", sv("2026-12-18T04:15:32.277Z")), kv("event.timestamp", sv("2026-12-19T00:00:00.000Z"))] })).toBe(1797567332277000000n);
+  });
+
+  it("property: every millisecond of 2000-2099 round-trips; any other string is refused", async () => {
+    await fc.assert(
+      fc.property(fc.integer({ min: Date.parse("2000-01-01T00:00:00.000Z"), max: Date.parse("2099-12-31T23:59:59.999Z") }), (ms) => {
+        expect(eventTimestampNanos(new Date(ms).toISOString())).toBe(BigInt(ms) * 1_000_000n);
+      }),
+    );
+    await fc.assert(
+      fc.property(fc.string(), (s) => {
+        const n = eventTimestampNanos(s);
+        if (n !== null) expect(new Date(Number(n / 1_000_000n)).toISOString()).toBe(s);
+      }),
+    );
+  });
+
+  it("the OTTL statement: only for a record without time, with the same pattern", () => {
+    const p = clickhouseTimeProcessor() as { log_statements: { context: string; statements: string[] }[] };
+    expect(p.log_statements).toHaveLength(1);
+    const [stmt = ""] = p.log_statements[0]?.statements ?? [];
+    expect(stmt).toMatch(/^set\(log\.time, Time\(log\.attributes\["event\.timestamp"\], "%Y-%m-%dT%H:%M:%S\.%LZ", "UTC"\)\) where log\.time_unix_nano == 0 and IsMatch\(/);
+    const pattern = /IsMatch\(log\.attributes\["event\.timestamp"\], "(.*)"\)$/.exec(stmt)?.[1]?.replace(/\\\\/g, "\\") ?? "";
+    expect(new RegExp(pattern).test("2026-12-18T04:15:32.277Z")).toBe(true);
+    expect(new RegExp(pattern).test("2026-12-18T04:15:32.27Z")).toBe(false);
   });
 });

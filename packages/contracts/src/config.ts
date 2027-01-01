@@ -211,4 +211,9 @@ export const STATE_FILES = {
   clickhouseSecrets: "clickhouse.json",
   /** Progress of an interrupted `devstation clickhouse rebuild`, for its resume; removed when a run finishes. */
   clickhouseRebuild: "clickhouse-rebuild.json",
+  /**
+   * A replay from the archive that ClickHouse still needs (M3): written before a migration that loses
+   * live rows (a rebuild's copy) or changes how rows are mapped, removed when a catch-up covered it.
+   */
+  clickhouseReplay: "clickhouse-replay.json",
 } as const;

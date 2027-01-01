@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
-import { STATE_FILES, prOutcomeKey, type Logger } from "@devstation/contracts";
+import { ROUTES, STATE_FILES, prOutcomeKey, type Logger } from "@devstation/contracts";
 import { MIGRATIONS_DIR, loadMigrations, type ChClient } from "@devstation/ingest";
 import { MemoryStore } from "@devstation/store";
 import { ClickHouseDims, LOCATE_LIMIT } from "../src/clickhouse.ts";
@@ -47,6 +47,7 @@ class RecordingCh implements ChClient {
     if (sql.includes("schema_migrations")) return Promise.resolve(SHIPPED.filter((m) => m.version <= this.version).map((m) => ({ version: m.version, name: m.name, checksum: m.checksum })));
     if (sql.includes("FROM otel.otel_logs WHERE session_id")) return Promise.resolve(this.candidates);
     if (sql.startsWith("SELECT count() AS n")) return Promise.resolve([{ n: "2" }]);
+    if (sql.startsWith("SELECT _partition_id AS id")) return Promise.resolve(sql.includes("otel_logs") ? [{ id: "20261101", n: "3" }] : []);
     return Promise.reject(new Error(`unexpected query ${sql.slice(0, 60)}`));
   }
   insert(): Promise<void> {
@@ -223,5 +224,66 @@ describe("devstation clickhouse rebuild", () => {
     const io = cliIo(dir, new FailingCh(), await archive());
     expect(await runCli(["clickhouse", "rebuild"], io)).toBe(1);
     expect(io.errs.join("\n")).toContain("clickhouse rebuild stopped (run it again to resume)");
+  });
+});
+
+describe("devstation clickhouse rebuild and the replay a migration needs (M3)", () => {
+  it("writes the replay marker before the migrations; a windowed run leaves it (and says so), a full run clears it", async () => {
+    const ch = new RecordingCh();
+    ch.version = 2;
+    const dir = stateWith(true);
+    const marker = path.join(dir, STATE_FILES.clickhouseReplay);
+    const io = cliIo(dir, ch, await archive());
+    expect(await runCli(["clickhouse", "rebuild", "--dry-run", "--json"], io)).toBe(0);
+    expect(JSON.parse(io.outs.join(""))).toMatchObject({ schema: { pending: [3], replay: { from: null, reason: "migration 3 (live_rows)" } } });
+    expect(fs.existsSync(marker)).toBe(false);
+
+    const windowed = cliIo(dir, ch, await archive());
+    expect(await runCli(["clickhouse", "rebuild", "--from", "2026-12-21", "--json"], windowed)).toBe(0);
+    expect(ch.executed).toContain("DROP TABLE IF EXISTS otel.otel_logs SYNC");
+    expect(JSON.parse(fs.readFileSync(marker, "utf8"))).toEqual({ from: null, reason: "migration 3 (live_rows)" });
+    expect(windowed.errs.join("\n")).toContain("ClickHouse still needs a replay from the start of the archive");
+
+    ch.version = SHIPPED.length;
+    const full = cliIo(dir, ch, await archive());
+    expect(await runCli(["clickhouse", "rebuild", "--json"], full)).toBe(0);
+    expect(fs.existsSync(marker)).toBe(false);
+  });
+});
+
+describe("devstation telemetry purge with ClickHouse on (M3)", () => {
+  it("purges the same days from ClickHouse, prints and audits both stores", async () => {
+    const ch = new RecordingCh();
+    const dir = stateWith(true);
+    const calls: string[] = [];
+    const io = {
+      ...cliIo(dir, ch, await archive()),
+      fetch: (input: string | URL | Request) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        calls.push(new URL(url).pathname);
+        return Promise.resolve(new Response(JSON.stringify(url.endsWith(ROUTES.indexRebuild.path) ? { sessions_written: 0 } : { ok: true })));
+      },
+    };
+    expect(await runCli(["telemetry", "purge", "--older-than", "30", "--yes", "--json"], io)).toBe(0);
+    const out = JSON.parse(io.outs.join("")) as Record<string, unknown>;
+    expect(out).toMatchObject({ dry_run: false, clickhouse: { partitions: 1, rows: 3 } });
+    expect(ch.executed).toContain("ALTER TABLE otel.otel_logs DROP PARTITION ID '20261101'");
+    expect(ch.queries.some((q) => q.includes("toDate(Timestamp) < toDate('2026-12-02')"))).toBe(true);
+    const [entry] = fs.readFileSync(path.join(dir, STATE_FILES.auditLog), "utf8").trim().split("\n").map((l) => JSON.parse(l) as { action: string; detail: Record<string, unknown> });
+    expect(entry).toMatchObject({ action: "agentPurge", detail: { keep_from: "2026-12-02", clickhouse: { partitions: 1, rows: 3 } } });
+    expect(calls).toContain(ROUTES.indexRebuild.path);
+  });
+
+  it("a ClickHouse that does not answer: the archive purge stands, the error is printed and audited", async () => {
+    const ch = new RecordingCh();
+    ch.down = true;
+    const dir = stateWith(true);
+    const io = {
+      ...cliIo(dir, ch, await archive()),
+      fetch: () => Promise.resolve(new Response(JSON.stringify({ ok: true }))),
+    };
+    expect(await runCli(["telemetry", "purge", "--older-than", "30", "--yes", "--json"], io)).toBe(0);
+    expect(JSON.parse(io.outs.join(""))).toMatchObject({ clickhouse: { error: "fetch failed" } });
+    expect(io.errs.join("\n")).toContain("ClickHouse not purged");
   });
 });
