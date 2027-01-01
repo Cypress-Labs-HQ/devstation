@@ -71,6 +71,7 @@ export const USAGE = `usage: devstation <command> [--json]
   reap [--dry-run] | db reset <id> [--from-scratch]
   agents setup [--dry-run] | shell-init [zsh|bash]
   index rebuild | open [ui-path] | e2e [--replay]
+  outcomes backfill [--dry-run]
   telemetry purge --older-than <days> [--tool claude-code|codex] [--dry-run | --yes]`;
 
 /** Finds the repo name from the nearest devstation.json above `dir`. */
@@ -199,6 +200,9 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       case cmd === "index rebuild":
         print(await call("indexRebuild"));
         return EXIT.ok;
+      case cmd === "outcomes backfill":
+        print(await call("outcomesBackfill", {}, { dry_run: flags["dry-run"] === true }));
+        return EXIT.ok;
       case cmd === "telemetry purge": {
         const parsed = AgentPurgeInputSchema.safeParse({
           older_than_days: typeof flags["older-than"] === "string" ? Number(flags["older-than"]) : Number.NaN,
@@ -264,7 +268,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       }
       case cmd === "agents setup": {
         const home = io.env.HOME ?? os.homedir();
-        const r = await agentsSetup({ home, dryRun: flags["dry-run"] === true, config });
+        const r = await agentsSetup({ home, stateDir: stateDir(io.env), dryRun: flags["dry-run"] === true, config });
         print({
           dry_run: r.dryRun,
           changes: r.changes.map((c) => ({ file: c.file, action: c.action, backup: c.backup, removed: c.removed, ...(r.dryRun ? { content: c.content } : {}) })),

@@ -56,7 +56,8 @@
     "health_seconds": 30,
     "storage_accounting_minutes": 5,
     "reconcile_minutes": 5,
-    "template_check_minutes": 5
+    "template_check_minutes": 5,
+    "outcomes_minutes": 15
   },
   "worktree_ports": {
     "start": 41000,
@@ -76,7 +77,8 @@
     "max_search_window_days": 7
   },
   "agents": {
-    "log_user_prompts": true
+    "log_user_prompts": true,
+    "link_outcomes": true
   },
   "notifications": {
     "enabled": false

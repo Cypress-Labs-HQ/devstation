@@ -23,7 +23,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
-import { defaultConfig, type DevstationConfig } from "@devstation/contracts";
+import { LINK_FILES, defaultConfig, type DevstationConfig } from "@devstation/contracts";
+import { LINK_HOOK_FILE } from "@devstation/contracts/link-hook";
 
 export const MCP_SERVER_NAME = "devstation";
 
@@ -125,12 +126,82 @@ function jsonMerge(before: Obj, after: Obj, removed: string[] = []): Merge {
   return { content: `${JSON.stringify(after, null, 2)}\n`, changed: !isDeepStrictEqual(before, after), removed };
 }
 
-export function mergeClaudeSettings(text: string | null, config: DevstationConfig): Merge {
+// ---------------------------------------------------------------- link hook (STATUS.md "Outcomes")
+
+/**
+ * The link hook as registered (code.claude.com/docs/en/hooks: `hooks.PostToolUse[]` groups of
+ * `{ matcher, hooks: [{ type: "command", command, timeout }] }`, timeout in seconds). Synchronous, not
+ * `async: true`: the docs say a `claude -p` run kills async hooks still running at teardown, and the hook
+ * takes milliseconds.
+ */
+export interface LinkHook {
+  command: string;
+}
+
+export const LINK_HOOK_TIMEOUT_SECONDS = 10;
+/** How `removed` names setup's own PostToolUse entry when it takes it out. */
+export const LINK_HOOK_REMOVED = "hooks.PostToolUse: link-hook";
+
+/** The hook command: this Node binary (absolute, so a shell without nvm on PATH still finds it) on the installed copy. */
+export function linkHookCommand(stateDir: string, nodePath: string): LinkHook {
+  return { command: `"${nodePath}" "${path.join(stateDir, LINK_FILES.hook)}"` };
+}
+
+/** True for a handler command that runs an installed link hook (any state dir). */
+function isLinkHookCommand(cmd: unknown): boolean {
+  return typeof cmd === "string" && /[/\\]hooks[/\\]link-hook\.mjs"?\s*$/.test(cmd);
+}
+
+function linkHookGroup(hook: LinkHook): Obj {
+  return { matcher: "Bash", hooks: [{ type: "command", command: hook.command, timeout: LINK_HOOK_TIMEOUT_SECONDS }] };
+}
+
+/**
+ * `hooks` with every link-hook handler taken out of PostToolUse (a group left empty by that goes too)
+ * and, when `hook` is given, setup's own group appended. Every other hook, group and event is kept as is.
+ */
+function withLinkHook(hooks: unknown, hook: LinkHook | null): { hooks: Obj; removedOurs: boolean } {
+  const all: Obj = isObj(hooks) ? { ...hooks } : {};
+  const groups = Array.isArray(all.PostToolUse) ? (all.PostToolUse as unknown[]) : [];
+  let removedOurs = false;
+  const kept: unknown[] = [];
+  for (const g of groups) {
+    if (!isObj(g) || !Array.isArray(g.hooks)) {
+      kept.push(g);
+      continue;
+    }
+    const handlers = (g.hooks as unknown[]).filter((h) => !(isObj(h) && isLinkHookCommand(h.command)));
+    if (handlers.length === g.hooks.length) kept.push(g);
+    else {
+      removedOurs = true;
+      if (handlers.length > 0) kept.push({ ...g, hooks: handlers });
+    }
+  }
+  if (hook !== null) kept.push(linkHookGroup(hook));
+  if (kept.length > 0) all.PostToolUse = kept;
+  else delete all.PostToolUse;
+  return { hooks: all, removedOurs };
+}
+
+/**
+ * `hook` null: leave hooks alone (callers without a state dir). Given: with `agents.link_outcomes` the
+ * entry is present exactly once; without it setup's own entry is removed (`removed` says so).
+ */
+export function mergeClaudeSettings(text: string | null, config: DevstationConfig, hook: LinkHook | null = null): Merge {
   const before = parseJsonObject(text, "Claude Code settings");
   const oldEnv = isObj(before.env) ? before.env : {};
   const removed = claudeRemovedEnv(config).filter((k) => k in oldEnv);
   const env = Object.fromEntries(Object.entries(oldEnv).filter(([k]) => !removed.includes(k)));
-  return jsonMerge(before, { ...before, env: { ...env, ...claudeEnv(config) } }, removed);
+  const after: Obj = { ...before, env: { ...env, ...claudeEnv(config) } };
+  if (hook !== null) {
+    const on = config.agents.link_outcomes;
+    const h = withLinkHook(before.hooks, on ? hook : null);
+    // An emptied `hooks` goes when setup emptied it (or there was none); a user's own `{}` stays.
+    if (Object.keys(h.hooks).length > 0) after.hooks = h.hooks;
+    else if (!isObj(before.hooks) || h.removedOurs) delete after.hooks;
+    if (!on && h.removedOurs) removed.push(LINK_HOOK_REMOVED);
+  }
+  return jsonMerge(before, after, removed);
 }
 
 export function mergeClaudeJson(text: string | null, config: DevstationConfig): Merge {
@@ -185,6 +256,13 @@ export interface AgentsSetupOptions {
   dryRun: boolean;
   config?: DevstationConfig;
   now?: () => Date;
+  /**
+   * The Devstation state dir. Given: the link hook is copied to `<stateDir>/hooks/link-hook.mjs` and
+   * registered (or, with `agents.link_outcomes` off, unregistered). Omitted: hooks are left alone.
+   */
+  stateDir?: string;
+  /** Node binary the hook command runs (default: the one running setup). */
+  nodePath?: string;
 }
 
 export interface AgentsSetupResult {
@@ -206,14 +284,19 @@ function writeAtomic(file: string, content: string): void {
 export async function agentsSetup(opts: AgentsSetupOptions): Promise<AgentsSetupResult> {
   const config = opts.config ?? defaultConfig();
   const stamp = (opts.now?.() ?? new Date()).toISOString().replace(/[:.]/g, "-");
+  const hook = opts.stateDir === undefined ? null : linkHookCommand(opts.stateDir, opts.nodePath ?? process.execPath);
   const plan: [string, (t: string | null, c: DevstationConfig) => Merge][] = [
-    [AGENT_FILES.claudeSettings, mergeClaudeSettings],
-    [AGENT_FILES.claudeState, mergeClaudeJson],
-    [AGENT_FILES.codexConfig, mergeCodexConfig],
+    [path.join(opts.home, AGENT_FILES.claudeSettings), (t, c) => mergeClaudeSettings(t, c, hook)],
+    [path.join(opts.home, AGENT_FILES.claudeState), mergeClaudeJson],
+    [path.join(opts.home, AGENT_FILES.codexConfig), mergeCodexConfig],
   ];
-  // Plan everything first so a parse error in one file leaves all three untouched.
-  const planned = plan.map(([rel, merge]) => {
-    const file = path.join(opts.home, rel);
+  // The hook copy, while the hook is on (turning it off leaves the file; nothing runs it then).
+  if (opts.stateDir !== undefined && config.agents.link_outcomes) {
+    const source = fs.readFileSync(LINK_HOOK_FILE, "utf8");
+    plan.push([path.join(opts.stateDir, LINK_FILES.hook), (t) => ({ content: source, changed: t !== source, removed: [] })]);
+  }
+  // Plan everything first so a parse error in one file leaves all of them untouched.
+  const planned = plan.map(([file, merge]) => {
     const text = readOrNull(file);
     return { file, text, merge: merge(text, config) };
   });
@@ -248,7 +331,25 @@ function safe<T>(f: () => T): T | null {
   }
 }
 
-export function checkClaude(home: string, config: DevstationConfig): SettingsCheck {
+/** Problems with the link hook: settings entry and installed copy (empty when it is set up as configured). */
+function linkHookProblems(settings: Obj | null, config: DevstationConfig, stateDir: string): string[] {
+  const groups = isObj(settings?.hooks) && Array.isArray(settings.hooks.PostToolUse) ? (settings.hooks.PostToolUse as unknown[]) : [];
+  const commands = groups.flatMap((g) => (isObj(g) && Array.isArray(g.hooks) ? (g.hooks as unknown[]) : [])).flatMap((h) => (isObj(h) && isLinkHookCommand(h.command) ? [h.command] : []));
+  const file = path.join(stateDir, LINK_FILES.hook);
+  if (!config.agents.link_outcomes) return commands.length > 0 ? ["link hook registered although agents.link_outcomes is off"] : [];
+  const problems: string[] = [];
+  const mine = commands.filter((c) => typeof c === "string" && c.endsWith(`"${file}"`));
+  if (mine.length !== 1) problems.push(`link hook not registered under hooks.PostToolUse (matcher Bash) for ${file}`);
+  const node = /^"([^"]+)"/.exec(typeof mine[0] === "string" ? mine[0] : "")?.[1];
+  if (node !== undefined && !fs.existsSync(node)) problems.push(`link hook runs ${node}, which no longer exists`);
+  const copy = readOrNull(file);
+  if (copy === null) problems.push(`link hook copy ${file} missing`);
+  else if (copy !== fs.readFileSync(LINK_HOOK_FILE, "utf8")) problems.push(`link hook copy ${file} differs from this version`);
+  return problems;
+}
+
+/** `stateDir` given: the link hook is checked too (as `agents setup` with that state dir writes it). */
+export function checkClaude(home: string, config: DevstationConfig, stateDir?: string): SettingsCheck {
   const settings = safe(() => parseJsonObject(readOrNull(path.join(home, AGENT_FILES.claudeSettings)), "settings"));
   const state = safe(() => parseJsonObject(readOrNull(path.join(home, AGENT_FILES.claudeState)), "state"));
   const env = isObj(settings?.env) ? settings.env : {};
@@ -262,9 +363,11 @@ export function checkClaude(home: string, config: DevstationConfig): SettingsChe
     ...(missing.length > 0 ? [`env missing or different: ${missing.join(", ")}`] : []),
     ...(conflicting.length > 0 ? [`env has conflicting keys: ${conflicting.join(", ")}`] : []),
     ...(mcpOk ? [] : [`MCP server "${MCP_SERVER_NAME}" not registered in ~/.claude.json`]),
+    ...(stateDir === undefined ? [] : linkHookProblems(settings, config, stateDir)),
   ];
+  const hookNote = stateDir !== undefined && config.agents.link_outcomes ? ", link hook installed" : "";
   return problems.length === 0
-    ? { ok: true, detail: `telemetry env and MCP server present (${AGENT_FILES.claudeSettings}, ${AGENT_FILES.claudeState})` }
+    ? { ok: true, detail: `telemetry env and MCP server present${hookNote} (${AGENT_FILES.claudeSettings}, ${AGENT_FILES.claudeState})` }
     : { ok: false, detail: problems.join("; ") };
 }
 

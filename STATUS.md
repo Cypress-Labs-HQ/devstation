@@ -988,3 +988,135 @@ stored index object changed). Nothing was run against the real HOME or the live 
   dry run wrote nothing, setup wrote the keys above, a rerun was unchanged, toggle off removed / flipped them.
 - Not verified: prompt text in live data (no live data was read), and Codex 0.179+ prompt-to-turn matching on real
   records (synthetic records only).
+
+## Outcomes: sessions linked to the commits and PRs they made (2026-12-31, branch `feat/outcomes`)
+
+- **What changed.**
+  - *Link hook* (`contracts/src/link-hook.mjs`, one dependency-free ES module, type-checked through JSDoc): a Claude
+    Code `PostToolUse` hook on `Bash`. It acts only on commands that run `git commit`, `git push` or `gh pr create`,
+    also through `git -C <dir>`, `cd <dir> &&`, `VAR=path; cd $VAR`, `bash -c '…'` and `env`/`timeout` wrappers.
+    Heredocs, quotes, `$(…)` and comments are tokenized, so `grep "git push" notes.md` and `git status` do not match.
+    For each directory it reads `git rev-parse --show-toplevel HEAD --abbrev-ref HEAD` and `git remote get-url`,
+    takes the PR URL from the last `github.com/…/pull/N` in the `gh pr create` output, and appends one JSON line to
+    `<state dir>/links/claude.jsonl` (`LinkEventSchema`: time, session, agent_id/agent_type, dir, repo root,
+    `owner/name`, branch, HEAD SHA, PR number/url, `method: "hook"`). It uses no network, always exits 0, and logs
+    errors to `links/hook-errors.log` (capped at 1 MB). `git commit --dry-run`, `git push --delete` and
+    `git push -n` are skipped.
+  - *Setup* (`devstation agents setup`): copies the hook to `<state dir>/hooks/link-hook.mjs`. It registers
+    `{"matcher":"Bash","hooks":[{"type":"command","command":"\"<node>\" \"<state>/hooks/link-hook.mjs\"","timeout":10}]}`
+    under `hooks.PostToolUse`, keeping every other hook (a handler of its own is replaced, not duplicated). Both
+    changes are shown as file changes with backups and `--dry-run`. New toggle `agents.link_outcomes` (default true);
+    turning it off removes only its own handler. Doctor (`claude_code_settings`) reports: not registered,
+    registered while off, node binary gone, copy missing, copy differs from this build.
+  - *Codex has no hook.* Codex has no documented per-tool hook to register, so it is covered only by the backfill.
+  - *Backfill* (`POST /api/outcomes/backfill`, `devstation outcomes backfill [--dry-run]`): reads every stored
+    agent log object.
+    - Claude: `claude_code.tool_result` Bash records use `tool_input.command` (not truncated).
+    - Codex: `codex.tool_result` `exec_command`/`shell` records use `arguments.cmd`/`command`, the `workdir` and the
+      output, so Codex PR URLs are found too.
+    - Only successful calls that pass the same parser are used. The folder of each call comes from the transcript
+      on disk: the `cwd` of the JSONL line holding that `toolu_…` id (subagent transcripts included), else the
+      session's first `cwd`. For Codex it is `session_meta.cwd`. `cd`/`git -C`/variables then resolve relative to
+      that folder.
+    - A folder that is gone resolves through the worktree registry: repo from the entry's `repo_root` remote,
+      branch from the entry.
+    - Events (`method: "backfill"`, no SHA) replace `links/backfill.jsonl`, so a rerun is idempotent. Coverage comes
+      back as counts: scanned, matched, resolved, with PR URL, linked to a PR after the check, plus gaps:
+      `no_directory`, `directory_gone`, `not_a_checkout`, `no_github_remote`, `no_branch`.
+  - *Outcome checker* (daemon job `outcomes`, every `jobs.outcomes_minutes` = 15, also at start): reads the link
+    files and drops a backfill event that duplicates a hook event (same tool/session/repo/branch within 2 min).
+    - It writes `index/outcomes/session/<tool>/<session>.json` (`SessionLinksSchema`) when links change.
+    - It finds PRs for links without one: `gh pr list --repo R --head B --state all --limit 30 --json
+      number,url,state,createdAt,closedAt,mergedAt,headRefName`, once per repo/branch per pass. This runs for new
+      links, and again hourly for links younger than 14 days. It picks the earliest PR not closed before the link.
+    - Per PR it runs `gh pr view N --repo R --json
+      number,title,url,state,createdAt,mergedAt,closedAt,additions,deletions,headRefName,commits` and `gh run list
+      --repo R --branch <head> --limit 100 --json databaseId,status,conclusion,createdAt,headSha,event,workflowName`.
+      - CI counts runs on the PR's commits, or runs created from 5 min before it opened until it closed.
+      - `failures` counts `failure`/`timed_out`/`startup_failure`.
+      - `first_run_passed` means every run on the earliest such SHA is success/skipped/neutral; it is null while a
+        run is pending.
+      - `fix_rounds` counts commits dated after the PR opened.
+    - Results go to `index/outcomes/pr/<owner>/<repo>/<n>.json` (`PrOutcomeSchema`; commit authors and emails are
+      never stored). A merged or closed PR with no pending run is marked final after that refresh and is not asked
+      for again unless a newer link points at it.
+    - If gh is missing or unauthenticated, it logs once and stops asking for that pass. Other gh errors are counted
+      (`gh_errors`) and logged once each. Nothing is sent anywhere but gh's own GitHub calls. The gh runner is
+      injected, and tests use a fake.
+  - *`agent_outcomes`* (MCP tool, sixth, read-only; `POST /api/telemetry/outcomes`).
+    - Input: `from`/`to` (default last 7 days), `tool`, `repo` (`owner/name` or `name`, case-insensitive, one or a
+      list), `state`, `limit` (≤ 200, default 50) and `cursor`.
+    - Rows: PRs linked from a session whose link, opening, merge or close falls in the window, newest PR first. Each
+      row has repo, number, title, url, state (`open|closed|merged|unknown` — `unknown` until the checker reached
+      GitHub), created/merged/closed_at, hours_open, sessions, cost_usd (the PR's whole life), requests, turns,
+      ci_runs, ci_failures, first_run_passed, fix_rounds, additions, deletions and checked_at.
+    - `totals`: prs, merged, closed_unmerged, open, unknown, cost_usd, cost_per_merged_pr_usd, ci_first_pass_rate,
+      ci_runs and ci_failures.
+    - `window`: cost of turns that started in the window, split into `pr_cost_usd`, `no_pr_cost_usd` (a branch link
+      with no PR) and `unshipped_cost_usd`, plus sessions and linked_sessions.
+    - Pages stay under the response cap. `redact.ts` is unchanged; outcome objects hold no identity.
+- **Attribution rule** (`read-path/src/attribution.ts`, pure). A turn (Claude `prompt.id`; Codex turn span, as the
+  turns view) goes to the target of the first link event at or after the turn's start; the target is the PR, else
+  `repo@branch`. Turns after a session's last link are unshipped. Subagent cost rides with its turn (it carries the
+  parent `prompt.id`).
+  - fast-check properties: attributed + unshipped = total; no links ⇒ all unshipped; link order does not matter;
+    moving a link later never reduces its PR's cost *while it stays before the next link event*.
+  - Moving a link past the next link can move cost away. A counterexample test shows this, so the unbounded
+    property is false.
+  - Limits: no main/subagent split per PR (index v4 turn stats do not split cost by query source; that needs a
+    format bump). Parallel subagents shipping different PRs in one parent turn: the whole turn goes to the first
+    link.
+- **Docs read 2026-12-31**, https://code.claude.com/docs/en/hooks:
+  - Common input fields: `session_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`. Inside a
+    subagent there are also `agent_id` ("Unique identifier for the subagent") and `agent_type`.
+  - PostToolUse adds `tool_name`, `tool_input`, `tool_response`, `tool_use_id` (optional `duration_ms`). The Bash
+    response has `stdout`, `stderr`, `interrupted` and `isImage`.
+  - PostToolUse "Runs immediately after a tool completes successfully" (failures go to `PostToolUseFailure`). Exit
+    codes do not block it, because the tool already ran.
+  - Config shape: `hooks.PostToolUse[{matcher, hooks:[{type:"command", command, timeout, async}]}]`. The default
+    timeout is 600 s. `async` hooks are killed at `-p` teardown, so this one is synchronous with a 10 s timeout.
+- **Index format:** no bump (stays 4). Outcome objects live under their own prefix `index/outcomes/` with their own
+  `schema_version` 1. They derive from the local link files plus gh, not from raw telemetry. `rebuildIndex` deletes
+  only the agent/spend/session prefixes, so they survive a rebuild and **no rebuild is needed**. New JSON Schemas:
+  `link-event`, `session-links`, `pr-outcome`.
+- **Measured** (20 spawns each, `node` 24.4.1, this laptop, scratch repo):
+
+  | Case | Median |
+  | --- | --- |
+  | no-match `git status` | 24.8 ms |
+  | no-match `ls -la` | 24.7 ms |
+  | match `git commit` | 56.8 ms |
+  | match `gh pr create` | 57.9 ms |
+  | baseline `node -e 0` | 20.4 ms |
+
+  The no-match path is about 4 ms over bare Node start. The test suite asserts a median under 250 ms, which leaves
+  headroom for CI.
+- **Owner actions:**
+  1. Re-run `devstation agents setup` (check it first with `--dry-run`).
+  2. Restart the daemon, which starts the `outcomes` job.
+  3. Run `devstation outcomes backfill` once (with `--dry-run` first for the coverage counts). It needs a logged-in
+     `gh`.
+  4. Restart Claude Code sessions, which read hooks at start.
+- **Verified:**
+  - `contracts/test/link-hook.test.ts`: parser cases (the required ones plus wrappers, `bash -c`, `--delete`,
+    refspecs) and a property. Against a real temp git repo and worktree it checks the CLI over a real chunked stdin
+    pipe from an installed copy, that bad JSON is logged and exits 0, that an unwritable links dir exits 0, and the
+    latency.
+  - `read-path/test/attribution.test.ts`: the properties above.
+  - `read-path/test/outcome-checker.test.ts`, with a fake gh: merged final, open refresh, pending CI not final, gh
+    missing logged once, one PR failing, dedupe, the pickPr property, CI counting.
+  - `read-path/test/outcome-backfill.test.ts`: real git; a gone worktree through the registry; a Codex PR URL; the
+    module's dry run writes nothing, and a real run links and checks.
+  - `read-path/test/outcomes.test.ts`: rows, totals and window split; filters; unknown state; paging under the cap;
+    fast-check that the window split adds up.
+  - Also: `ingest/test/agents.test.ts` (setup and doctor, existing hooks kept, off removes, property), the daemon CLI
+    tests, and `agent_outcomes` in the MCP tool listing and calls.
+  - A temp-HOME CLI run (`HOME`/`DEVSTATION_HOME` in a scratch dir) with an existing `PreToolUse` and `PostToolUse`
+    Edit hook: setup kept both and added the Bash group, the copy is byte-identical, a rerun was unchanged, and
+    `link_outcomes: false` removed only its handler.
+  - gh output shapes were read from a real `gh pr view` / `gh run list` (read-only); fixtures are synthetic.
+- **Not verified:**
+  - The hook inside a live Claude Code session: setup was not run against the real HOME.
+  - The backfill and checker on live data or the live store, and against real GitHub (fake gh only).
+  - Codex hooks: the Codex 0.178 fixture shows `codex.hooks.*` spans, so a Codex hook engine may exist, but it is
+    not documented where setup could register it.

@@ -26,7 +26,7 @@ import {
   type WorktreeActivity,
   type WorktreeDetail,
 } from "@devstation/contracts";
-import { createIngestModule, isPortFree, type IngestOptions } from "@devstation/ingest";
+import { createIngestModule, execFileRunner, isPortFree, type IngestOptions } from "@devstation/ingest";
 import { createReadPathModule, homeLocator, type ReadPathOptions } from "@devstation/read-path";
 import { S3Store } from "@devstation/store";
 import { createWorktreesModule, type WorktreesAdapters } from "@devstation/worktrees";
@@ -69,7 +69,12 @@ export interface ModuleOptions {
  * logs under the user's home unless `opts.readPath.locator` says otherwise (tests: a temp home or null).
  */
 export function realModules(deps: ModuleDeps, opts: ModuleOptions = {}): Modules {
-  const readPath: ReadPathOptions = { ...opts.readPath, locator: opts.readPath?.locator === undefined ? homeLocator(os.homedir(), deps.stateDir) : opts.readPath.locator };
+  const readPath: ReadPathOptions = {
+    ...opts.readPath,
+    locator: opts.readPath?.locator === undefined ? homeLocator(os.homedir(), deps.stateDir) : opts.readPath.locator,
+    // The outcome checker asks GitHub through the owner's gh; the backfill reads the agents' logs under home.
+    outcomes: { run: execFileRunner, home: os.homedir(), ...opts.readPath?.outcomes },
+  };
   return {
     ingest: createIngestModule(deps, opts.ingest),
     worktrees: createWorktreesModule(deps, opts.worktrees),
@@ -289,6 +294,7 @@ export function registerJobs(s: Scheduler, m: Modules, c: DevstationConfig, stat
   s.add("storage-accounting-full", min(24 * 60), () => m.readPath.accountStorage({ full: true }));
   s.add("worktree-reconcile", min(c.jobs.reconcile_minutes), () => m.worktrees.reconcile());
   s.add("template-check", min(c.jobs.template_check_minutes), () => m.worktrees.templateCheck());
+  s.add("outcomes", min(c.jobs.outcomes_minutes), () => m.readPath.checkOutcomes(), { runAtStart: true });
   s.add("reaper", min(c.reaper.interval_minutes), () => (station ? station.reap(false) : m.worktrees.reap({ dryRun: false })));
   s.add("retention-sweep", min(24 * 60), () => m.ingest.sweepRetention());
   if (station) s.add("overview-watch", sec(c.jobs.health_seconds), () => station.watch());

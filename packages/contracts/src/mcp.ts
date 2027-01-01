@@ -1,6 +1,6 @@
 /**
- * MCP tool schemas (DESIGN.md "MCP server"). Five read-only tools (DESIGN.md lists four;
- * `agent_insights` was added 2026-12-21, see STATUS.md). The daemon serves them
+ * MCP tool schemas (DESIGN.md "MCP server"). Six read-only tools (DESIGN.md lists four;
+ * `agent_insights` was added 2026-12-21 and `agent_outcomes` 2026-12-31, see STATUS.md). The daemon serves them
  * over streamable HTTP at `/mcp`; the read-path package also has a stdio entry point.
  * The same schemas back the REST routes `POST /api/telemetry/*` used by the UI and CLI.
  *
@@ -590,6 +590,109 @@ export const AgentInsightsOutputSchema = z.object({
 });
 export type AgentInsightsOutput = z.infer<typeof AgentInsightsOutputSchema>;
 
+// ---------------------------------------------------------------- agent_outcomes
+
+/** `agent_outcomes` window default: PRs take days, so a week rather than the usual 24 hours. */
+export const OUTCOMES_DEFAULT_WINDOW_DAYS = 7;
+
+/**
+ * GitHub repo filter for outcomes: `owner/name` or just `name` (case-insensitive), or a list of either,
+ * any of which matches.
+ */
+export function githubRepoMatches(filter: RepoFilter | undefined, repo: string | null): boolean {
+  if (filter === undefined) return true;
+  if (repo === null) return false;
+  const r = repo.toLowerCase();
+  const name = r.slice(r.indexOf("/") + 1);
+  return (typeof filter === "string" ? [filter] : filter).some((f) => f.toLowerCase() === r || f.toLowerCase() === name);
+}
+
+export const AgentOutcomesInputSchema = z
+  .object({
+    from: isoTime.optional().describe("Start of the window, ISO 8601, inclusive. Default: 7 days before `to`."),
+    to: isoTime.optional().describe("End of the window, ISO 8601, inclusive. Default: now."),
+    tool: AgentToolSchema.optional().describe("Only sessions of this agent."),
+    repo: RepoFilterSchema.optional().describe("GitHub repo `owner/name` or just `name`, or a list matching any of them."),
+    state: z.enum(["open", "closed", "merged"]).optional().describe("Only PRs in this state (rows and totals; `window` is unaffected)."),
+    limit: z.number().int().min(1).max(200).default(50),
+    cursor: z.string().optional(),
+  })
+  .strict()
+  .refine(windowOrdered, WINDOW_ORDER);
+export type AgentOutcomesInput = z.input<typeof AgentOutcomesInputSchema>;
+
+const usd = z.number().nonnegative();
+
+export const OutcomeRowSchema = z.object({
+  repo: z.string(),
+  number: z.number().int().positive(),
+  /** null until the checker has read the PR from GitHub (`state` is then `unknown`). */
+  title: z.string().nullable(),
+  url: z.string(),
+  state: z.enum(["open", "closed", "merged", "unknown"]),
+  created_at: isoTime.nullable(),
+  merged_at: isoTime.nullable(),
+  closed_at: isoTime.nullable(),
+  /** From opening to merge or close, else to now. */
+  hours_open: z.number().nonnegative().nullable(),
+  /** Agent sessions with a link to this PR. */
+  sessions: count,
+  /** Cost of the turns attributed to this PR, over its whole life (not only the window), all linked sessions, subagents included. */
+  cost_usd: usd,
+  requests: count,
+  turns: count,
+  ci_runs: count.nullable(),
+  ci_failures: count.nullable(),
+  /** Every run on the first commit CI ran for passed; null while running, without runs, or not yet read. */
+  first_run_passed: z.boolean().nullable(),
+  /** Commits made after the PR opened. */
+  fix_rounds: count.nullable(),
+  additions: count.nullable(),
+  deletions: count.nullable(),
+  /** When GitHub was last asked. */
+  checked_at: isoTime.nullable(),
+});
+export type OutcomeRow = z.infer<typeof OutcomeRowSchema>;
+
+export const AgentOutcomesOutputSchema = z.object({
+  from: isoTime,
+  to: isoTime,
+  /** Over every PR row (all pages). */
+  totals: z.object({
+    prs: count,
+    merged: count,
+    closed_unmerged: count,
+    open: count,
+    /** Linked PRs GitHub has not been asked about yet (gh missing, or the checker has not run). */
+    unknown: count,
+    cost_usd: usd,
+    /** Cost of merged PRs divided by their number; null without merged PRs. */
+    cost_per_merged_pr_usd: usd.nullable(),
+    /** Share of PRs with a known first CI round whose first round passed. */
+    ci_first_pass_rate: rate,
+    ci_runs: count,
+    ci_failures: count,
+  }),
+  /**
+   * What the turns that started in the window went to: a PR, a branch with no PR (commits or pushes not
+   * matched to a PR), or nothing yet (unshipped: after the session's last link, or in a session without
+   * links). The three add up to `cost_usd`.
+   */
+  window: z.object({
+    cost_usd: usd,
+    pr_cost_usd: usd,
+    no_pr_cost_usd: usd,
+    unshipped_cost_usd: usd,
+    sessions: count,
+    /** Sessions with at least one link event (any time). */
+    linked_sessions: count,
+  }),
+  /** Newest PR first. */
+  rows: z.array(OutcomeRowSchema),
+  next_cursor: z.string().nullable(),
+});
+export type AgentOutcomesOutput = z.infer<typeof AgentOutcomesOutputSchema>;
+
 // ---------------------------------------------------------------- registry
 
 export const MCP_TOOLS = {
@@ -621,6 +724,12 @@ export const MCP_TOOLS = {
       "Agent quality, latency and token efficiency over a time window, grouped by session, tool, day, worktree or repo: cost split main/subagent/side, cache hit rate and writes, time to first token, tool time and failures, rejections, retries, compactions, per-turn cost; per-tool and per-skill tables (calls, failure rate, rejections, total/p50/p90 time, mean input/result bytes), Claude Bash time by command class (ci-watch, sleep-poll, full-gate, test-targeted, install, build, git-commit-push, ...: calls, failures, share of Bash time, p50/p90/max, calls that hit the Bash time limit, subagent calls; no command text) and subagent tokens by type. Set row_insights for each row's own insights.",
     input: AgentInsightsInputSchema,
     output: AgentInsightsOutputSchema,
+  },
+  agent_outcomes: {
+    description:
+      "Which agent sessions produced which GitHub pull requests, and how each PR turned out next to what it cost: one row per PR (repo, number, title, url, state, merged_at, hours_open, linked sessions, cost_usd, requests and turns attributed to it, CI runs and failures, whether the first CI round passed, fix-round commits after opening, additions/deletions), with totals (merged, closed-unmerged, open; cost per merged PR; CI first-pass rate) and the window's cost split into PR work, branch work with no PR, and unshipped work. Use it to judge agent changes by outcomes, not only by spend. A turn's cost goes to the first commit/push/PR the session made at or after the turn started. Default window 7 days; filter by repo (owner/name or name), tool, state; paged with next_cursor.",
+    input: AgentOutcomesInputSchema,
+    output: AgentOutcomesOutputSchema,
   },
 } as const;
 

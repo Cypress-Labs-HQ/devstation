@@ -1,8 +1,20 @@
 /** `createReadPathModule`: the read path track's implementation of the `ReadPathModule` contract. */
-import { StorageSnapshotSchema, storageSnapshotKey, type ModuleDeps, type ReadPathModule } from "@devstation/contracts";
+import {
+  OutcomesBackfillInputSchema,
+  SessionLinksSchema,
+  StorageSnapshotSchema,
+  sessionLinksKey,
+  storageSnapshotKey,
+  type ModuleDeps,
+  type OutcomeCheckResult,
+  type ReadPathModule,
+} from "@devstation/contracts";
+import { runGitSync } from "@devstation/contracts/link-hook";
 import { worktreeActivity } from "./activity.ts";
 import { Indexer, type IndexerOptions } from "./indexer.ts";
-import type { SessionLocator } from "./locate.ts";
+import { agentLogRoots, toolCallFolders, type SessionLocator } from "./locate.ts";
+import { registeredWorktrees, scanBackfill, writeBackfill } from "./outcome-backfill.ts";
+import { OutcomeChecker, noRun, type Run } from "./outcome-checker.ts";
 import { createMcpHttpHandler } from "./mcp.ts";
 import { Queries } from "./queries.ts";
 import { StorageAccountant } from "./storage.ts";
@@ -15,6 +27,12 @@ export interface ReadPathOptions {
    * OTel tags only. The daemon passes `logLocator` over the real home (`homeLocator`).
    */
   locator?: SessionLocator | null;
+  /**
+   * Outcomes (STATUS.md "Outcomes"). `run` runs `gh` for the checker (default: none, so tests never reach
+   * GitHub; the daemon passes the real runner). `home`: where the backfill reads the agents' logs for the
+   * folder each call ran in (default none). `git`: how the backfill reads checkouts (default real git).
+   */
+  outcomes?: { run?: Run; home?: string | null; git?: (dir: string, args: readonly string[]) => string | null };
 }
 
 export interface ReadPath extends ReadPathModule {
@@ -27,6 +45,14 @@ export function createReadPathModule(deps: ModuleDeps, opts: ReadPathOptions = {
   const indexer = new Indexer({ store, clock, log, locator: opts.locator ?? null }, opts.indexer);
   const queries = new Queries({ store, clock, config, log });
   const storage = new StorageAccountant({ store, clock, config });
+  const checker = new OutcomeChecker({ store, clock, log, stateDir: deps.stateDir, run: opts.outcomes?.run ?? noRun });
+  // The job and a backfill can ask for a pass at once: one at a time.
+  let checking: Promise<OutcomeCheckResult> = Promise.resolve({ link_events: 0, sessions_written: 0, prs_refreshed: 0, prs_final: 0, gh_available: true, gh_errors: 0 });
+  const checkOutcomes = (): Promise<OutcomeCheckResult> => {
+    const next = checking.catch(() => null).then(() => checker.check());
+    checking = next;
+    return next;
+  };
 
   return {
     queries,
@@ -35,6 +61,34 @@ export function createReadPathModule(deps: ModuleDeps, opts: ReadPathOptions = {
     search: (input) => queries.search(input),
     spend: (input) => queries.spend(input),
     insights: (input) => queries.insights(input),
+    outcomes: (input) => queries.outcomes(input),
+    checkOutcomes,
+
+    async backfillOutcomes(raw) {
+      const { dry_run } = OutcomesBackfillInputSchema.parse(raw);
+      const home = opts.outcomes?.home ?? null;
+      const scan = await scanBackfill({
+        store,
+        git: opts.outcomes?.git ?? runGitSync,
+        cwdOf: home === null ? () => Promise.resolve(null) : toolCallFolders(agentLogRoots(home)),
+        worktrees: () => registeredWorktrees(deps.stateDir),
+        home: home ?? undefined,
+      });
+      if (dry_run) return { dry_run, ...scan.report, linked_to_pr: null, sessions_linked_to_pr: null, check: null };
+      writeBackfill(deps.stateDir, scan.events);
+      const check = await checkOutcomes();
+      let linked = 0;
+      let sessionsLinked = 0;
+      for (const k of new Set(scan.events.map((e) => `${e.tool}\0${e.session_id}`))) {
+        const [tool, id] = k.split("\0") as ["claude-code" | "codex", string];
+        const doc = await getJson(store, sessionLinksKey(tool, id), SessionLinksSchema).catch(() => null);
+        const n = doc?.links.filter((l) => l.method === "backfill" && l.pr !== null).length ?? 0;
+        linked += n;
+        if (n > 0) sessionsLinked++;
+      }
+      log.info("outcomes backfill", { events: scan.report.events, linked_to_pr: linked });
+      return { dry_run, ...scan.report, linked_to_pr: linked, sessions_linked_to_pr: sessionsLinked, check };
+    },
 
     async indexOnce() {
       const res = await indexer.indexOnce();

@@ -10764,6 +10764,631 @@
       "additionalProperties": false
     }
   },
+  "agentOutcomes": {
+    "method": "POST",
+    "path": "/api/telemetry/outcomes",
+    "module": "read_path",
+    "mutates": false,
+    "guarded": false,
+    "request": {
+      "title": "agentOutcomes request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "from": {
+          "description": "Start of the window, ISO 8601, inclusive. Default: 7 days before `to`.",
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+        },
+        "to": {
+          "description": "End of the window, ISO 8601, inclusive. Default: now.",
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+        },
+        "tool": {
+          "description": "Only sessions of this agent.",
+          "type": "string",
+          "enum": [
+            "claude-code",
+            "codex"
+          ]
+        },
+        "repo": {
+          "description": "GitHub repo `owner/name` or just `name`, or a list matching any of them.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "minItems": 1,
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "state": {
+          "description": "Only PRs in this state (rows and totals; `window` is unaffected).",
+          "type": "string",
+          "enum": [
+            "open",
+            "closed",
+            "merged"
+          ]
+        },
+        "limit": {
+          "default": 50,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "cursor": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "response": {
+      "title": "agentOutcomes response",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+        },
+        "to": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+        },
+        "totals": {
+          "type": "object",
+          "properties": {
+            "prs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "merged": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "closed_unmerged": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "open": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "unknown": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "cost_usd": {
+              "type": "number",
+              "minimum": 0
+            },
+            "cost_per_merged_pr_usd": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ci_first_pass_rate": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ci_runs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "ci_failures": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "prs",
+            "merged",
+            "closed_unmerged",
+            "open",
+            "unknown",
+            "cost_usd",
+            "cost_per_merged_pr_usd",
+            "ci_first_pass_rate",
+            "ci_runs",
+            "ci_failures"
+          ],
+          "additionalProperties": false
+        },
+        "window": {
+          "type": "object",
+          "properties": {
+            "cost_usd": {
+              "type": "number",
+              "minimum": 0
+            },
+            "pr_cost_usd": {
+              "type": "number",
+              "minimum": 0
+            },
+            "no_pr_cost_usd": {
+              "type": "number",
+              "minimum": 0
+            },
+            "unshipped_cost_usd": {
+              "type": "number",
+              "minimum": 0
+            },
+            "sessions": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "linked_sessions": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "cost_usd",
+            "pr_cost_usd",
+            "no_pr_cost_usd",
+            "unshipped_cost_usd",
+            "sessions",
+            "linked_sessions"
+          ],
+          "additionalProperties": false
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "repo": {
+                "type": "string"
+              },
+              "number": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "open",
+                  "closed",
+                  "merged",
+                  "unknown"
+                ]
+              },
+              "created_at": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "merged_at": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "closed_at": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "hours_open": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "sessions": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "cost_usd": {
+                "type": "number",
+                "minimum": 0
+              },
+              "requests": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "turns": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "ci_runs": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "ci_failures": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "first_run_passed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "fix_rounds": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "additions": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "deletions": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "checked_at": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "repo",
+              "number",
+              "title",
+              "url",
+              "state",
+              "created_at",
+              "merged_at",
+              "closed_at",
+              "hours_open",
+              "sessions",
+              "cost_usd",
+              "requests",
+              "turns",
+              "ci_runs",
+              "ci_failures",
+              "first_run_passed",
+              "fix_rounds",
+              "additions",
+              "deletions",
+              "checked_at"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "totals",
+        "window",
+        "rows",
+        "next_cursor"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "outcomesBackfill": {
+    "method": "POST",
+    "path": "/api/outcomes/backfill",
+    "module": "read_path",
+    "mutates": true,
+    "guarded": false,
+    "request": {
+      "title": "outcomesBackfill request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "dry_run": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "response": {
+      "title": "outcomesBackfill response",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "dry_run": {
+          "type": "boolean"
+        },
+        "objects_scanned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "commands_scanned": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "commands_matched": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "events": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "sessions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "by_tool": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "events": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "sessions": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "events",
+              "sessions"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "resolved": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "with_pr_url": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "gaps": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "enum": [
+              "no_directory",
+              "directory_gone",
+              "not_a_checkout",
+              "no_github_remote",
+              "no_branch"
+            ]
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "required": [
+            "no_directory",
+            "directory_gone",
+            "not_a_checkout",
+            "no_github_remote",
+            "no_branch"
+          ]
+        },
+        "linked_to_pr": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessions_linked_to_pr": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "check": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "link_events": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "sessions_written": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "prs_refreshed": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "prs_final": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "gh_available": {
+                  "type": "boolean"
+                },
+                "gh_errors": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "link_events",
+                "sessions_written",
+                "prs_refreshed",
+                "prs_final",
+                "gh_available",
+                "gh_errors"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "dry_run",
+        "objects_scanned",
+        "commands_scanned",
+        "commands_matched",
+        "events",
+        "sessions",
+        "by_tool",
+        "resolved",
+        "with_pr_url",
+        "gaps",
+        "linked_to_pr",
+        "sessions_linked_to_pr",
+        "check"
+      ],
+      "additionalProperties": false
+    }
+  },
   "indexRebuild": {
     "method": "POST",
     "path": "/api/index/rebuild",
@@ -11453,6 +12078,11 @@
                   "default": 5,
                   "type": "number",
                   "exclusiveMinimum": 0
+                },
+                "outcomes_minutes": {
+                  "default": 15,
+                  "type": "number",
+                  "exclusiveMinimum": 0
                 }
               },
               "required": [
@@ -11460,7 +12090,8 @@
                 "health_seconds",
                 "storage_accounting_minutes",
                 "reconcile_minutes",
-                "template_check_minutes"
+                "template_check_minutes",
+                "outcomes_minutes"
               ],
               "additionalProperties": false
             },
@@ -11564,10 +12195,15 @@
                 "log_user_prompts": {
                   "default": true,
                   "type": "boolean"
+                },
+                "link_outcomes": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "required": [
-                "log_user_prompts"
+                "log_user_prompts",
+                "link_outcomes"
               ],
               "additionalProperties": false
             },
@@ -12157,6 +12793,11 @@
                   "default": 5,
                   "type": "number",
                   "exclusiveMinimum": 0
+                },
+                "outcomes_minutes": {
+                  "default": 15,
+                  "type": "number",
+                  "exclusiveMinimum": 0
                 }
               },
               "required": [
@@ -12164,7 +12805,8 @@
                 "health_seconds",
                 "storage_accounting_minutes",
                 "reconcile_minutes",
-                "template_check_minutes"
+                "template_check_minutes",
+                "outcomes_minutes"
               ],
               "additionalProperties": false
             },
@@ -12268,10 +12910,15 @@
                 "log_user_prompts": {
                   "default": true,
                   "type": "boolean"
+                },
+                "link_outcomes": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "required": [
-                "log_user_prompts"
+                "log_user_prompts",
+                "link_outcomes"
               ],
               "additionalProperties": false
             },
@@ -12600,6 +13247,11 @@
                   "default": 5,
                   "type": "number",
                   "exclusiveMinimum": 0
+                },
+                "outcomes_minutes": {
+                  "default": 15,
+                  "type": "number",
+                  "exclusiveMinimum": 0
                 }
               },
               "required": [
@@ -12607,7 +13259,8 @@
                 "health_seconds",
                 "storage_accounting_minutes",
                 "reconcile_minutes",
-                "template_check_minutes"
+                "template_check_minutes",
+                "outcomes_minutes"
               ],
               "additionalProperties": false
             },
@@ -12711,10 +13364,15 @@
                 "log_user_prompts": {
                   "default": true,
                   "type": "boolean"
+                },
+                "link_outcomes": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "required": [
-                "log_user_prompts"
+                "log_user_prompts",
+                "link_outcomes"
               ],
               "additionalProperties": false
             },
@@ -13043,6 +13701,11 @@
                   "default": 5,
                   "type": "number",
                   "exclusiveMinimum": 0
+                },
+                "outcomes_minutes": {
+                  "default": 15,
+                  "type": "number",
+                  "exclusiveMinimum": 0
                 }
               },
               "required": [
@@ -13050,7 +13713,8 @@
                 "health_seconds",
                 "storage_accounting_minutes",
                 "reconcile_minutes",
-                "template_check_minutes"
+                "template_check_minutes",
+                "outcomes_minutes"
               ],
               "additionalProperties": false
             },
@@ -13154,10 +13818,15 @@
                 "log_user_prompts": {
                   "default": true,
                   "type": "boolean"
+                },
+                "link_outcomes": {
+                  "default": true,
+                  "type": "boolean"
                 }
               },
               "required": [
-                "log_user_prompts"
+                "log_user_prompts",
+                "link_outcomes"
               ],
               "additionalProperties": false
             },
@@ -13999,6 +14668,11 @@
                       "default": 5,
                       "type": "number",
                       "exclusiveMinimum": 0
+                    },
+                    "outcomes_minutes": {
+                      "default": 15,
+                      "type": "number",
+                      "exclusiveMinimum": 0
                     }
                   },
                   "required": [
@@ -14006,7 +14680,8 @@
                     "health_seconds",
                     "storage_accounting_minutes",
                     "reconcile_minutes",
-                    "template_check_minutes"
+                    "template_check_minutes",
+                    "outcomes_minutes"
                   ],
                   "additionalProperties": false
                 },
@@ -14110,10 +14785,15 @@
                     "log_user_prompts": {
                       "default": true,
                       "type": "boolean"
+                    },
+                    "link_outcomes": {
+                      "default": true,
+                      "type": "boolean"
                     }
                   },
                   "required": [
-                    "log_user_prompts"
+                    "log_user_prompts",
+                    "link_outcomes"
                   ],
                   "additionalProperties": false
                 },
@@ -14442,6 +15122,11 @@
                       "default": 5,
                       "type": "number",
                       "exclusiveMinimum": 0
+                    },
+                    "outcomes_minutes": {
+                      "default": 15,
+                      "type": "number",
+                      "exclusiveMinimum": 0
                     }
                   },
                   "required": [
@@ -14449,7 +15134,8 @@
                     "health_seconds",
                     "storage_accounting_minutes",
                     "reconcile_minutes",
-                    "template_check_minutes"
+                    "template_check_minutes",
+                    "outcomes_minutes"
                   ],
                   "additionalProperties": false
                 },
@@ -14553,10 +15239,15 @@
                     "log_user_prompts": {
                       "default": true,
                       "type": "boolean"
+                    },
+                    "link_outcomes": {
+                      "default": true,
+                      "type": "boolean"
                     }
                   },
                   "required": [
-                    "log_user_prompts"
+                    "log_user_prompts",
+                    "link_outcomes"
                   ],
                   "additionalProperties": false
                 },
@@ -14885,6 +15576,11 @@
                       "default": 5,
                       "type": "number",
                       "exclusiveMinimum": 0
+                    },
+                    "outcomes_minutes": {
+                      "default": 15,
+                      "type": "number",
+                      "exclusiveMinimum": 0
                     }
                   },
                   "required": [
@@ -14892,7 +15588,8 @@
                     "health_seconds",
                     "storage_accounting_minutes",
                     "reconcile_minutes",
-                    "template_check_minutes"
+                    "template_check_minutes",
+                    "outcomes_minutes"
                   ],
                   "additionalProperties": false
                 },
@@ -14996,10 +15693,15 @@
                     "log_user_prompts": {
                       "default": true,
                       "type": "boolean"
+                    },
+                    "link_outcomes": {
+                      "default": true,
+                      "type": "boolean"
                     }
                   },
                   "required": [
-                    "log_user_prompts"
+                    "log_user_prompts",
+                    "link_outcomes"
                   ],
                   "additionalProperties": false
                 },

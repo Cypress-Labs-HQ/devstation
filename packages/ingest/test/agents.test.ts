@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { ConfigSchema, defaultConfig } from "@devstation/contracts";
+import { LINK_HOOK_FILE } from "@devstation/contracts/link-hook";
 import {
   agentsSetup,
   checkClaude,
@@ -247,5 +248,123 @@ describe("agentsSetup", () => {
     expect(checkClaude(home, config)).toMatchObject({ ok: true });
     expect(checkCodex(home, config)).toMatchObject({ ok: true });
     expect(checkClaude(home, ConfigSchema.parse({ ports: { otlp_http: 1 } })).ok).toBe(false);
+  });
+});
+
+const isOurs = (cmd: unknown): boolean => typeof cmd === "string" && cmd.endsWith('/hooks/link-hook.mjs"');
+
+/** PostToolUse groups without link-hook handlers (a group left empty by that dropped). */
+const foreign = (gs: readonly { matcher: string; hooks: { command: string }[] }[] | undefined): unknown[] =>
+  (gs ?? []).map((g) => ({ ...g, hooks: g.hooks.filter((h) => !isOurs(h.command)) })).filter((g, i) => g.hooks.length > 0 || (gs?.[i]?.hooks.length ?? 0) === 0);
+
+describe("link hook (agents.link_outcomes)", () => {
+  const off = ConfigSchema.parse({ agents: { link_outcomes: false } });
+  const node = process.execPath;
+  let state: string;
+  beforeEach(() => {
+    state = fs.mkdtempSync(path.join(os.tmpdir(), "ingest-agents-state-"));
+  });
+  afterEach(() => {
+    fs.rmSync(state, { recursive: true, force: true });
+  });
+  const hookFile = (): string => path.join(state, "hooks", "link-hook.mjs");
+  const ours = (): Obj => ({ matcher: "Bash", hooks: [{ type: "command", command: `"${node}" "${hookFile()}"`, timeout: 10 }] });
+  const existing: Obj = {
+    model: "opus",
+    hooks: {
+      PreToolUse: [
+        { matcher: "Bash", hooks: [{ type: "command", command: "/usr/local/bin/guard-worktree.sh" }] },
+        { matcher: "Edit|Write", hooks: [{ type: "command", command: "/usr/local/bin/guard-edit.sh", timeout: 5 }] },
+      ],
+      PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "prettier --write" }] }],
+    },
+  };
+
+  it("defaults to on", () => {
+    expect(config.agents.link_outcomes).toBe(true);
+  });
+
+  it("copies the hook into the state dir and registers it under PostToolUse, keeping every other hook", async () => {
+    fs.mkdirSync(path.join(home, ".claude"));
+    fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify(existing));
+    const r = await agentsSetup({ home, stateDir: state, nodePath: node, dryRun: false, config });
+    expect(r.changes.map((c) => [path.basename(c.file), c.action])).toEqual([
+      ["settings.json", "update"],
+      [".claude.json", "create"],
+      ["config.toml", "create"],
+      ["link-hook.mjs", "create"],
+    ]);
+    expect(fs.readFileSync(hookFile(), "utf8")).toBe(fs.readFileSync(LINK_HOOK_FILE, "utf8"));
+    const s = json(".claude/settings.json");
+    const hooks = s.hooks as Obj;
+    expect(s.model).toBe("opus");
+    expect(hooks.PreToolUse).toEqual((existing.hooks as Obj).PreToolUse);
+    expect(hooks.PostToolUse).toEqual([...((existing.hooks as Obj).PostToolUse as unknown[]), ours()]);
+    const again = await agentsSetup({ home, stateDir: state, nodePath: node, dryRun: false, config });
+    expect(again.changes.map((c) => c.action)).toEqual(["unchanged", "unchanged", "unchanged", "unchanged"]);
+    expect(checkClaude(home, config, state)).toMatchObject({ ok: true });
+  });
+
+  it("off: setup removes its own entry (reported as removed) and keeps the rest", async () => {
+    await agentsSetup({ home, stateDir: state, nodePath: node, dryRun: false, config });
+    const r = await agentsSetup({ home, stateDir: state, nodePath: node, dryRun: false, config: off });
+    expect(r.changes[0]).toMatchObject({ action: "update", removed: ["hooks.PostToolUse: link-hook"] });
+    expect(json(".claude/settings.json").hooks).toBeUndefined();
+    expect(checkClaude(home, off, state)).toMatchObject({ ok: true });
+    expect(checkClaude(home, config, state)).toMatchObject({ ok: false });
+    expect(checkClaude(home, config, state).detail).toMatch(/link hook/);
+  });
+
+  it("doctor: a missing or stale hook copy fails the check", async () => {
+    await agentsSetup({ home, stateDir: state, nodePath: node, dryRun: false, config });
+    fs.writeFileSync(hookFile(), "// old\n");
+    expect(checkClaude(home, config, state).detail).toMatch(/link hook copy .* differs/);
+    fs.rmSync(hookFile());
+    expect(checkClaude(home, config, state).detail).toMatch(/link hook copy .* missing/);
+  });
+
+  it("dry run writes nothing", async () => {
+    const r = await agentsSetup({ home, stateDir: state, nodePath: node, dryRun: true, config });
+    expect(r.changes.at(-1)).toMatchObject({ action: "create" });
+    expect(fs.readdirSync(home)).toEqual([]);
+    expect(fs.readdirSync(state)).toEqual([]);
+  });
+
+  it("without a state dir nothing about the hook changes (callers that only set telemetry)", async () => {
+    const r = await agentsSetup({ home, dryRun: false, config });
+    expect(r.changes).toHaveLength(3);
+    expect(json(".claude/settings.json").hooks).toBeUndefined();
+  });
+
+  it("property: over any prior hooks and either setting, foreign hooks survive exactly, ours is there iff on, a rerun changes nothing", async () => {
+    const handler = fc.record({ type: fc.constant("command"), command: fc.constantFrom("a.sh", "b --x", "/bin/lint", `"${node}" "/old/state/hooks/link-hook.mjs"`) });
+    const group = fc.record({ matcher: fc.constantFrom("Bash", "Edit", "Write|Edit", ""), hooks: fc.array(handler, { maxLength: 3 }) });
+    const hooksArb = fc.record({ PreToolUse: fc.array(group, { maxLength: 3 }), PostToolUse: fc.array(group, { maxLength: 3 }) }, { requiredKeys: [] });
+    await fc.assert(
+      fc.property(fc.option(hooksArb, { nil: undefined }), fc.boolean(), (prior, on) => {
+        const c = ConfigSchema.parse({ agents: { link_outcomes: on } });
+        const hook = { command: `"${node}" "${hookFile()}"` };
+        const text = prior === undefined ? null : JSON.stringify({ hooks: prior });
+        const merged = mergeClaudeSettings(text, c, hook);
+        const out = (JSON.parse(merged.content) as { hooks?: { PreToolUse?: unknown; PostToolUse?: Obj[] } }).hooks;
+        expect(out?.PreToolUse ?? []).toEqual(prior?.PreToolUse ?? []);
+        const post = out?.PostToolUse ?? [];
+        expect(post.filter((g) => !isOurs(((g.hooks as Obj[] | undefined) ?? [])[0]?.command) || g.matcher !== "Bash")).toEqual(foreign(prior?.PostToolUse));
+        expect(post.filter((g) => JSON.stringify(g) === JSON.stringify(ours()))).toHaveLength(on ? 1 : 0);
+        expect(mergeClaudeSettings(merged.content, c, hook).changed).toBe(false);
+      }),
+    );
+  });
+});
+
+describe("link hook doctor: node binary", () => {
+  it("fails when the registered node binary is gone", async () => {
+    const state = fs.mkdtempSync(path.join(os.tmpdir(), "ingest-agents-state-"));
+    try {
+      await agentsSetup({ home, stateDir: state, nodePath: "/nonexistent/node", dryRun: false, config });
+      expect(checkClaude(home, config, state).detail).toMatch(/runs \/nonexistent\/node, which no longer exists/);
+    } finally {
+      fs.rmSync(state, { recursive: true, force: true });
+    }
   });
 });

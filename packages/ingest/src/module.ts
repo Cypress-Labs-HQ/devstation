@@ -427,7 +427,7 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
 
     checks.push(await roundTrip());
 
-    const claude = checkClaude(home, config);
+    const claude = checkClaude(home, config, deps.stateDir);
     add("claude_code_settings", claude.ok, claude.detail, "devstation agents setup");
     const codexInstalled = (await onPath("codex")) || fs.existsSync(path.join(home, ".codex"));
     if (codexInstalled) {

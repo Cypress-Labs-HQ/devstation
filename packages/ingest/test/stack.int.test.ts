@@ -67,7 +67,7 @@ describe("M1. Store and collector", () => {
     expect(status.running, JSON.stringify(status)).toBe(true);
     expect(status.services.every((c) => c.ok)).toBe(true);
 
-    await agentsSetup({ home: s.home, dryRun: false, config: s.config });
+    await agentsSetup({ home: s.home, stateDir: s.stateDir, dryRun: false, config: s.config });
     fs.writeFileSync(path.join(s.home, ".zshrc"), 'eval "$(devstation shell-init zsh)"\n');
     const report = await ingest.doctor();
     expect(report.checks.filter((c) => !c.ok && !c.skipped), JSON.stringify(report, null, 2)).toEqual([]);

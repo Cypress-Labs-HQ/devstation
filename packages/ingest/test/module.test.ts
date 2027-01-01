@@ -387,7 +387,7 @@ describe("applyRetention (a live settings change)", () => {
 describe("doctor", () => {
   it("passes after up, agents setup and the shell hook, and cleans up its probe record", async () => {
     const h = harness();
-    await agentsSetup({ home, dryRun: false, config: h.deps.config });
+    await agentsSetup({ home, stateDir: h.deps.stateDir, dryRun: false, config: h.deps.config });
     fs.writeFileSync(path.join(home, ".zshrc"), 'eval "$(devstation shell-init zsh)"\n');
     const m = createIngestModule(h.deps, h.opts);
     await m.up();

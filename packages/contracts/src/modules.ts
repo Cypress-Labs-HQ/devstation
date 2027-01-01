@@ -18,6 +18,8 @@ import type {
 import type {
   AgentInsightsInput,
   AgentInsightsOutput,
+  AgentOutcomesInput,
+  AgentOutcomesOutput,
   TelemetryGetInput,
   TelemetryGetOutput,
   TelemetryListInput,
@@ -30,6 +32,7 @@ import type {
 import type { Orphans, ReapDecision, ReapRun, ReaperLogEntry } from "./reaper.ts";
 import type { RepoEntry, WorktreeEntry } from "./registry.ts";
 import type { StoreClient } from "./store.ts";
+import type { OutcomeCheckResult, OutcomesBackfillInput, OutcomesBackfillResult } from "./outcomes.ts";
 import type { AgentTool } from "./keys.ts";
 import type { z } from "zod";
 
@@ -170,6 +173,11 @@ export interface ReadPathModule {
   search(input: TelemetrySearchInput): Promise<TelemetrySearchOutput>;
   spend(input: TokenSpendInput): Promise<TokenSpendOutput>;
   insights(input: AgentInsightsInput): Promise<AgentInsightsOutput>;
+  outcomes(input: AgentOutcomesInput): Promise<AgentOutcomesOutput>;
+  /** The outcome checker job: link files to index objects, PR state and CI through gh. */
+  checkOutcomes(): Promise<OutcomeCheckResult>;
+  /** Link events from past agent logs, then (unless a dry run) a checker pass. */
+  backfillOutcomes(input: OutcomesBackfillInput): Promise<OutcomesBackfillResult>;
   /** One indexer pass from the checkpoint. */
   indexOnce(): Promise<{ objects_read: number }>;
   rebuildIndex(): Promise<z.infer<typeof IndexRebuildResponseSchema>>;

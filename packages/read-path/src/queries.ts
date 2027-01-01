@@ -33,6 +33,8 @@ import {
   zeroTotals,
   type AgentInsightsInput,
   type AgentInsightsOutput,
+  type AgentOutcomesInput,
+  type AgentOutcomesOutput,
   type AgentTool,
   type Clock,
   type DevstationConfig,
@@ -84,6 +86,7 @@ import { RecordCache, decodePosCursor, encodePosCursor, recordsAfter, windowHour
 import { discoverSignalPrefixes, getIndexJson, hourStartMs } from "./store-json.ts";
 import { addTotals, combineCostSource, pickTotals, totalsOfRow, type CostSource } from "./totals.ts";
 import { sessionTurns, turnRows, unattributedCost } from "./turns.ts";
+import { agentOutcomes } from "./outcomes-query.ts";
 import { z } from "zod";
 
 const HOUR = 3_600_000;
@@ -875,5 +878,20 @@ export class Queries {
     const best = jsonBytes(full) <= capBytes && full.rows.length >= lean.rows.length ? full : lean;
     if (!input.row_insights || (best.rows.length > 0 && jsonBytes(best) <= capBytes)) return best;
     return page(leanBase, slice.map((r) => (r.insights === undefined ? r : { ...r, insights: leanInsights(r.insights) })));
+  }
+
+  /** `agent_outcomes`: PRs linked from sessions, with attributed cost and GitHub's outcome (outcomes-query.ts). */
+  async outcomes(raw: AgentOutcomesInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<AgentOutcomesOutput> {
+    return agentOutcomes(
+      raw,
+      {
+        store: this.deps.store,
+        now: () => this.deps.clock.now().getTime(),
+        detail: (tool, id) => getIndexJson(this.deps.store, sessionDetailKey(tool, id), SessionDetailSchema, INDEX_FORMAT_VERSION),
+        sessionsOverlapping: async (from, to, tools) =>
+          (await this.summariesOverlapping({ from, to }, tools)).map(({ summary: s }) => ({ tool: s.tool, session_id: s.session_id, repo: s.repo })),
+      },
+      capBytes,
+    );
   }
 }

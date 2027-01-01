@@ -28,6 +28,8 @@ import {
 import {
   AgentInsightsInputSchema,
   AgentInsightsOutputSchema,
+  AgentOutcomesInputSchema,
+  AgentOutcomesOutputSchema,
   TelemetryGetInputSchema,
   TelemetryGetOutputSchema,
   TelemetryListInputSchema,
@@ -40,6 +42,7 @@ import {
 import { OrphansSchema, ReapDecisionSchema, ReapRunSchema, ReaperLogEntrySchema, AuditEntrySchema } from "./reaper.ts";
 import { RepoEntrySchema, WorktreeEntrySchema, PrStateSchema } from "./registry.ts";
 import { AgentToolSchema } from "./index-objects.ts";
+import { OutcomesBackfillInputSchema, OutcomesBackfillResultSchema } from "./outcomes.ts";
 
 const isoTime = z.iso.datetime({ offset: true });
 
@@ -310,6 +313,9 @@ export const ROUTES = {
   telemetrySearch: { method: "POST", path: "/api/telemetry/search", request: TelemetrySearchInputSchema, response: TelemetrySearchOutputSchema, module: "read_path", mutates: false },
   tokenSpend: { method: "POST", path: "/api/telemetry/spend", request: TokenSpendInputSchema, response: TokenSpendOutputSchema, module: "read_path", mutates: false },
   agentInsights: { method: "POST", path: "/api/telemetry/insights", request: AgentInsightsInputSchema, response: AgentInsightsOutputSchema, module: "read_path", mutates: false },
+  agentOutcomes: { method: "POST", path: "/api/telemetry/outcomes", request: AgentOutcomesInputSchema, response: AgentOutcomesOutputSchema, module: "read_path", mutates: false },
+  /** One-off: link events from past agent logs (`devstation outcomes backfill`), then an outcome check. */
+  outcomesBackfill: { method: "POST", path: "/api/outcomes/backfill", request: OutcomesBackfillInputSchema, response: OutcomesBackfillResultSchema, module: "read_path", mutates: true },
   indexRebuild: { method: "POST", path: "/api/index/rebuild", request: Empty, response: IndexRebuildResponseSchema, module: "read_path", mutates: true },
   storage: { method: "GET", path: "/api/storage", request: null, response: StoragePanelSchema, module: "read_path", mutates: false },
 

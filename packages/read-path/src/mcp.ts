@@ -77,6 +77,11 @@ export function buildMcpServer(queries: Queries, cap: number, log: Logger): McpS
     { description: t.agent_insights.description, inputSchema: t.agent_insights.input, outputSchema: t.agent_insights.output, annotations },
     (input) => guarded(log, "agent_insights", () => cappedResult(cap, (c) => queries.insights(input, c))),
   );
+  server.registerTool(
+    "agent_outcomes",
+    { description: t.agent_outcomes.description, inputSchema: t.agent_outcomes.input, outputSchema: t.agent_outcomes.output, annotations },
+    (input) => guarded(log, "agent_outcomes", () => cappedResult(cap, (c) => queries.outcomes(input, c))),
+  );
   return server;
 }
 

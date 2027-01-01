@@ -277,16 +277,32 @@ describe("cli", () => {
     expect(io.errs.join("")).toContain("Bootstrap failed");
   });
 
-  it("agents setup writes only under $HOME (a temp dir here); --dry-run writes nothing", async () => {
+  it("agents setup writes only under $HOME and the state dir (temp dirs here); --dry-run writes nothing", async () => {
     const home = tmp();
-    const io = fakeIo(tmp(), home);
+    const state = tmp();
+    const io = fakeIo(state, home);
     expect(await runCli(["agents", "setup", "--dry-run"], io)).toBe(0);
     expect(fs.readdirSync(home)).toEqual([]);
+    expect(fs.readdirSync(state)).toEqual([]);
     expect(io.outs.join("")).toContain(".claude/settings.json");
     expect(await runCli(["agents", "setup"], io)).toBe(0);
-    const settings = JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8")) as { env: Record<string, string> };
+    const settings = JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8")) as { env: Record<string, string>; hooks: { PostToolUse: unknown[] } };
     expect(settings.env.CLAUDE_CODE_ENABLE_TELEMETRY).toBe("1");
     expect(fs.existsSync(path.join(home, ".codex", "config.toml"))).toBe(true);
+    const hook = path.join(state, "hooks", "link-hook.mjs");
+    expect(fs.existsSync(hook)).toBe(true);
+    expect(settings.hooks.PostToolUse).toEqual([{ matcher: "Bash", hooks: [{ type: "command", command: `"${process.execPath}" "${hook}"`, timeout: 10 }] }]);
+  });
+
+  it("outcomes backfill posts dry_run to the daemon", async () => {
+    const calls: { url: string; body: unknown }[] = [];
+    const io = fakeIo(tmp(), tmp(), calls);
+    expect(await runCli(["outcomes", "backfill", "--dry-run"], io)).toBe(0);
+    expect(await runCli(["outcomes", "backfill"], io)).toBe(0);
+    expect(calls.map((c) => [new URL(c.url).pathname, c.body])).toEqual([
+      ["/api/outcomes/backfill", { dry_run: true }],
+      ["/api/outcomes/backfill", { dry_run: false }],
+    ]);
   });
 
   it("worktree keep sends hours (default 24) or null with --clear", async () => {

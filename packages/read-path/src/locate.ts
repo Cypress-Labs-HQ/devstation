@@ -285,3 +285,70 @@ export function logLocator(opts: LogLocatorOptions): SessionLocator {
 export function homeLocator(home: string, stateDir: string): SessionLocator {
   return logLocator({ roots: agentLogRoots(home), worktrees: () => registryWorktrees(stateDir) });
 }
+
+/** Claude transcript (and its subagents'): the session's start folder and each `toolu_…` id's folder. */
+async function claudeCallFolders(file: string): Promise<{ start: string | null; calls: Map<string, string> }> {
+  const calls = new Map<string, string>();
+  let start: string | null = null;
+  const sub = path.join(file.slice(0, -".jsonl".length), "subagents");
+  const files = [file, ...(await dirents(sub)).filter((f) => !f.dir && f.name.endsWith(".jsonl")).map((f) => path.join(sub, f.name))];
+  for (const f of files) {
+    const stream = createReadStream(f, { encoding: "utf8" });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const line of rl) {
+        const cwd = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(line)?.[1];
+        if (cwd === undefined) continue;
+        const folder = JSON.parse(`"${cwd}"`) as string;
+        if (f === file) start ??= folder;
+        for (const m of line.matchAll(/"(?:id|tool_use_id)":"(toolu_[A-Za-z0-9_-]+)"/g)) if (m[1] !== undefined && !calls.has(m[1])) calls.set(m[1], folder);
+      }
+    } catch {
+      // An unreadable transcript: whatever was read stays.
+    } finally {
+      rl.close();
+      stream.destroy();
+    }
+  }
+  return { start, calls };
+}
+
+/**
+ * The folder each tool call of a session started in, for the outcomes backfill. Claude Code: every
+ * transcript entry (the session's and its subagents' `<session>/subagents/*.jsonl`) carries the `cwd`
+ * it ran in, and the entry holding a `tool_use` names its id, so a call's folder is exact. Codex: the
+ * rollout's `session_meta` folder (a call's own `workdir` argument, when present, is used before this).
+ * Falls back to the session's start folder; null when no log is found. Read-only, never throws.
+ */
+export function toolCallFolders(roots: AgentLogRoots): (tool: AgentTool, sessionId: string, callId: string | null) => Promise<string | null> {
+  const listings = new Map<AgentTool, Promise<Map<string, string>>>();
+  const sessions = new Map<string, Promise<{ start: string | null; calls: Map<string, string> }>>();
+  const listing = (tool: AgentTool): Promise<Map<string, string>> => {
+    let l = listings.get(tool);
+    if (l === undefined) {
+      l = tool === "claude-code" ? listClaude(roots.claudeProjects) : listCodex(roots.codexSessions);
+      listings.set(tool, l);
+    }
+    return l;
+  };
+  return async (tool, sessionId, callId) => {
+    try {
+      const id = sessionId.toLowerCase();
+      const k = `${tool}/${id}`;
+      let s = sessions.get(k);
+      if (s === undefined) {
+        s = listing(tool).then(async (files) => {
+          const file = files.get(id);
+          if (file === undefined) return { start: null, calls: new Map<string, string>() };
+          if (tool === "claude-code") return claudeCallFolders(file);
+          return { start: (await codexStart(file))?.cwd ?? null, calls: new Map<string, string>() };
+        });
+        sessions.set(k, s);
+      }
+      const found = await s;
+      return (callId === null ? undefined : found.calls.get(callId)) ?? found.start;
+    } catch {
+      return null;
+    }
+  };
+}

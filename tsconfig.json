@@ -15,7 +15,9 @@
     "resolveJsonModule": true,
     "noEmit": true,
     "skipLibCheck": true,
+    "allowJs": true,
+    "checkJs": true,
     "types": ["node"]
   },
-  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "packages/*/scripts/**/*.ts", "*.config.ts"]
+  "include": ["packages/*/src/**/*.ts", "packages/*/src/**/*.mjs", "packages/*/test/**/*.ts", "packages/*/scripts/**/*.ts", "*.config.ts"]
 }

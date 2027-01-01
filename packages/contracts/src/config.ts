@@ -104,6 +104,8 @@ export const ConfigSchema = z
         storage_accounting_minutes: z.number().positive().default(5),
         reconcile_minutes: z.number().positive().default(5),
         template_check_minutes: z.number().positive().default(5),
+        /** The outcome checker: links to PRs, PR state and CI through `gh` (STATUS.md "Outcomes"). */
+        outcomes_minutes: z.number().positive().default(15),
       })
       .prefault({}),
     worktree_ports: z
@@ -134,10 +136,13 @@ export const ConfigSchema = z
      * What `devstation agents setup` writes. `log_user_prompts`: prompt text in the agents' telemetry
      * (Claude Code `OTEL_LOG_USER_PROMPTS=1`, Codex `[otel] log_user_prompt = true`); off removes the
      * Claude variable and writes `log_user_prompt = false`. Takes effect when setup runs again.
+     * `link_outcomes`: the Claude Code link hook (a PostToolUse hook on Bash that records commits, pushes
+     * and PRs per session, STATUS.md "Outcomes"); off removes setup's own hook entry.
      */
     agents: z
       .object({
         log_user_prompts: z.boolean().default(true),
+        link_outcomes: z.boolean().default(true),
       })
       .strict()
       .prefault({}),

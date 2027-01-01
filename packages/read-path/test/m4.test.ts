@@ -15,6 +15,7 @@ import {
   TelemetryListOutputSchema,
   TelemetrySearchOutputSchema,
   TokenSpendOutputSchema,
+  AgentOutcomesOutputSchema,
   type DevstationConfig,
   type TimelineEntry,
 } from "@devstation/contracts";
@@ -250,6 +251,7 @@ describe("MCP server over streamable HTTP (official SDK client)", () => {
       ["telemetry_get", { kind: "agent", id: CODEX_SESSION, view: "raw" }, TelemetryGetOutputSchema],
       ["telemetry_search", { kind: "app", query: "fixture failure requested" }, TelemetrySearchOutputSchema],
       ["token_spend", { group_by: "tool" }, TokenSpendOutputSchema],
+      ["agent_outcomes", {}, AgentOutcomesOutputSchema],
     ];
     for (const [name, args, schema] of calls) {
       const res = await client.callTool({ name, arguments: args });

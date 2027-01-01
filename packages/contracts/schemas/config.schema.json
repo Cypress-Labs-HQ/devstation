@@ -253,6 +253,11 @@
           "default": 5,
           "type": "number",
           "exclusiveMinimum": 0
+        },
+        "outcomes_minutes": {
+          "default": 15,
+          "type": "number",
+          "exclusiveMinimum": 0
         }
       }
     },
@@ -338,6 +343,10 @@
       "type": "object",
       "properties": {
         "log_user_prompts": {
+          "default": true,
+          "type": "boolean"
+        },
+        "link_outcomes": {
           "default": true,
           "type": "boolean"
         }

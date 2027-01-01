@@ -142,7 +142,7 @@ describe("M4 against a real S3 bucket (RustFS)", () => {
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(PKG_DIR, "src", "stdio.ts")], env, cwd: PKG_DIR, stderr: "ignore" }));
     try {
       const { tools } = await client.listTools();
-      expect(tools.map((t) => t.name).toSorted()).toEqual(["agent_insights", "telemetry_get", "telemetry_list", "telemetry_search", "token_spend"]);
+      expect(tools.map((t) => t.name).toSorted()).toEqual(["agent_insights", "agent_outcomes", "telemetry_get", "telemetry_list", "telemetry_search", "token_spend"]);
       const spend = await client.callTool({ name: "token_spend", arguments: { group_by: "tool", ...WINDOW } });
       expect(spend.isError ?? false).toBe(false);
       const out = TokenSpendOutputSchema.parse(spend.structuredContent);

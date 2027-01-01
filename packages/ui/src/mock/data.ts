@@ -878,6 +878,27 @@ export async function createMock(opts: MockOptions = {}) {
         next_cursor: null,
       });
     },
+    // The mock has no linked sessions: no PRs, and every cost in the window is unshipped.
+    agentOutcomes: (_p, b) => {
+      const q = R.agentOutcomes.request.parse(b);
+      const to = q.to ?? iso(now);
+      const from = q.from ?? iso(new Date(new Date(to).getTime() - 7 * DAY_MS));
+      const picked = sessions.filter((s) => q.tool === undefined || s.tool === q.tool);
+      const cost = sumTotals(picked.map((s) => s.totals)).cost_usd;
+      return Promise.resolve({
+        from,
+        to,
+        totals: { prs: 0, merged: 0, closed_unmerged: 0, open: 0, unknown: 0, cost_usd: 0, cost_per_merged_pr_usd: null, ci_first_pass_rate: null, ci_runs: 0, ci_failures: 0 },
+        window: { cost_usd: cost, pr_cost_usd: 0, no_pr_cost_usd: 0, unshipped_cost_usd: cost, sessions: picked.length, linked_sessions: 0 },
+        rows: [],
+        next_cursor: null,
+      });
+    },
+    outcomesBackfill: (_p, b) => {
+      const q = R.outcomesBackfill.request.parse(b);
+      const gaps = { no_directory: 0, directory_gone: 0, not_a_checkout: 0, no_github_remote: 0, no_branch: 0 };
+      return Promise.resolve({ dry_run: q.dry_run, objects_scanned: objects.length, commands_scanned: 0, commands_matched: 0, events: 0, sessions: 0, by_tool: {}, resolved: 0, with_pr_url: 0, gaps, linked_to_pr: q.dry_run ? null : 0, sessions_linked_to_pr: q.dry_run ? null : 0, check: null });
+    },
     indexRebuild: () => Promise.resolve({ objects_read: objects.length, sessions_written: sessions.length, rollups_written: rollups.length, duration_ms: 12 }),
     storage: () => storage(),
     system: () =>
