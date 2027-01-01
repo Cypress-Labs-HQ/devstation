@@ -85,7 +85,8 @@
   "read_path": {
     "backend": {
       "telemetry_list": "index",
-      "token_spend": "index"
+      "token_spend": "index",
+      "telemetry_get": "index"
     }
   },
   "clickhouse": {

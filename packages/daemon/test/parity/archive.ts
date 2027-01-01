@@ -6,6 +6,8 @@
  * trace), traces that never name a session, Codex `session_task.turn` spans carrying the turn's usage,
  * spans across hours and days, sub-millisecond times, OTel location tags (resource or record) and
  * transcript locations, Codex long-context requests and unpriced models, Claude costs off the 1e-9 grid.
+ * For telemetry_get (M6): Claude turns (`prompt.id`, mid-turn prompts), prompt, tool input and output
+ * text, and records sharing a millisecond (same-millisecond order differs between the backends).
  * No real data.
  */
 import zlib from "node:zlib";
@@ -70,7 +72,7 @@ const claudeCost = fc.oneof(
 
 const claudeEvent = fc.oneof(
   { weight: 5, arbitrary: fc.record({ k: fc.constant("req" as const), model: fc.constantFrom(...CLAUDE_MODELS, ""), input: tokens, output: tokens, cr: tokens, cw: tokens, cost: claudeCost }) },
-  { weight: 2, arbitrary: fc.record({ k: fc.constant("prompt" as const), command: fc.boolean() }) },
+  { weight: 2, arbitrary: fc.record({ k: fc.constant("prompt" as const), command: fc.boolean(), midTurn: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ k: fc.constant("result" as const), success: fc.constantFrom<boolean | null>(true, false, null) }) },
   { weight: 1, arbitrary: fc.record({ k: fc.constant("error" as const), name: fc.constantFrom("api_error", "api_retries_exhausted", "internal_error") }) },
   { weight: 1, arbitrary: fc.record({ k: fc.constant("decision" as const), decision: fc.constantFrom("accept", "reject", "Deny", "abort") }) },
@@ -121,7 +123,11 @@ const sessionArb = fc.record({
       ms: fc.integer({ min: 0, max: MIN - 1 }),
       nanos: fc.integer({ min: 0, max: 999_999 }),
       claude: claudeEvent,
+      /** Claude `prompt.id`. */
+      claudeTurn: turnId,
       codex: codexEvent,
+      /** At the previous event's millisecond (another nanosecond). */
+      tie: fc.boolean(),
       /** Codex and Claude records without a session id, on the session's trace. */
       orphan: fc.boolean(),
       trace: fc.integer({ min: 0, max: 1 }),
@@ -148,8 +154,8 @@ function anyValue(v: Attr): Record<string, unknown> {
 const kv = (a: Attrs): { key: string; value: Record<string, unknown> }[] => Object.entries(a).map(([key, v]) => ({ key, value: anyValue(v) }));
 const nanosOf = (ms: number, nanos: number): string => `${BigInt(ms) * 1_000_000n + BigInt(nanos)}`;
 
-function claudeRecord(sid: string | null, e: SessionSpec["events"][number]["claude"]): Omit<Rec, "at" | "nanos" | "trace"> {
-  const base: Attrs = sid === null ? {} : { "session.id": sid };
+function claudeRecord(sid: string | null, e: SessionSpec["events"][number]["claude"], promptId: string | null, n: number): Omit<Rec, "at" | "nanos" | "trace"> {
+  const base: Attrs = { ...(sid === null ? {} : { "session.id": sid }), ...(promptId === null ? {} : { "prompt.id": promptId }) };
   const ev = (name: string, attrs: Attrs): Omit<Rec, "at" | "nanos" | "trace"> => ({ body: `claude_code.${name}`, attrs: { ...base, "event.name": name, ...attrs } });
   switch (e.k) {
     case "req":
@@ -163,9 +169,9 @@ function claudeRecord(sid: string | null, e: SessionSpec["events"][number]["clau
         duration_ms: 1200,
       });
     case "prompt":
-      return ev("user_prompt", { prompt_length: 12, ...(e.command ? { command_name: "compact" } : {}) });
+      return ev("user_prompt", { prompt_length: 12, prompt: `synthetic prompt ${n}`, ...(e.command ? { command_name: "compact" } : {}), ...(e.midTurn ? { "delivery.mode": "mid_turn" } : {}) });
     case "result":
-      return ev("tool_result", { tool_name: "Bash", ...(e.success === null ? {} : { success: String(e.success) }), duration_ms: 30 });
+      return ev("tool_result", { tool_name: "Bash", ...(e.success === null ? {} : { success: String(e.success) }), duration_ms: 30, tool_input: `{"command":"echo ${n}"}` });
     case "error":
       return ev(e.name, { error: "synthetic" });
     case "decision":
@@ -175,7 +181,7 @@ function claudeRecord(sid: string | null, e: SessionSpec["events"][number]["clau
 
 const turn = (t: string | null): Attrs => (t === null ? {} : { "turn.id": t });
 
-function codexRecord(sid: string | null, e: SessionSpec["events"][number]["codex"]): Omit<Rec, "at" | "nanos" | "trace"> {
+function codexRecord(sid: string | null, e: SessionSpec["events"][number]["codex"], n: number): Omit<Rec, "at" | "nanos" | "trace"> {
   const ev = (name: string, attrs: Attrs, session: Attrs = sid === null ? {} : { "conversation.id": sid }): Omit<Rec, "at" | "nanos" | "trace"> => ({ body: name, attrs: { ...session, "event.name": name, ...attrs } });
   switch (e.k) {
     case "sse":
@@ -195,9 +201,9 @@ function codexRecord(sid: string | null, e: SessionSpec["events"][number]["codex
         sid === null ? {} : e.viaThread ? { thread_id: sid } : { "conversation.id": sid },
       );
     case "prompt":
-      return ev("codex.user_prompt", { prompt_length: 9, ...turn(e.turn) });
+      return ev("codex.user_prompt", { prompt_length: 9, prompt: `synthetic codex prompt ${n}`, ...turn(e.turn) });
     case "result":
-      return ev("codex.tool_result", { tool_name: "shell", call_id: e.exec ? "exec-1" : "call_1", ...(e.success === null ? {} : { success: String(e.success) }), ...turn(e.turn) });
+      return ev("codex.tool_result", { tool_name: "shell", call_id: e.exec ? "exec-1" : "call_1", ...(e.success === null ? {} : { success: String(e.success) }), output: `out ${n}`, ...turn(e.turn) });
     case "failed":
       return ev("codex.sse_event", { "event.kind": "response.failed", "error.message": "synthetic" });
     case "decision":
@@ -227,6 +233,9 @@ function spanRecord(tool: AgentTool, sid: string, s: SessionSpec["spans"][number
   return { span: tool === "codex" && s.name.startsWith("claude_code.") ? "run_turn" : s.name, attrs };
 }
 
+/** When the SDK sends a record: a log at its time, a span when it ends (a turn span can run for hours). */
+const sentAt = (r: Rec): number => r.endMs ?? r.at;
+
 /** The trace of a session's `j`th event: the first is on trace 0, where it names the session. */
 const evTrace = (e: SessionSpec["events"][number], j: number): number => (j === 0 ? 0 : e.trace);
 
@@ -245,12 +254,28 @@ function render(specs: readonly SessionSpec[]): Archive {
     const trace = (t: number): string => hex((i + 1) * 16 + t, 32);
     const start = T0 + s.startMin * MIN;
     const add = (signal: "logs" | "traces", r: Rec): void => {
-      const k = `${s.tool}/${signal}/${i}/${hourPartition(new Date(r.at))}`;
+      const k = `${s.tool}/${signal}/${i}/${hourPartition(new Date(sentAt(r)))}`;
       const o = objects.get(k) ?? { tool: s.tool, signal, resource, recs: [] };
       o.recs.push(r);
       objects.set(k, o);
     };
-    const evAt = (e: SessionSpec["events"][number]): number => start + e.offMin * MIN + e.ms;
+    const at0 = (e: SessionSpec["events"][number]): number => start + e.offMin * MIN + e.ms;
+    // A tie is at the previous event's millisecond, a nanosecond later: the SDK's times follow its send
+    // order, so the file order and the time order agree (ClickHouse orders a millisecond by nanosecond).
+    type Ev = SessionSpec["events"][number];
+    const prevOf = (e: Ev): Ev | undefined => s.events[s.events.indexOf(e) - 1];
+    const evNanos = (e: Ev): number => {
+      const prev = prevOf(e);
+      return tied(e) && prev !== undefined ? evNanos(prev) + 1 : e.nanos;
+    };
+    const tied = (e: Ev): boolean => {
+      const prev = prevOf(e);
+      return e.tie && prev !== undefined && evNanos(prev) < 999_999;
+    };
+    const evAt = (e: Ev): number => {
+      const prev = prevOf(e);
+      return tied(e) && prev !== undefined ? evAt(prev) : at0(e);
+    };
     const spAt = (sp: SessionSpec["spans"][number]): number => start + sp.offMin * MIN + sp.ms;
     // The index forgets a trace not seen for 48 h of archive time (indexer.ts TRACE_TTL_HOURS), so a
     // record without a session id that far from the rest of its trace is lost there and attributed in
@@ -264,9 +289,11 @@ function render(specs: readonly SessionSpec[]): Archive {
       const t = evTrace(e, j);
       // The first record names the session on its trace, so orphans on the trace resolve to it.
       const orphan = j > 0 && e.orphan && !long(t);
-      const body = s.tool === "claude-code" ? claudeRecord(orphan ? null : sid, e.claude) : codexRecord(orphan ? null : sid, e.codex);
+      const body = s.tool === "claude-code" ? claudeRecord(orphan ? null : sid, e.claude, e.claudeTurn, j) : codexRecord(orphan ? null : sid, e.codex, j);
       const sessionless = !Object.keys(body.attrs).some(names);
-      add("logs", { ...body, attrs: { ...body.attrs, ...recordTags }, at: evAt(e), nanos: e.nanos, trace: sessionless && long(t) ? null : trace(t) });
+      // `event.sequence` (as Claude Code sends it) keeps two records of one instant apart: ClickHouse
+      // counts a record repeated to the nanosecond once (the record-hash dedupe), the index each copy.
+      add("logs", { ...body, attrs: { ...body.attrs, ...recordTags, "event.sequence": j }, at: evAt(e), nanos: evNanos(e), trace: sessionless && long(t) ? null : trace(t) });
     });
     for (const sp of s.spans) {
       const at = spAt(sp);
@@ -278,7 +305,7 @@ function render(specs: readonly SessionSpec[]): Archive {
   const out: ArchiveObject[] = [];
   let n = 0;
   for (const o of objects.values()) {
-    const first = Math.min(...o.recs.map((r) => r.at));
+    const first = Math.min(...o.recs.map(sentAt));
     const file = `${o.signal}_${hex(first, 12)}_${hex(n++, 4)}`;
     const resource = { attributes: kv(o.resource) };
     const json =
@@ -290,7 +317,8 @@ function render(specs: readonly SessionSpec[]): Archive {
                 scopeLogs: [
                   {
                     scope: { name: "synthetic" },
-                    logRecords: o.recs.map((r) => ({
+                    // In time order, as the SDK sends them.
+                    logRecords: o.recs.toSorted((a, b) => a.at - b.at || a.nanos - b.nanos).map((r) => ({
                       timeUnixNano: nanosOf(r.at, r.nanos),
                       ...(r.trace === null ? {} : { traceId: r.trace }),
                       ...(r.body === undefined ? {} : { body: { stringValue: r.body } }),
@@ -322,7 +350,7 @@ function render(specs: readonly SessionSpec[]): Archive {
               },
             ],
           };
-    // Written a minute after its first record, in that hour's partition.
+    // Written a minute after its first record was sent, in that hour's partition.
     out.push({ key: `agent/${o.tool}/${o.signal}/${hourPartition(new Date(first + MIN))}/${file}.json.gz`, body: zlib.gzipSync(JSON.stringify(json)) });
   }
   return { objects: out.toSorted((a, b) => a.key.localeCompare(b.key)), locations, sessions: specs.length };

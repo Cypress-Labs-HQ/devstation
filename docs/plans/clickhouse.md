@@ -2,7 +2,7 @@
 
 Planning document, 2027-01-01. Inputs: DESIGN.md (unchanged), STATUS.md, `packages/read-path/src`, `packages/contracts/src/mcp.ts`, and a local prototype (a tuned schema, SQL functions, dimension tables, seven query patterns, a low-memory server config, load and lockdown results) that is not in the repo.
 
-**State.** M1 to M5 are built (STATUS.md "ClickHouse M1" to "ClickHouse M5"). M1: ClickHouse in the stack behind `clickhouse.enabled` (off by default), the users, the migration runner with the v1 schema, and the `doctor` check. M1 differs from the text below in two places, both recorded in STATUS.md:
+**State.** M1 to M6 are built (STATUS.md "ClickHouse M1" to "ClickHouse M6"). M1: ClickHouse in the stack behind `clickhouse.enabled` (off by default), the users, the migration runner with the v1 schema, and the `doctor` check. M1 differs from the text below in two places, both recorded in STATUS.md:
 - **Users.** M1 has two: `devstation` (the writer: DDL and inserts on `otel`, for the daemon now and the collector from M3) and `agent_ro`. They are defined in the server's users config (rendered into the Compose file with SHA-256 passwords only), not created by SQL RBAC in a migration; the default user is removed. The split into `devstation_admin`, `otel_writer` and `devstation_ro` waits for the milestone that needs it.
 - **Files.** Migrations live in `packages/ingest/clickhouse/migrations/` and the runner in `packages/ingest/src/ch-migrate.ts`, next to the stack code, instead of a new `packages/chstore`. M1 had no `-- apply:` header (only additive migrations); M2 added it.
 
@@ -27,6 +27,13 @@ Planning document, 2027-01-01. Inputs: DESIGN.md (unchanged), STATUS.md, `packag
 - **Session location.** `locateSessions` now finds sessions in logs and spans with the index's session id (the harness found sessions without a location row).
 - **Speed.** At today's size these two tools are slower on ClickHouse (p50 ≈ 0.3–0.4 s, attribute maps decoded per query) than on the warm index (≈ 10–70 ms); the plan's gains are in search and timelines (M6, M7).
 - **Off-by-4.** The prototype's totals counted `event_name = 'api_request'` (Claude's name) and found no Codex requests; Codex model calls are `codex.sse_event` / `response.completed`. ClickHouse now gives the index's 4 requests, $0.1513996, 3 sessions.
+
+**M6 as built** (STATUS.md "ClickHouse M6"): `read_path.backend.telemetry_get` (one flag for all four views) and the ClickHouse backend of `telemetry_get` kind agent. Differences from the text below:
+- **Summary and turns** are not `v_sessions`/`v_turns` SQL: ClickHouse returns the session's records, with only the attributes the fold reads (`FOLD_ATTRIBUTE_KEYS`), and the index's own fold, turn and prompt code runs on them (`rowToDecodedRecord`). Exact by construction; the SQL insights port is M8's.
+- **Cursors** are per backend. Timeline and raw cursors are `(Timestamp, rec_hash, table)` on ClickHouse and `(time, object, index)` on the index; a cursor is always answered by the backend that issued it (so a flag flip mid-paging continues correctly), and one from a backend that cannot answer now is a 400 that says to start again without a cursor. Turns cursors are offsets, shared. Shadow does not compare cursored timeline and raw calls (counted as `skipped_cursor`).
+- **Raw records** are rebuilt in OTLP JSON from the row, with every attribute value as text (the exporter's `AsString`), no `observedTimeUnixNano`, `eventName` or flags, and a key sent twice once: "record content exact" holds for what the exporter stores, not the archive's typed values.
+- **Object keys.** The hour locator of a span is the hour it ended (when it was exported), not its start hour: turn spans run for hours.
+- **Session ids.** ClickHouse matches the id as given and lowercased; two archive ids that differ only by case or by characters the index sanitizes are one session on the index and two on ClickHouse (none live).
 
 **Goal.** Agent telemetry is queried from ClickHouse, not from index objects or raw scans. The S3 archive stays the source of truth, and the six MCP tools keep their output contracts. Measured on the prototype: a 7-day search went from 39 s to 10–125 ms, and the timeline of a session of about 65,000 rows from 67 s to 39–45 ms.
 

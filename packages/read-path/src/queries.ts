@@ -17,8 +17,6 @@ import {
   RESOURCE_ATTRS,
   repoMatches,
   SessionSummarySchema,
-  DEFAULT_INSIGHT_SECTIONS,
-  INSIGHT_SECTION_KEYS,
   SpendRollupSchema,
   TelemetryGetInputSchema,
   TelemetryListInputSchema,
@@ -43,15 +41,12 @@ import {
   type RawKey,
   type RequestListItem,
   type SearchMatch,
-  type Insights,
   type InsightSection,
   type InsightsRow,
-  type PartialInsights,
   type SessionAgg,
   type SessionDetail,
   type SessionListItem,
   type SessionSummary,
-  type SessionView,
   type StoreClient,
   type TelemetryGetInput,
   type TelemetryGetOutput,
@@ -59,12 +54,10 @@ import {
   type TelemetryListOutput,
   type TelemetrySearchInput,
   type TelemetrySearchOutput,
-  type TimelineEntry,
   type TokenSpendInput,
   type TokenSpendOutput,
-  type TokenTotals,
 } from "@devstation/contracts";
-import { appTimelineEntry, canonicalItem, recordTime, spanSummary, TEXT_MAX, type SpanSummary } from "./app-records.ts";
+import { appTimelineEntry, canonicalItem, recordTime, spanSummary, type SpanSummary } from "./app-records.ts";
 import {
   NONE,
   aggTotals,
@@ -79,17 +72,18 @@ import {
   toolFailureRate,
   turnTokens,
 } from "./agg.ts";
-import { decodeCursor, encodeCursor, firstFitting, fitHead, fitPage, fitPrefix, jsonBytes, shrinkStrings, truncate } from "./cap.ts";
+import { decodeCursor, encodeCursor, fitHead, fitPage, fitPrefix, jsonBytes, shrinkStrings } from "./cap.ts";
 import { decodeObject, strAttr, type DecodedRecord } from "./decode.ts";
-import { daysBetween, lifetimeAgg, sessionKeyOf } from "./index-core.ts";
+import { daysBetween, sessionKeyOf } from "./index-core.ts";
 import { loadSessionMap, sessionKeyFromSummaryKey } from "./indexer.ts";
 import { redactIdentity } from "./redact.ts";
 import { ATTR_VALUE_MAX, matchAttributes, snippetOf, type SearchHit } from "./search-attrs.ts";
-import { classify, eventNameOf, sessionIdOf, tokenRow } from "./normalize.ts";
-import { RecordCache, decodePosCursor, encodePosCursor, recordsAfter, windowHours, type SessionRecord } from "./session-read.ts";
+import { eventNameOf, sessionIdOf } from "./normalize.ts";
+import { RecordCache, encodePosCursor, recordsAfter, windowHours } from "./session-read.ts";
+import { chCursorUnavailable, cursorOrigin, decodeIndexPosCursor } from "./get-cursors.ts";
+import { RAW_GATHER, TIMELINE_GATHER, leanInsights, pickSections, recordsPage, summaryPage, turnsPage, type PageRecord } from "./session-views.ts";
 import { discoverSignalPrefixes, getIndexJson, hourStartMs } from "./store-json.ts";
-import { pickTotals, totalsOfRow } from "./totals.ts";
-import { sessionTurns, turnRows, unattributedCost } from "./turns.ts";
+import { pickTotals } from "./totals.ts";
 import { agentOutcomes } from "./outcomes-query.ts";
 import { SpendGroups, agentListPage, spendDays, type SpendWhere } from "./list-spend.ts";
 import type { ReadBackends } from "./backends.ts";
@@ -100,17 +94,10 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 /** `telemetry_search`: objects read per call at most. */
 export const SEARCH_MAX_OBJECTS = 2_000;
-/** Records gathered per timeline / raw page before fitting the cap. */
-const TIMELINE_GATHER = 300;
-const RAW_GATHER = 100;
 /** First gather of a page; grows 4x while the page has room. */
 const PAGE_FIRST_GATHER = 16;
 /** Decoded raw objects kept in memory across pages. */
 const RECORD_CACHE_OBJECTS = 64;
-const SUMMARY_RAW_KEYS = 20;
-const SUMMARY_TURNS = 10;
-/** Turns per turns-view page before fitting the cap. */
-const TURNS_PAGE = 50;
 
 export interface QueryDeps {
   store: StoreClient;
@@ -137,18 +124,6 @@ interface Located {
   summary: SessionSummary;
 }
 
-function toTokens(t: TokenTotals): Omit<TokenTotals, "requests"> {
-  return {
-    input_tokens: t.input_tokens,
-    output_tokens: t.output_tokens,
-    cache_read_tokens: t.cache_read_tokens,
-    cache_write_tokens: t.cache_write_tokens,
-    reasoning_tokens: t.reasoning_tokens,
-    tool_tokens: t.tool_tokens,
-    cost_usd: t.cost_usd,
-  };
-}
-
 const SearchCursorBody = z.object({ s: z.object({ f: z.number(), t: z.number(), k: z.string(), i: z.number().int().nonnegative() }) }).strict();
 type SearchPos = z.infer<typeof SearchCursorBody>["s"];
 
@@ -171,32 +146,6 @@ function compareSearchKeys(a: string, b: string): number {
   const hb = parseRawKey(b)?.hour ?? "";
   if (ha !== hb) return ha < hb ? 1 : -1;
   return a < b ? 1 : a > b ? -1 : 0;
-}
-
-/** Insights without their per-tool, per-source and per-type lists (for tight caps); the same keys. */
-function leanInsights(i: PartialInsights): PartialInsights {
-  return {
-    ...i,
-    ...(i.top_sources === undefined ? {} : { top_sources: [] }),
-    ...(i.subagents === undefined ? {} : { subagents: { ...i.subagents, by_type: [], tokens_by_type: [] } }),
-    ...(i.cache === undefined ? {} : { cache: { ...i.cache, miss_causes: {} } }),
-    ...(i.latency === undefined ? {} : { latency: { ...i.latency, slowest_tools: [] } }),
-    ...(i.quality === undefined ? {} : { quality: { ...i.quality, tools: [] } }),
-    ...(i.tools === undefined ? {} : { tools: [] }),
-    ...(i.skills === undefined ? {} : { skills: [] }),
-    ...(i.bash_commands === undefined ? {} : { bash_commands: [] }),
-  };
-}
-
-function copyKey<K extends keyof Insights>(out: Pick<PartialInsights, K>, from: Pick<Insights, K>, k: K): void {
-  out[k] = from[k];
-}
-
-/** The insights keys of `sections` (default: DEFAULT_INSIGHT_SECTIONS). */
-export function pickSections(i: Insights, sections: readonly InsightSection[] = DEFAULT_INSIGHT_SECTIONS): PartialInsights {
-  const out: PartialInsights = {};
-  for (const s of sections) for (const k of INSIGHT_SECTION_KEYS[s]) copyKey(out, i, k);
-  return out;
 }
 
 export class Queries {
@@ -402,7 +351,33 @@ export class Queries {
 
   // ---------------------------------------------------------------- telemetry_get
 
+  /**
+   * Kind agent follows `read_path.backend.telemetry_get`, except a timeline or raw cursor: that is
+   * answered by the backend that issued it (get-cursors.ts), so a flag flipped mid-paging neither
+   * fails nor returns a wrong page. Turns cursors (offsets) are read by both.
+   */
   async get(raw: TelemetryGetInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<TelemetryGetOutput> {
+    const input = TelemetryGetInputSchema.parse(raw);
+    const b = this.deps.backends;
+    if (b === undefined || input.kind !== "agent") return this.indexGet(input, capBytes);
+    const index = (i: TelemetryGetInput): Promise<TelemetryGetOutput> => this.indexGet(i, capBytes);
+    const clickhouse = (i: TelemetryGetInput, signal: AbortSignal): Promise<TelemetryGetOutput> => b.clickhouse.get(i, capBytes, signal);
+    if ((input.view === "timeline" || input.view === "raw") && input.cursor !== undefined) {
+      const origin = cursorOrigin(input.cursor);
+      // Malformed: the index's own "invalid cursor".
+      if (origin === null) return index(input);
+      return b.router.runOn("telemetry_get", origin, input, index, clickhouse, chCursorUnavailable);
+    }
+    return b.router.run("telemetry_get", input, index, clickhouse, { latest: async (i) => this.lastSeen(i.id) });
+  }
+
+  /** The session's last record time (ms) in the index; null when it has none. */
+  private async lastSeen(id: string): Promise<number | null> {
+    const found = await this.findSession(id);
+    return found === null ? null : Date.parse(found.summary.last_seen_at);
+  }
+
+  private async indexGet(raw: TelemetryGetInput, capBytes: number): Promise<TelemetryGetOutput> {
     const input = TelemetryGetInputSchema.parse(raw);
     if (input.kind === "agent") return this.getSession(input.id, input.view, input.cursor, capBytes, input.sections);
     // The input schema refuses this; kept for the type.
@@ -411,123 +386,23 @@ export class Queries {
   }
 
   private async getSession(id: string, view: "summary" | "timeline" | "raw" | "turns", cursor: string | undefined, cap: number, sections?: readonly InsightSection[]): Promise<TelemetryGetOutput> {
-    const after = view === "turns" ? null : decodePosCursor(cursor);
+    const after = view === "turns" ? null : decodeIndexPosCursor(cursor);
     const found = await this.findSession(id);
     if (found === null) throw new NotFoundError(`no agent session ${id}`);
     const { key, summary } = found;
     const detail = await this.detailOf(summary.tool, summary.session_id);
-    if (view === "summary") {
-      const v = this.sessionView(summary, detail, sections);
-      const out = (session: SessionView) => ({ view: "summary" as const, kind: "agent" as const, session, canonical: [], spans: [], source_keys: [key, sessionDetailKey(summary.tool, summary.session_id)] });
-      const lean = { ...v, raw_keys: [], raw_keys_truncated: v.raw_keys_total > 0 };
-      const leaner = { ...lean, turns: { count: v.turns.count, top: [] } };
-      const leanest = { ...leaner, by_model: {}, insights: leanInsights(v.insights) };
-      return firstFitting(cap, [() => out(v), () => out(lean), () => out(leaner), () => out(leanest)]);
-    }
-    if (view === "turns") {
-      const all = sessionTurns(detail);
-      const start = Math.min(decodeCursor(cursor), all.length);
-      const rows = await turnRows(detail, all.slice(start, start + TURNS_PAGE), all, this.loadRecords);
-      const unattributed = unattributedCost(detail);
-      return fitHead(rows, cap, (turns, consumed) => ({
-        view: "turns" as const,
-        kind: "agent" as const,
-        id,
-        turn_count: all.length,
-        unattributed_cost_usd: unattributed,
-        turns,
-        next_cursor: start + consumed < all.length ? encodeCursor(start + Math.max(consumed, 1)) : null,
-      }));
-    }
+    if (view === "summary") return summaryPage(summary, detail, sections, [key, sessionDetailKey(summary.tool, summary.session_id)], cap);
+    if (view === "turns") return turnsPage(id, detail, cursor, cap, this.loadRecords);
     // Gather a few records, then more only while the page still has room: a page reads about the
     // objects it returns (plus the long-lived ones spanning its start), never the whole session.
-    const tool = summary.tool;
     const max = view === "timeline" ? TIMELINE_GATHER : RAW_GATHER;
     for (let want = Math.min(PAGE_FIRST_GATHER, max); ; want = Math.min(want * 4, max)) {
       const recs = await recordsAfter(detail, after, want + 1, this.loadRecords);
-      const head = recs.slice(0, want);
-      const next = (consumed: number): string | null => {
-        const last: SessionRecord | undefined = head[consumed - 1];
-        return consumed < recs.length && last !== undefined ? encodePosCursor(last.pos) : null;
-      };
-      const page =
-        view === "timeline"
-          ? fitHead(
-              head.map((r) => this.agentEntry(tool, r.rec, r.key, r.pos.t)),
-              cap,
-              (entries, consumed) => ({ view: "timeline" as const, kind: "agent" as const, id, entries, next_cursor: next(consumed) }),
-            )
-          : fitHead(
-              head.map((r) => ({ source_key: r.key, signal: r.rec.signal, resource: r.rec.resource, record: r.rec.raw })),
-              cap,
-              (records, consumed) => ({ view: "raw" as const, kind: "agent" as const, id, records, next_cursor: next(consumed) }),
-            );
-      const returned = page.view === "timeline" ? page.entries.length : page.records.length;
+      const head = recs.slice(0, want).map((r): PageRecord => ({ key: r.key, at: r.pos.t, rec: r.rec, cursor: () => encodePosCursor(r.pos) }));
+      const page = recordsPage(view, summary.tool, id, head, recs.length > want, cap);
+      const returned = page.view === "timeline" ? page.entries.length : page.view === "raw" ? page.records.length : 0;
       if (returned < head.length || recs.length <= want || want >= max) return page;
     }
-  }
-
-  /** The compact session summary: counts, totals, insights, the costliest turns and the first raw keys. */
-  private sessionView(s: SessionSummary, detail: SessionDetail, sections?: readonly InsightSection[]): SessionView {
-    const agg = lifetimeAgg(detail);
-    const keys = [...new Set(detail.entries.map((e) => e.k))].toSorted();
-    const tokens = turnTokens(detail.turns);
-    const turns = Object.entries(detail.turns)
-      .map(([turn_id, t]) => ({
-        turn_id,
-        started_at: new Date(t.first_at).toISOString(),
-        duration_ms: Math.max(0, t.last_at - t.first_at),
-        prompts: t.prompts,
-        tool_calls: t.tool_calls,
-        errors: t.errors,
-        totals: tokens.get(turn_id)?.totals ?? t.totals,
-        tokens_from: tokens.get(turn_id)?.from ?? ("records" as const),
-        effort: t.effort,
-      }))
-      .toSorted((a, b) => b.totals.cost_usd - a.totals.cost_usd || b.totals.requests - a.totals.requests || (a.turn_id < b.turn_id ? -1 : 1));
-    return {
-      tool: s.tool,
-      session_id: s.session_id,
-      service_name: s.service_name,
-      worktree: s.worktree,
-      repo: s.repo,
-      branch: s.branch,
-      location_source: s.location_source,
-      started_at: s.started_at,
-      last_seen_at: s.last_seen_at,
-      duration_ms: Math.max(0, Date.parse(s.last_seen_at) - Date.parse(s.started_at)),
-      prompt_count: s.prompt_count,
-      command_count: s.command_count,
-      turn_count: s.turn_count,
-      tool_call_count: s.tool_call_count,
-      error_count: s.error_count,
-      totals: s.totals,
-      by_model: s.by_model,
-      insights: pickSections(toInsights(agg), sections),
-      turns: { count: turns.filter((t) => t.turn_id !== NONE).length, top: turns.slice(0, SUMMARY_TURNS) },
-      raw_keys: keys.slice(0, SUMMARY_RAW_KEYS),
-      raw_keys_total: keys.length,
-      raw_keys_truncated: keys.length > SUMMARY_RAW_KEYS,
-    };
-  }
-
-  private agentEntry(tool: AgentTool, rec: DecodedRecord, sourceKey: string, at: number): TimelineEntry {
-    const info = classify(tool, rec);
-    const row = tokenRow(tool, rec, sourceKey);
-    return {
-      at: new Date(at).toISOString(),
-      type: info.type,
-      name: info.name,
-      duration_ms: info.durationMs === null ? null : Math.max(0, info.durationMs),
-      model: info.model,
-      tool_name: info.toolName,
-      success: info.success,
-      tokens: row === null ? null : toTokens(totalsOfRow(row)),
-      text: info.text === null ? null : truncate(info.text, TEXT_MAX),
-      trace_id: rec.traceId,
-      span_id: rec.spanId,
-      source_key: sourceKey,
-    };
   }
 
   /** Scans app logs and traces, newest hour first within the search window cap, for one trace id. */

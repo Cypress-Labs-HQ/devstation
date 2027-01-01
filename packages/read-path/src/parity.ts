@@ -4,6 +4,7 @@
  * parity harness (read-path/test/parity) both use it, so "equal" means the same thing in both.
  */
 import type { BackendTool } from "@devstation/contracts";
+import { comparableGet } from "./parity-get.ts";
 
 /** A numeric field allowed to differ by `rel` (relative to the larger magnitude) or `abs`. */
 export interface Tolerance {
@@ -25,11 +26,20 @@ export interface Diff {
  * a 1e-9 USD grid (Math.round per row, exact integer sums); ClickHouse sums the same nano-dollars, so
  * the measured difference is 0 (STATUS.md M5). The plan's bound, 1e-6 relative, covers the one case
  * where they can part: a row whose cost × 1e9 lands exactly on .5 (floor(x + 0.5) vs Math.round).
+ * telemetry_get also normalizes keys, summary stages, same-millisecond order, page cuts and raw
+ * records before the diff (`parity-get.ts`).
  */
 export const TOLERANCES: Readonly<Record<BackendTool, readonly Tolerance[]>> = {
   token_spend: [{ path: /(^|\.)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
   telemetry_list: [{ path: /(^|\.)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
+  telemetry_get: [{ path: /(^|\.|_)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
 };
+
+/** The differences between two answers of `tool`, after its documented normalization. */
+export function diffAnswers(tool: BackendTool, index: unknown, clickhouse: unknown, max = 50): Diff[] {
+  const [a, b] = tool === "telemetry_get" ? comparableGet(index, clickhouse) : [index, clickhouse];
+  return diffOutputs(a, b, TOLERANCES[tool], max);
+}
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const bare = (path: string): string => path.replaceAll(/\[\d+\]/g, "");
@@ -48,6 +58,8 @@ export function diffOutputs(index: unknown, clickhouse: unknown, tolerances: rea
     if (out.length >= max) return;
     if (Object.is(a, b)) return;
     if (typeof a === "number" && typeof b === "number") {
+      // -0 and 0 are one JSON value.
+      if (a === b) return;
       if (!withinTolerance(path, a, b, tolerances)) out.push({ path, index: a, clickhouse: b });
       return;
     }
@@ -83,6 +95,9 @@ interface ListItemLike {
   last_seen_at?: unknown;
 }
 
+/** A summary answer's `session.last_seen_at` (ms); null for other answers. */
+const lastSeenOf = (o: unknown): number | null => (isObj(o) && isObj(o.session) && typeof o.session.last_seen_at === "string" ? Date.parse(o.session.last_seen_at) : null);
+
 const itemsOf = (o: unknown): ListItemLike[] => (isObj(o) && Array.isArray(o.items) ? o.items.filter(isObj) : []);
 const keyOf = (i: ListItemLike): string => `${String(i.tool)}/${String(i.session_id)}`;
 const recent = (i: ListItemLike | undefined, horizon: number): boolean => typeof i?.last_seen_at === "string" && Date.parse(i.last_seen_at) >= horizon;
@@ -93,11 +108,17 @@ const recent = (i: ListItemLike | undefined, horizon: number): boolean => typeof
  *   `SETTLE_MS` on either side. A recent session also moves the order and can push a settled one off
  *   the page, so with one, order and presence differences are unsettled too.
  * - token_spend: the window ends within `SETTLE_MS` of now.
+ * - telemetry_get: the session's last record (`latestMs`, from the caller; the summary's own
+ *   `last_seen_at` on either side) is within `SETTLE_MS` of now.
  */
-export function verdict(tool: BackendTool, index: unknown, clickhouse: unknown, nowMs: number): { verdict: Verdict; diffs: Diff[] } {
-  const diffs = diffOutputs(index, clickhouse, TOLERANCES[tool]);
+export function verdict(tool: BackendTool, index: unknown, clickhouse: unknown, nowMs: number, latestMs: number | null = null): { verdict: Verdict; diffs: Diff[] } {
+  const diffs = diffAnswers(tool, index, clickhouse);
   if (diffs.length === 0) return { verdict: "equal", diffs };
   const horizon = nowMs - SETTLE_MS;
+  if (tool === "telemetry_get") {
+    const seen = [latestMs, lastSeenOf(index), lastSeenOf(clickhouse)].filter((x): x is number => x !== null && Number.isFinite(x));
+    return { verdict: seen.some((x) => x >= horizon) ? "unsettled" : "differed", diffs };
+  }
   if (tool === "token_spend") {
     const to = isObj(index) && typeof index.to === "string" ? Date.parse(index.to) : Number.NaN;
     return { verdict: Number.isNaN(to) || to >= horizon ? "unsettled" : "differed", diffs };

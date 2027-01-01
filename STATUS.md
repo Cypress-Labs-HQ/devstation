@@ -1945,3 +1945,139 @@ select tests, `ch-dims` session discovery. Int: the parity suite above; the M4 a
 Both flags stay `index`. Then in Settings set both `read_path.backend.*` to `shadow`; after a day of use check
 `devstation doctor` (`read_backends`: differed 0) and `parity.log`. Then set them to `clickhouse`. Rollback: set
 them back to `index` (live, no restart).
+
+## ClickHouse M6: `telemetry_get` on ClickHouse (2027-01-01, branch `feat/clickhouse-m6`)
+
+Plan: `docs/plans/clickhouse.md` §3 and milestone M6. Follows M5; no migration.
+
+**Flag** `read_path.backend.telemetry_get`: `index` (default) | `clickhouse` | `shadow`, live, in Settings, listed in
+`BACKEND_TOOLS`, so `doctor`'s `read_backends` check covers it (unit test). One flag for the four views: no view needed
+its own (every view is equal on the harness and live, below). Kind app always reads the archive.
+
+**Backend** (`read-path/src/ch-session.ts`, `ch-records.ts`):
+- Summary and turns: ClickHouse returns the session's records with only the attributes the fold reads
+  (`FOLD_ATTRIBUTE_KEYS`, derived from `normalize.ts`'s key lists minus the display-only text), each row becomes the
+  index's `DecodedRecord` (`rowToDecodedRecord`), and the index's own fold (`buildDelta`/`applyDelta`/
+  `canonicalDetail`), summary stages, turn and prompt code run on them (`session-views.ts`, moved out of
+  `queries.ts` and shared). A property test checks that folding only those attributes gives the same fold and
+  prompts as folding all of them.
+- Timeline and raw: SQL pages over `(Timestamp, rec_hash, table)`, at most 301 (timeline) or 101 (raw) whole rows a
+  page, then the index's page fitting (`recordsPage`). Raw records are rebuilt as OTLP JSON from the row.
+- Session membership as the index has it: own records by the index's session id, plus records without one on a
+  trace the session owns (the earliest record naming a session), as M5's orphan rule. Claude's id is read from the
+  `session_id` column, Codex's from the attributes (`conversation.id`, else `thread_id`).
+- Input errors (unknown session, bad cursor) are answers, not ClickHouse failures: no fallback in `clickhouse`
+  mode, compared as `{error}` in shadow.
+- Object keys: hour locators `agent/<tool>/<signal>/YYYY/MM/DD/HH/`. A span's hour is the hour it ended, when the
+  SDK exported it; turn spans run for hours, so the start hour was 2 h off on the harness.
+
+**Cursors.** Timeline and raw cursors are per backend (`get-cursors.ts`): the index's `{p:{t,k,i}}`, ClickHouse's
+`{c:{n,h,s}}` (nanoseconds, `rec_hash`, table). A cursor is always answered by the backend that issued it, whatever
+the flag says (`ReadBackends.runOn`). So a flag flipped mid-paging continues that backend's pages, and the pages
+join to exactly that backend's whole answer (int test, all four flip directions). A ClickHouse cursor while
+ClickHouse is off, failing or hanging is a 400 (`BadRequestError`): "this cursor was issued by the ClickHouse
+backend, which cannot answer now (…); start again without a cursor". It is never answered with the index's page.
+Each backend's decoder also refuses the other's cursor with a 400 that says the same. Turns cursors are offsets and
+are shared, so they are compared in shadow. Shadow does not compare cursored timeline or raw calls: it counts them
+as `skipped_cursor`, shown in `doctor` as "N cursor calls not compared".
+
+**Tolerances** (`read-path/src/parity-get.ts`, used by shadow and the harness through `diffAnswers`):
+- Keys (`raw_keys`, `source_key`, raw `key`): match when tool and signal agree and the hours are at most 1 h apart.
+  `raw_keys_total` and `raw_keys_truncated` count objects on one side and hours on the other, so they are not
+  compared. A truncated list is compared by its first key.
+- Summary stages: shorter keys can fit a fuller stage, so both sides are compared at the leaner stage.
+- Timeline and raw: records of one millisecond may come in any order. When a page is cut by the cap at a different
+  record, the shorter page must say there is more, and the last millisecond run is not compared.
+- Raw records are compared as the exporter stores them: values as text, the log time fix, lowercase ids, no all-zero
+  ids, a key sent twice once with its last value; observed time, `eventName`, dropped counts and flags left out.
+- Turns: exact. The Codex prompt is found within ±5 s (`PROMPT_SLACK_MS`) on both sides, by the same code.
+- `cost_usd` within 1e-6 relative. Everything else is exact.
+- Verdict: `unsettled` when the session's last record (the index's `last_seen_at`) is within 10 minutes.
+
+**Found and fixed:**
+- Reader (M5, `ch-read.ts`): an exception was detected by `text.includes("__exception__")` anywhere in the body,
+  so a live session whose tool input quoted `ch-read.ts` itself failed as "Code: 62 Syntax error". Only a line
+  that starts with the marker (or `Code: N.`) is an exception now; record text is data. Unit test with that text.
+- Codex spans that send `thread.id` or `outcome` twice (live: 2 sessions) hold one map entry in ClickHouse. The raw
+  tolerance keeps the last value, as the exporter does.
+- `diffOutputs` (M5): -0 and 0 differed (a JSON copy turns -0 into 0); found by the M5 JSON-copy property on a new
+  seed.
+- Harness generator: records repeated to the nanosecond are one row in ClickHouse (the `rec_hash` dedupe) and two
+  in the index, so generated events carry `event.sequence`, as Claude Code's do. Spans are written in the hour they
+  end, as the exporter does. Logs are written in time order, and same-millisecond events a nanosecond apart: with
+  two prompts of one turn in one millisecond, the index took the first in the file and ClickHouse the first by
+  `(Timestamp, rec_hash)`; they agree when the SDK's times follow its send order, as real ones do.
+- Speed: under `FINAL` the server does not move conditions to PREWHERE, so the session queries read every row of the
+  tool with its attribute maps (1.2 GB for the largest session). The cheap conditions (sort key, TraceId, position)
+  are now an explicit PREWHERE (safe under FINAL, because rows with one sort key are copies of one record). Claude's
+  session id comes from the `session_id` column, not the map. First page of the largest session: 1.0 s → 0.26 s
+  server time.
+
+**Parity harness** (`daemon/test/parity/`):
+- Property: every session of generated archives, all four views: summary with random `sections`, turns on every
+  page, timeline and raw followed on each backend's own cursors. Both first pages and both whole streams must
+  compare equal. Each record is returned once: the pages put together equal one unbounded page. Every page must be
+  ≤ the cap (caps 1.5 KB to 50 KB).
+- The generator now also makes Claude turns (`prompt.id`), mid-turn prompts, prompt, tool input and output text,
+  and records that share a millisecond.
+- A long-session test: Claude with 1,020 records over 3 hours and Codex with 400 records, mostly orphans. It
+  checks every view at three caps, the four flag flips mid-paging, and shadow counts (3 compared, 3 equal,
+  1 `skipped_cursor`). A ClickHouse cursor with ClickHouse turned off gives a 400.
+- `PARITY_RUNS`: 60 clean for the whole suite; 150 clean for the get property and the long-session tests.
+
+**Live parity** (read-only: S3 index reads; ClickHouse SELECTs as the writer with `readonly=1`; counts only, no
+content):
+25 sessions (22 Claude, 3 Codex) over 30 days, every view: 173 answers, 164 equal, 9 unsettled,
+0 differed.
+- Summary (default sections, and all sections): 23 + 23 equal, 2 + 2 unsettled.
+- Turns: first pages 24 equal, 1 unsettled; later pages 6 equal, 4 unsettled.
+- First pages of timeline and raw: 25 + 25 equal.
+- Whole streams on each backend's own cursors: timeline 21 equal, raw 17 equal. The sessions over 40 pages were not
+  followed (4 timeline, 8 raw).
+- Every unsettled answer is one of the two sessions active during the run, where ClickHouse held newer records
+  than the index (`last_seen_at`, counts, the last turn).
+- Timings p50 (max), index vs ClickHouse:
+  - summary 4 ms (22) vs 76 ms (1,933);
+  - turns first page 7 ms (132) vs 62 ms (1,901);
+  - timeline first page 32 ms (85) vs 64 ms (284);
+  - raw first page 4 ms (82) vs 64 ms (348).
+- Before the PREWHERE fix, ClickHouse took 370–440 ms p50 (2.9 s max).
+- The maximum is the largest session (101k records):
+  - 0.6 s server time and 102 MB of fold attributes, mostly `tool_parameters` and prompts;
+  - 0.5 s to parse the JSON rows;
+  - 0.6 s to fold.
+  - Under the 5 s shadow box and the 15 s serve timeout.
+- Map decoding, measured: reading the attribute maps of the 94k log rows of that session costs about 80 ms server
+  time, but without PREWHERE every row of the tool was read (1.2 GB). The remaining cost is the volume of fold
+  attributes. Materialized fold columns would cut it; that is a schema change and was left out.
+
+**Tests.**
+- `get-backend.test.ts`: cursor round trip (property), cross-backend refusals, `runOn` for every flag, off, failing
+  and hanging, input errors in both modes, the verdict's settle rule, the doctor line.
+- `parity-get.test.ts`: every tolerance, plus the cases it must still catch.
+- `fold-keys.test.ts`: a fold over only the `FOLD_ATTRIBUTE_KEYS` attributes is the same fold (property).
+- `daemon/test/ch-records.test.ts`: ClickHouse rows built by `ch-rows.ts` from generated OTLP read the same to every
+  normalize function as the index's decoded records, and their raw records project equal (property). It bites:
+  changing the duration or body mapping fails it.
+- `ch-read.test.ts`: exception lines vs record text. Int: the parity suite above.
+
+**Deviations from the plan.**
+- Summary and turns fold the records in TypeScript; they do not use `v_sessions`/`v_turns` SQL. The result is exact
+  by construction, and the SQL port of the insights is M8's. Cost: every summary and turns call reads the session's
+  fold attributes (100 MB for the largest live session, about 2 s end to end).
+- Raw "record content exact" holds for what the exporter stores. Typed values, observed time and `eventName` are
+  not in ClickHouse.
+- The hour locator of a span is its end hour.
+- ClickHouse matches a session id as given and lowercased. Ids that the index merges by sanitizing
+  (`sanitizeSegment`) stay apart (0 live).
+- Claude's session id is the `session_id` column. It differs from the index's `session.id` only for a Claude record
+  with no `session.id` and a `conversation.id` or `thread_id` (Claude Code sends neither; 0 live).
+- Shadow skips cursored timeline and raw calls (above).
+- Records in one millisecond: each backend keeps its own order (index: object and position; ClickHouse:
+  nanosecond, then `rec_hash`). A turn's prompt is the first prompt in that order, so two prompts of one turn in one
+  millisecond and out of time order in the file could pick different text (not seen live).
+
+**Deploy (owner).** Merge and restart devstationd (no migration, no `devstation up` needed). `telemetry_get` stays on
+`index`. Set `read_path.backend.telemetry_get` to `shadow`, use it for a day, check `doctor` (`read_backends`:
+differed 0) and `parity.log`, then set it to `clickhouse`. Rollback: set it back to `index` (live). A client holding
+a ClickHouse cursor then gets a 400 telling it to start again.

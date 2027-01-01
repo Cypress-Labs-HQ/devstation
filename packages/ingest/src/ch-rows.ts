@@ -22,7 +22,7 @@
  *   end minus start in unsigned 64-bit arithmetic;
  * - `SpanKind` and `StatusCode` are Go's enum names ("Internal", "Error").
  */
-import { AGENT_IDENTITY_ATTRS } from "@devstation/contracts";
+import { AGENT_IDENTITY_ATTRS, EVENT_TIMESTAMP, EVENT_TIMESTAMP_ATTR, eventTimestampNanos } from "@devstation/contracts";
 import { goSortFunc } from "./go-sort.ts";
 
 /** An attribute map as ordered key/value pairs: order and duplicates are part of the row. */
@@ -174,19 +174,10 @@ export function clickhouseRedactProcessor(): Record<string, unknown> {
  * as Codex writes it), so both stores put the record at the same millisecond. The pattern is the guard
  * on both sides: OTTL's `Time` and `Date.parse` agree on every string it admits that is a real
  * calendar time, and both refuse the rest (day 31 of a short month, hour 24, second 60), which then
- * keep the observed time.
+ * keep the observed time. The rule itself is in contracts (`eventTimestampNanos`), shared with the
+ * read path's raw-record parity.
  */
-export const EVENT_TIMESTAMP_ATTR = "event.timestamp";
-const EVENT_TIMESTAMP = /^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/;
-
-/** Unix nanoseconds of an `event.timestamp` value the time fix accepts, else null. */
-export function eventTimestampNanos(value: string): bigint | null {
-  if (!EVENT_TIMESTAMP.test(value)) return null;
-  const ms = Date.parse(value);
-  // Date.parse rolls some invalid times over (hour 24 is the next midnight); Go's parser refuses them.
-  if (Number.isNaN(ms) || new Date(ms).toISOString() !== value) return null;
-  return BigInt(ms) * 1_000_000n;
-}
+export { EVENT_TIMESTAMP_ATTR, eventTimestampNanos };
 
 /** The collector processor for the time fix (logs only; spans always carry their start time). */
 export function clickhouseTimeProcessor(): Record<string, unknown> {

@@ -12453,11 +12453,21 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "telemetry_get": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
                     }
                   },
                   "required": [
                     "telemetry_list",
-                    "token_spend"
+                    "token_spend",
+                    "telemetry_get"
                   ],
                   "additionalProperties": false
                 }
@@ -13232,11 +13242,21 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "telemetry_get": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
                     }
                   },
                   "required": [
                     "telemetry_list",
-                    "token_spend"
+                    "token_spend",
+                    "telemetry_get"
                   ],
                   "additionalProperties": false
                 }
@@ -13750,11 +13770,21 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "telemetry_get": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
                     }
                   },
                   "required": [
                     "telemetry_list",
-                    "token_spend"
+                    "token_spend",
+                    "telemetry_get"
                   ],
                   "additionalProperties": false
                 }
@@ -14268,11 +14298,21 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "telemetry_get": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
                     }
                   },
                   "required": [
                     "telemetry_list",
-                    "token_spend"
+                    "token_spend",
+                    "telemetry_get"
                   ],
                   "additionalProperties": false
                 }
@@ -14357,6 +14397,7 @@
                   "mcp.sql_enabled",
                   "read_path.backend.telemetry_list",
                   "read_path.backend.token_spend",
+                  "read_path.backend.telemetry_get",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14447,6 +14488,7 @@
               "mcp.sql_enabled",
               "read_path.backend.telemetry_list",
               "read_path.backend.token_spend",
+              "read_path.backend.telemetry_get",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -14504,6 +14546,7 @@
                   "mcp.sql_enabled",
                   "read_path.backend.telemetry_list",
                   "read_path.backend.token_spend",
+                  "read_path.backend.telemetry_get",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14583,6 +14626,7 @@
                           "mcp.sql_enabled",
                           "read_path.backend.telemetry_list",
                           "read_path.backend.token_spend",
+                          "read_path.backend.telemetry_get",
                           "notifications.enabled",
                           "ports.daemon",
                           "ports.otlp_http",
@@ -14725,6 +14769,7 @@
               "mcp.sql_enabled",
               "read_path.backend.telemetry_list",
               "read_path.backend.token_spend",
+              "read_path.backend.telemetry_get",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -14782,6 +14827,7 @@
                   "mcp.sql_enabled",
                   "read_path.backend.telemetry_list",
                   "read_path.backend.token_spend",
+                  "read_path.backend.telemetry_get",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -15323,11 +15369,21 @@
                             "clickhouse",
                             "shadow"
                           ]
+                        },
+                        "telemetry_get": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
                         }
                       },
                       "required": [
                         "telemetry_list",
-                        "token_spend"
+                        "token_spend",
+                        "telemetry_get"
                       ],
                       "additionalProperties": false
                     }
@@ -15841,11 +15897,21 @@
                             "clickhouse",
                             "shadow"
                           ]
+                        },
+                        "telemetry_get": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
                         }
                       },
                       "required": [
                         "telemetry_list",
-                        "token_spend"
+                        "token_spend",
+                        "telemetry_get"
                       ],
                       "additionalProperties": false
                     }
@@ -16359,11 +16425,21 @@
                             "clickhouse",
                             "shadow"
                           ]
+                        },
+                        "telemetry_get": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
                         }
                       },
                       "required": [
                         "telemetry_list",
-                        "token_spend"
+                        "token_spend",
+                        "telemetry_get"
                       ],
                       "additionalProperties": false
                     }
@@ -16448,6 +16524,7 @@
                       "mcp.sql_enabled",
                       "read_path.backend.telemetry_list",
                       "read_path.backend.token_spend",
+                      "read_path.backend.telemetry_get",
                       "notifications.enabled",
                       "ports.daemon",
                       "ports.otlp_http",

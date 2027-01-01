@@ -35,13 +35,13 @@ const num = (n: number): string => {
   if (!Number.isFinite(n)) throw new Error(`not a finite price: ${n}`);
   return String(n);
 };
-const str = (s: string): string => `'${s.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+export const sqlString = (s: string): string => `'${s.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
 
 /** `CODEX_PRICES` as rows (model, the four rates, the four long-context rates or 0). */
 export function codexPricesSql(): string {
   const rows = Object.entries(CODEX_PRICES)
     .toSorted(([a], [b]) => (a < b ? -1 : 1))
-    .map(([m, p]) => `tuple(${[str(m), ...[p.input, p.cached_input, p.cache_write, p.output, p.long?.input ?? 0, p.long?.cached_input ?? 0, p.long?.cache_write ?? 0, p.long?.output ?? 0].map(num)].join(", ")})`);
+    .map(([m, p]) => `tuple(${[sqlString(m), ...[p.input, p.cached_input, p.cache_write, p.output, p.long?.input ?? 0, p.long?.cached_input ?? 0, p.long?.cache_write ?? 0, p.long?.output ?? 0].map(num)].join(", ")})`);
   return `SELECT p.1 AS model, p.2 AS input, p.3 AS cached, p.4 AS cache_write, p.5 AS output, p.6 AS long_input, p.7 AS long_cached, p.8 AS long_cache_write, p.9 AS long_output
     FROM (SELECT arrayJoin([${rows.join(", ")}]) AS p)`;
 }
@@ -51,7 +51,7 @@ export function codexPricesSql(): string {
  * `thread_id`. (The materialized `session_id` column also takes `session.id` for Codex, which some Codex
  * spans carry without a conversation id: the index does not count them as the session's.)
  */
-function sidOf(attrs: string): string {
+export function sidOf(attrs: string): string {
   return `multiIf(tool = 'claude-code', ${attrs}['session.id'], ${attrs}['conversation.id'] != '', ${attrs}['conversation.id'], ${attrs}['thread_id'])`;
 }
 

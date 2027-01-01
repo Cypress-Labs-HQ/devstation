@@ -11,11 +11,12 @@
  *   await h.stop();                                 // afterAll
  *
  * A new tool's backend joins by adding its ClickHouse class to `Loaded` (and its tolerances to
- * `TOLERANCES`); the archive generator (archive.ts) grows with the records the tool reads.
+ * `TOLERANCES`, its normalization to `diffAnswers`); the archive generator (archive.ts) grows with the
+ * records the tool reads. M6 (`telemetry_get`) needed neither a new class (`ChQueries.get`) nor new records.
  */
 import { ConfigSchema, type AgentTool, type BackendTool, type DevstationConfig, type Logger } from "@devstation/contracts";
 import { CLICKHOUSE, DIM_TABLES, RAW_TABLES, codexPriceRows, locateSessions, rebuildFromArchive, syncCodexPrices, type ChClient } from "@devstation/ingest";
-import { CODEX_PRICES, ChQueries, Indexer, LONG_CONTEXT_THRESHOLD, Queries, TOLERANCES, diffOutputs, httpChReader, type ChReader, type Diff, type SessionLocator } from "@devstation/read-path";
+import { CODEX_PRICES, ChQueries, Indexer, LONG_CONTEXT_THRESHOLD, Queries, diffAnswers, httpChReader, type ChReader, type Diff, type SessionLocator } from "@devstation/read-path";
 import { MemoryStore } from "@devstation/store";
 import type { Archive } from "./archive.ts";
 import { startClickHouse, type ThrowawayClickHouse } from "./clickhouse.ts";
@@ -34,6 +35,8 @@ class FixedClock {
 
 export interface Loaded {
   config: DevstationConfig;
+  clock: { now(): Date };
+  log: Logger;
   store: MemoryStore;
   /** The index backend over the indexed archive. */
   index: Queries;
@@ -89,12 +92,14 @@ export class ParityHarness {
     const reader = httpChReader(() => target, { timeoutMs: 10_000 });
     return {
       config,
+      clock,
+      log: quiet,
       store,
       index: new Queries({ store, clock, config, log: quiet }),
       clickhouse: new ChQueries({ reader, clock, config }),
       writer,
       reader,
-      diff: (tool, a, b) => diffOutputs(a, b, TOLERANCES[tool]),
+      diff: (tool, a, b) => diffAnswers(tool, a, b),
     };
   }
 

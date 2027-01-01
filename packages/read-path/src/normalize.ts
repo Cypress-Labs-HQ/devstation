@@ -138,6 +138,26 @@ const CODEX = {
   failed: "response.failed",
 } as const;
 
+/** Attribute values only the timeline shows: no count, total, turn or insight reads them. */
+const DISPLAY_ONLY: ReadonlySet<string> = new Set([CLAUDE.response, CLAUDE.error, CLAUDE.toolInput, CODEX.output_text, CODEX.error]);
+
+function stringsOf(v: unknown): string[] {
+  if (typeof v === "string") return [v];
+  if (Array.isArray(v)) return v.flatMap(stringsOf);
+  return typeof v === "object" && v !== null ? Object.values(v).flatMap(stringsOf) : [];
+}
+
+/**
+ * The record and resource attribute keys a session's fold reads (counts, totals, turns and their
+ * prompts, insights, location tags): every field name above but the display-only text, plus the
+ * resource attributes. ClickHouse's session fold fetches only these (`ch-session.ts`); a field added
+ * above is fetched with no other change. Also holds non-key constants (event names, prefixes), which
+ * match no attribute and cost nothing.
+ */
+export const FOLD_ATTRIBUTE_KEYS: readonly string[] = [...new Set([...stringsOf(CLAUDE), ...stringsOf(CODEX), ...Object.values(RESOURCE_ATTRS)])]
+  .filter((k) => k !== "" && !DISPLAY_ONLY.has(k))
+  .toSorted();
+
 // ---------------------------------------------------------------- Codex price table
 
 export interface CodexPrice {

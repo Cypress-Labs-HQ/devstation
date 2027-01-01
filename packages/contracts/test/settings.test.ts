@@ -39,13 +39,13 @@ const validSettings = fc
     ports: portSet,
     aws: fc.boolean(),
     host: fc.constantFrom("localhost", "127.0.0.1"),
-    backends: fc.array(fc.constantFrom(...READ_BACKENDS), { minLength: 2, maxLength: 2 }),
+    backends: fc.array(fc.constantFrom(...READ_BACKENDS), { minLength: 3, maxLength: 3 }),
   })
   .map((r): Partial<Record<SettingPath, number | boolean | string | null>> => {
     const [p0, p1, p2, p3, p4, p5, p6, p7] = r.ports as [number, number, number, number, number, number, number, number];
     const [a, i, ap, t] = r.days as [number, number, number, number];
     const [b, f, l, s, q] = r.warn as [number, number, number, number, number];
-    const [bl, bs] = r.backends as [string, string];
+    const [bl, bs, bg] = r.backends as [string, string, string];
     return {
       "retention.agent_days": a,
       "retention.index_days": i,
@@ -61,6 +61,7 @@ const validSettings = fc
       "notifications.enabled": r.notify,
       "read_path.backend.telemetry_list": bl,
       "read_path.backend.token_spend": bs,
+      "read_path.backend.telemetry_get": bg,
       "ports.daemon": p0,
       "ports.otlp_http": p1,
       "ports.otlp_grpc": p2,

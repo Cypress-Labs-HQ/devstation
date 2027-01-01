@@ -1,5 +1,6 @@
 /**
- * The ClickHouse backends of `telemetry_list` (kind agent) and `token_spend` (M5). They gather
+ * The ClickHouse backends of `telemetry_list` (kind agent) and `token_spend` (M5), and of
+ * `telemetry_get` kind agent (M6, `ch-session.ts`). They gather
  * sessions and token sums with the SQL of `ch-sql.ts`, then page, group and cap with the index's own
  * code (`list-spend.ts`), so their outputs are byte-compatible with the index's.
  *
@@ -20,6 +21,8 @@ import {
   type Clock,
   type DevstationConfig,
   type SessionListItem,
+  type TelemetryGetInput,
+  type TelemetryGetOutput,
   type TelemetryListInput,
   type TelemetryListOutput,
   type TokenSpendInput,
@@ -28,6 +31,7 @@ import {
 } from "@devstation/contracts";
 import { decodeCursor } from "./cap.ts";
 import type { ChReader } from "./ch-read.ts";
+import { ChSessions } from "./ch-session.ts";
 import { listSql, rollupDaysSql, spendSql } from "./ch-sql.ts";
 import { daysBetween } from "./index-core.ts";
 import { SpendGroups, agentListPage, spendDays, type ListedSession } from "./list-spend.ts";
@@ -91,9 +95,16 @@ interface ChSession extends ListedSession {
 
 export class ChQueries {
   private readonly d: ChQueryDeps;
+  private readonly sessions: ChSessions;
 
   constructor(d: ChQueryDeps) {
     this.d = d;
+    this.sessions = new ChSessions({ reader: d.reader, clock: d.clock });
+  }
+
+  /** `telemetry_get` kind agent. Kind app is the index's alone. */
+  get(input: TelemetryGetInput, capBytes = this.d.config.mcp.response_cap_bytes, signal?: AbortSignal): Promise<TelemetryGetOutput> {
+    return this.sessions.get(input, capBytes, signal);
   }
 
   private window(input: { from?: string | undefined; to?: string | undefined }): { from: number; to: number } {

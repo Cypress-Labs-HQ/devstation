@@ -8,11 +8,20 @@
  *   never while ClickHouse is marked unhealthy, and every error it raises is caught and counted. The
  *   two answers are compared (`parity.ts`); a difference goes to `parity.log`.
  *
+ * An input's own error (unknown session, bad cursor: `NotFoundError`, `BadRequestError`, `ZodError`)
+ * is the backend's answer, not a failure: rethrown as it is when ClickHouse serves, and compared
+ * (as an error) in shadow mode.
+ *
+ * `runOn` answers a call from the backend a cursor names, whatever the flag (telemetry_get's timeline
+ * and raw cursors can be read only by the backend that issued them): no shadow run, counted as
+ * `skipped_cursor` unless the flag already picks that backend.
+ *
  * `status()` is what `doctor` shows: per tool, the backend and the shadow counters and timings.
  */
 import fs from "node:fs";
 import path from "node:path";
-import { BACKEND_TOOLS, type BackendTool, type DevstationConfig, type Logger, type ParityStatus, type ReadBackend, type Timing, type ToolParity } from "@devstation/contracts";
+import { BACKEND_TOOLS, BadRequestError, NotFoundError, type BackendTool, type DevstationConfig, type Logger, type ParityStatus, type ReadBackend, type Timing, type ToolParity } from "@devstation/contracts";
+import { z } from "zod";
 import { verdict, type Diff, type Verdict } from "./parity.ts";
 
 /** A shadow query is abandoned after this long. */
@@ -63,6 +72,7 @@ interface Counters {
   timed_out: number;
   skipped_busy: number;
   skipped_unhealthy: number;
+  skipped_cursor: number;
   fallbacks: number;
   last_differed_at: string | null;
   last_differed_paths: string[];
@@ -81,6 +91,7 @@ const fresh = (): Counters => ({
   timed_out: 0,
   skipped_busy: 0,
   skipped_unhealthy: 0,
+  skipped_cursor: 0,
   fallbacks: 0,
   last_differed_at: null,
   last_differed_paths: [],
@@ -95,6 +106,20 @@ class Timeout extends Error {}
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 300);
 
 export type ChRun<I, O> = (input: I, signal: AbortSignal) => Promise<O>;
+
+/** An error that answers the input (unknown id, bad cursor), not a failure of the backend. */
+export function inputError(err: unknown): boolean {
+  return err instanceof NotFoundError || err instanceof BadRequestError || err instanceof z.ZodError;
+}
+
+export interface RunOptions<I> {
+  /**
+   * Shadow verdicts: the time (epoch ms) of the newest record behind the answer (telemetry_get: the
+   * session's last record), read only when the answers differ; a difference is unsettled when it is
+   * within SETTLE_MS of now.
+   */
+  latest?: (input: I) => Promise<number | null>;
+}
 
 export class ReadBackends {
   private readonly d: BackendsDeps;
@@ -122,7 +147,7 @@ export class ReadBackends {
   }
 
   /** `index(input)` or `clickhouse(input)` as the tool's backend says (see the module comment). */
-  async run<I, O>(tool: BackendTool, input: I, index: (input: I) => Promise<O>, clickhouse: ChRun<I, O>): Promise<O> {
+  async run<I, O>(tool: BackendTool, input: I, index: (input: I) => Promise<O>, clickhouse: ChRun<I, O>, opts: RunOptions<I> = {}): Promise<O> {
     const backend = this.backendOf(tool);
     if (backend === "index") return index(input);
     const c = this.c(tool);
@@ -134,6 +159,7 @@ export class ReadBackends {
       try {
         return await this.timed(c, (signal) => clickhouse(input, signal), this.d.serveTimeoutMs ?? SERVE_TIMEOUT_MS);
       } catch (err) {
+        if (inputError(err)) throw err;
         this.failure(c, tool, err);
         c.fallbacks += 1;
         return index(input);
@@ -142,12 +168,34 @@ export class ReadBackends {
     const started = this.now();
     const answer = await index(input);
     c.index.add(this.now() - started);
-    this.shadow(tool, c, input, answer, clickhouse);
+    this.shadow(tool, c, input, answer, clickhouse, opts);
     return answer;
   }
 
+  /**
+   * The answer of `serve`, the backend that issued the input's cursor, whatever the flag. ClickHouse
+   * off, failing or timing out: `unavailable(why)` is thrown (the index cannot continue its cursor).
+   */
+  async runOn<I, O>(tool: BackendTool, serve: "index" | "clickhouse", input: I, index: (input: I) => Promise<O>, clickhouse: ChRun<I, O>, unavailable: (why: string) => Error): Promise<O> {
+    const c = this.c(tool);
+    const flag = this.backendOf(tool);
+    if (serve === "index") {
+      if (flag !== "index") c.skipped_cursor += 1;
+      return index(input);
+    }
+    if (flag !== "clickhouse") c.skipped_cursor += 1;
+    if (!this.d.available || !this.d.config.clickhouse.enabled) throw unavailable(this.d.available ? "clickhouse.enabled is false in config.json" : "no ClickHouse backend in this server");
+    try {
+      return await this.timed(c, (signal) => clickhouse(input, signal), this.d.serveTimeoutMs ?? SERVE_TIMEOUT_MS);
+    } catch (err) {
+      if (inputError(err)) throw err;
+      this.failure(c, tool, err);
+      throw unavailable(c.last_error ?? "failed");
+    }
+  }
+
   /** Starts the background comparison; never throws, never awaited by the caller. */
-  private shadow<I, O>(tool: BackendTool, c: Counters, input: I, answer: O, clickhouse: ChRun<I, O>): void {
+  private shadow<I, O>(tool: BackendTool, c: Counters, input: I, answer: O, clickhouse: ChRun<I, O>, opts: RunOptions<I>): void {
     if (c.busy) {
       c.skipped_busy += 1;
       return;
@@ -159,8 +207,13 @@ export class ReadBackends {
     c.busy = true;
     const run = (async () => {
       try {
-        const other = await this.timed(c, (signal) => clickhouse(input, signal), this.d.shadowTimeoutMs ?? SHADOW_TIMEOUT_MS);
-        const v = verdict(tool, answer, other, this.now());
+        // An input error is ClickHouse's answer: compared, it differs from the index's.
+        const other = await this.timed(c, (signal) => clickhouse(input, signal), this.d.shadowTimeoutMs ?? SHADOW_TIMEOUT_MS).catch((err: unknown) => {
+          if (inputError(err)) return { error: errorText(err) };
+          throw err;
+        });
+        let v = verdict(tool, answer, other, this.now());
+        if (v.verdict !== "equal" && opts.latest !== undefined) v = verdict(tool, answer, other, this.now(), await opts.latest(input).catch(() => null));
         c.compared += 1;
         if (v.verdict === "equal") c.equal += 1;
         else this.record(tool, c, v.verdict, input, v.diffs);
@@ -251,6 +304,7 @@ export class ReadBackends {
           timed_out: c.timed_out,
           skipped_busy: c.skipped_busy,
           skipped_unhealthy: c.skipped_unhealthy,
+          skipped_cursor: c.skipped_cursor,
           fallbacks: c.fallbacks,
           last_differed_at: c.last_differed_at,
           last_differed_paths: c.last_differed_paths,
@@ -276,6 +330,7 @@ const ms = (t: Timing): string => (t.p50_ms === null ? "-" : `${t.p50_ms} ms`);
 const line = (t: ToolParity): string =>
   `${t.tool} ${t.backend}: ${t.compared} compared, ${t.equal} equal, ${t.unsettled} unsettled, ${t.differed} differed` +
   `${t.failed + t.timed_out > 0 ? `, ${t.failed} failed, ${t.timed_out} timed out` : ""}${t.fallbacks > 0 ? `, ${t.fallbacks} index fallbacks` : ""}` +
+  (t.skipped_cursor > 0 ? `, ${t.skipped_cursor} cursor calls not compared` : "") +
   `; p50 index ${ms(t.index)}, clickhouse ${ms(t.clickhouse)}${t.last_differed_paths.length > 0 ? `; last difference ${t.last_differed_at ?? ""} at ${t.last_differed_paths.join(", ")}` : ""}` +
   (t.last_error === null ? "" : `; last error: ${t.last_error}`);
 

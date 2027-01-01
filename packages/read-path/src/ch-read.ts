@@ -45,6 +45,9 @@ export function paramValue(v: ChParamValue): string {
 }
 
 /** ClickHouse over HTTP, read-only per request. `target` is read per call (null: not set up yet). */
+/** ClickHouse's marker of an exception sent after the first rows, or a bare error line. */
+const exceptionLine = (l: string): boolean => l.startsWith("__exception__") || l.startsWith('{"__exception__"') || /^Code: \d+\./.test(l);
+
 export function httpChReader(target: () => ChReadTarget | null, opts: { fetch?: typeof fetch; timeoutMs?: number } = {}): ChReader {
   const fetchImpl = opts.fetch ?? fetch;
   const timeoutMs = opts.timeoutMs ?? 20_000;
@@ -63,15 +66,17 @@ export function httpChReader(target: () => ChReadTarget | null, opts: { fetch?: 
       });
       const text = await res.text();
       const header = res.headers.get("X-ClickHouse-Exception-Code");
-      if (!res.ok || header !== null || text.includes("__exception__")) {
-        const code = header !== null ? Number(header) : Number(/Code: (\d+)\./.exec(text)?.[1] ?? Number.NaN);
-        const first = /Code: \d+\.[^\n]*/.exec(text)?.[0] ?? `HTTP ${res.status}`;
+      const lines = text.split("\n");
+      // An exception after the first rows starts a line of its own; a row is one JSON line, so
+      // record text that merely mentions an exception (an agent's tool input, say) is never one.
+      const at = lines.findIndex(exceptionLine);
+      if (!res.ok || header !== null || at >= 0) {
+        const tail = lines.slice(Math.max(at, 0)).join("\n");
+        const code = header !== null ? Number(header) : Number(/Code: (\d+)\./.exec(tail)?.[1] ?? Number.NaN);
+        const first = /Code: \d+\.[^\n]*/.exec(tail)?.[0] ?? `HTTP ${res.status}`;
         throw new ChReadError(`ClickHouse: ${first.slice(0, 300)}`, Number.isFinite(code) ? code : null);
       }
-      return text
-        .split("\n")
-        .filter((l) => l.trim() !== "")
-        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      return lines.filter((l) => l.trim() !== "").map((l) => JSON.parse(l) as Record<string, unknown>);
     },
   };
 }

@@ -388,6 +388,15 @@
                 "clickhouse",
                 "shadow"
               ]
+            },
+            "telemetry_get": {
+              "default": "index",
+              "type": "string",
+              "enum": [
+                "index",
+                "clickhouse",
+                "shadow"
+              ]
             }
           },
           "additionalProperties": false

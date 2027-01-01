@@ -188,3 +188,21 @@ export function nanosToIso(nanos: string | undefined): string | null {
   if (nanos === undefined || nanos === "" || nanos === "0") return null;
   return new Date(Number(BigInt(nanos) / 1_000_000n)).toISOString();
 }
+
+/**
+ * The ClickHouse branch's time fix (docs/plans/clickhouse.md `fix_ts`, M3; the collector processor is
+ * `ingest/src/ch-rows.ts clickhouseTimeProcessor`). A log without `timeUnixNano` takes its
+ * `event.timestamp` attribute when that is exactly `YYYY-MM-DDTHH:MM:SS.mmmZ` (years 2000-2099, as
+ * Codex writes it). Shared by the rebuild's row mapping and the read path's raw-record parity.
+ */
+export const EVENT_TIMESTAMP_ATTR = "event.timestamp";
+export const EVENT_TIMESTAMP = /^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/;
+
+/** Unix nanoseconds of an `event.timestamp` value the time fix accepts, else null. */
+export function eventTimestampNanos(value: string): bigint | null {
+  if (!EVENT_TIMESTAMP.test(value)) return null;
+  const ms = Date.parse(value);
+  // Date.parse rolls some invalid times over (hour 24 is the next midnight); Go's parser refuses them.
+  if (Number.isNaN(ms) || new Date(ms).toISOString() !== value) return null;
+  return BigInt(ms) * 1_000_000n;
+}

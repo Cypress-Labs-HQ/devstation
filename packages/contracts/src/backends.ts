@@ -26,6 +26,11 @@ export interface ToolParity {
   timed_out: number;
   skipped_busy: number;
   skipped_unhealthy: number;
+  /**
+   * Calls continuing a cursor only one backend can read (telemetry_get timeline and raw): answered by
+   * the backend that issued the cursor, whatever the flag, and not compared in shadow mode.
+   */
+  skipped_cursor: number;
   /** Backend `clickhouse`: answers the index gave instead. */
   fallbacks: number;
   last_differed_at: string | null;

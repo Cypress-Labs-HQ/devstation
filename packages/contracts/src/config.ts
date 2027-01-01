@@ -16,8 +16,8 @@ const port = z.number().int().min(1).max(65535);
 export const READ_BACKENDS = ["index", "clickhouse", "shadow"] as const;
 export const ReadBackendSchema = z.enum(READ_BACKENDS);
 export type ReadBackend = z.infer<typeof ReadBackendSchema>;
-/** The tools with a ClickHouse implementation (M5); later milestones add theirs. */
-export const BACKEND_TOOLS = ["telemetry_list", "token_spend"] as const;
+/** The tools with a ClickHouse implementation (M5, M6 `telemetry_get`); later milestones add theirs. */
+export const BACKEND_TOOLS = ["telemetry_list", "token_spend", "telemetry_get"] as const;
 export type BackendTool = (typeof BACKEND_TOOLS)[number];
 
 function compileRegex(s: string): RegExp | null {
@@ -166,7 +166,7 @@ export const ConfigSchema = z
      * `index` (the derived index, the default), `clickhouse` (ClickHouse; falls back to the index when
      * ClickHouse fails), or `shadow` (the index answers; ClickHouse runs alongside and differences go to
      * `parity.log`). ClickHouse needs `clickhouse.enabled` too; without it every tool reads the index.
-     * `telemetry_list` covers kind `agent` only: app telemetry is not in ClickHouse.
+     * `telemetry_list` and `telemetry_get` cover kind `agent` only: app telemetry is not in ClickHouse.
      */
     read_path: z
       .object({
@@ -174,6 +174,7 @@ export const ConfigSchema = z
           .object({
             telemetry_list: ReadBackendSchema.default("index"),
             token_spend: ReadBackendSchema.default("index"),
+            telemetry_get: ReadBackendSchema.default("index"),
           })
           .strict()
           .prefault({}),

@@ -14,4 +14,5 @@ export { agentLogRoots, homeLocator, logLocator, registryWorktrees, type AgentLo
 export { ReadBackends, backendsCheck, SHADOW_TIMEOUT_MS, SERVE_TIMEOUT_MS, UNHEALTHY_MS, PARITY_LOG_MAX_BYTES } from "./backends.ts";
 export { ChQueries } from "./ch-queries.ts";
 export { httpChReader, ChReadError, type ChReader, type ChReadTarget } from "./ch-read.ts";
-export { TOLERANCES, SETTLE_MS, diffOutputs, verdict, type Diff, type Tolerance } from "./parity.ts";
+export { TOLERANCES, SETTLE_MS, diffAnswers, diffOutputs, verdict, type Diff, type Tolerance } from "./parity.ts";
+export { LOCATOR_SLACK_MS, comparableGet, projectRawRecord } from "./parity-get.ts";

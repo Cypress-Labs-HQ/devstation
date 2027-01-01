@@ -50,6 +50,12 @@ describe("httpChReader", () => {
     await expect(httpChReader(target, { fetch: header.fetch }).query("SELECT 1", {})).rejects.toMatchObject({ code: 159 });
     const stream = fake(() => new Response('{"a":1}\n{"__exception__":"Code: 241. DB::Exception: memory"}\n'));
     await expect(httpChReader(target, { fetch: stream.fetch }).query("SELECT 1", {})).rejects.toMatchObject({ code: 241 });
+    const marked = fake(() => new Response('{"a":1}\n__exception__\nCode: 241. DB::Exception: memory\n'));
+    await expect(httpChReader(target, { fetch: marked.fetch }).query("SELECT 1", {})).rejects.toMatchObject({ code: 241 });
+    // Record text that mentions an exception is data (found live: an agent's tool input quoting this file).
+    const rows = ['{"a":"text.includes(\\"__exception__\\") Code: 62. DB::Exception: Syntax error"}', '{"a":"\\n__exception__\\nCode: 1."}'];
+    const data = fake(() => new Response(`${rows.join("\n")}\n`));
+    expect(await httpChReader(target, { fetch: data.fetch }).query("SELECT 1", {})).toEqual([{ a: 'text.includes("__exception__") Code: 62. DB::Exception: Syntax error' }, { a: "\n__exception__\nCode: 1." }]);
     const bare = fake(() => new Response("", { status: 502 }));
     await expect(httpChReader(target, { fetch: bare.fetch }).query("SELECT 1", {})).rejects.toMatchObject({ code: null, message: "ClickHouse: HTTP 502" });
     const ok = fake(() => new Response(""));
