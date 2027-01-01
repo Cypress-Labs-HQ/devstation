@@ -82,6 +82,12 @@
     "log_user_prompts": true,
     "link_outcomes": true
   },
+  "read_path": {
+    "backend": {
+      "telemetry_list": "index",
+      "token_spend": "index"
+    }
+  },
   "clickhouse": {
     "enabled": false
   },

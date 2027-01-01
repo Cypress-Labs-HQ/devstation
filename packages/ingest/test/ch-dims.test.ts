@@ -170,6 +170,16 @@ describe("locateSessions", () => {
     expect(ch.queries[0]).not.toMatch(/Timestamp >=/);
   });
 
+  it("finds sessions as the index does: spans too, Codex by conversation.id then thread_id (not session.id)", async () => {
+    const ch = new FakeCh();
+    ch.answers.push({ match: "FROM otel.otel_logs", rows: [] });
+    await locateSessions(ch, () => Promise.resolve(null), { since: null, limit: 10, now: new Date(AT) });
+    const q = ch.queries[0] ?? "";
+    expect(q).toContain("FROM otel.otel_traces");
+    expect(q).toContain("multiIf(tool = 'claude-code', LogAttributes['session.id'], LogAttributes['conversation.id'] != '', LogAttributes['conversation.id'], LogAttributes['thread_id'])");
+    expect(q).toContain("multiIf(tool = 'claude-code', SpanAttributes['session.id'], SpanAttributes['conversation.id'] != '', SpanAttributes['conversation.id'], SpanAttributes['thread_id'])");
+  });
+
   it("with `since`, looks only at sessions seen since then; nothing found inserts nothing", async () => {
     const ch = new FakeCh();
     ch.answers.push({ match: "FROM otel.otel_logs", rows: [] });

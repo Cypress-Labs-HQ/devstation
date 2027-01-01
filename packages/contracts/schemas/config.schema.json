@@ -363,6 +363,38 @@
       },
       "additionalProperties": false
     },
+    "read_path": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "backend": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "telemetry_list": {
+              "default": "index",
+              "type": "string",
+              "enum": [
+                "index",
+                "clickhouse",
+                "shadow"
+              ]
+            },
+            "token_spend": {
+              "default": "index",
+              "type": "string",
+              "enum": [
+                "index",
+                "clickhouse",
+                "shadow"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "clickhouse": {
       "default": {},
       "type": "object",

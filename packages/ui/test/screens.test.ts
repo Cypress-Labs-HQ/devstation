@@ -411,6 +411,19 @@ describe("Settings screen", () => {
     expect(out).toContain("Audit trail");
   });
 
+  it("a read backend is a select of index, clickhouse and shadow showing the saved value; its form value is the text", async () => {
+    const d = await settingsData();
+    const config: ConfigView = { ...d.config, saved: { ...d.config.saved, read_path: { backend: { ...d.config.saved.read_path.backend, token_spend: "shadow" } } } };
+    const out = renderScreen({ ...d, config }, NOW).value;
+    const row = out.slice(out.indexOf('data-setting="read_path.backend.token_spend"'), out.indexOf('data-setting="notifications.enabled"'));
+    expect(row).toMatch(/<select[^>]*name="read_path.backend.token_spend"/);
+    expect(attr(row.slice(0, row.indexOf("</select>")), "value")).toEqual(["index", "clickhouse", "shadow"]);
+    expect(row).toContain('data-default-value="index"');
+    expect(row).toContain('<option value="shadow" selected>shadow</option>');
+    expect(row).toContain('data-changed="true"');
+    expect(draftSet(config, { "read_path.backend.token_spend": "clickhouse", "read_path.backend.telemetry_list": "index" })).toEqual({ "read_path.backend.token_spend": "clickhouse" });
+  });
+
   it("marks changed values and offers reset-to-default on them only", async () => {
     const d = await settingsData();
     const config: ConfigView = { ...d.config, saved: { ...d.config.saved, retention: { ...d.config.saved.retention, app_days: 30 } } };

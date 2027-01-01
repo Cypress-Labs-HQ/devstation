@@ -251,9 +251,9 @@ async function confirmPurge(): Promise<void> {
 function readForm(): FormValues {
   const values: FormValues = {};
   for (const p of SETTING_PATHS) {
-    const el = document.querySelector<HTMLInputElement>(`[data-settings-form] input[name="${p}"]`);
-    if (el === null) continue;
-    values[p] = el.type === "checkbox" ? el.checked : el.value;
+    const el = document.querySelector(`[data-settings-form] [name="${p}"]`);
+    if (el instanceof HTMLSelectElement) values[p] = el.value;
+    else if (el instanceof HTMLInputElement) values[p] = el.type === "checkbox" ? el.checked : el.value;
   }
   return values;
 }
@@ -296,10 +296,10 @@ async function save(confirmed: boolean): Promise<void> {
 }
 
 function resetField(button: HTMLElement): void {
-  const input = document.querySelector<HTMLInputElement>(`[data-settings-form] input[name="${button.dataset.field ?? ""}"]`);
-  if (input === null) return;
+  const input = document.querySelector(`[data-settings-form] [name="${button.dataset.field ?? ""}"]`);
+  if (!(input instanceof HTMLInputElement) && !(input instanceof HTMLSelectElement)) return;
   const def = button.dataset.defaultValue ?? "";
-  if (input.type === "checkbox") input.checked = def === "true";
+  if (input instanceof HTMLInputElement && input.type === "checkbox") input.checked = def === "true";
   else input.value = def;
   input.closest(".setting")?.classList.add("edited");
 }
@@ -407,7 +407,7 @@ document.addEventListener("input", (ev) => {
   // Keep what is typed in the purge form across background repaints (no repaint here).
   const purgeForm = ev.target instanceof Element ? ev.target.closest("[data-purge-form]") : null;
   if (purgeForm !== null && data?.screen === "sessions") data = { ...data, purge: { ...data.purge, ...purgeFormValues(purgeForm) } };
-  if (ev.target instanceof HTMLInputElement) ev.target.closest(".setting")?.classList.add("edited");
+  if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) ev.target.closest(".setting")?.classList.add("edited");
 });
 
 document.addEventListener("change", (ev) => {

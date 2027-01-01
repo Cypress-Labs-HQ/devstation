@@ -1,0 +1,77 @@
+/**
+ * The fixed read tools' ClickHouse client (docs/plans/clickhouse.md section 3): fixed SQL with bound
+ * parameters (`{name:Type}`, sent as `param_name`), rows as JSON objects.
+ *
+ * It runs as the daemon's writer with `readonly=1` on every request, so a statement that writes is
+ * refused by the server (error 164). Not agent_ro: its quota (2,000 queries an hour) and 5,000-row
+ * result cap are the agents' budget for `telemetry_sql`, which the UI's polling and shadow mode would
+ * spend. The plan's separate `devstation_ro` user waits for the users split (STATUS.md, M1).
+ *
+ * The time limit is on both sides: the request is aborted after `timeoutMs`, and the server stops the
+ * query itself at the same limit (`max_execution_time`), so a query the client gave up on does not go
+ * on using the server (an HTTP query is not cancelled when its client goes away).
+ */
+import { CLICKHOUSE_DATABASE } from "./ch-sql.ts";
+
+export interface ChReadTarget {
+  /** e.g. `http://127.0.0.1:8123`. */
+  url: string;
+  user: string;
+  password: string;
+}
+
+export type ChParamValue = string | number | readonly string[] | readonly number[];
+export type ChParams = Readonly<Record<string, ChParamValue>>;
+
+export interface ChReader {
+  /** Rows of a SELECT; throws on an HTTP or ClickHouse error, or when `signal` aborts. */
+  query(sql: string, params: ChParams, signal?: AbortSignal): Promise<Record<string, unknown>[]>;
+}
+
+export class ChReadError extends Error {
+  readonly code: number | null;
+  constructor(message: string, code: number | null) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const quote = (s: string): string => `'${s.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+
+/** A query parameter's text form: arrays as ClickHouse array literals (strings quoted). */
+export function paramValue(v: ChParamValue): string {
+  if (typeof v === "string" || typeof v === "number") return String(v);
+  return `[${v.map((x: string | number) => (typeof x === "number" ? String(x) : quote(x))).join(",")}]`;
+}
+
+/** ClickHouse over HTTP, read-only per request. `target` is read per call (null: not set up yet). */
+export function httpChReader(target: () => ChReadTarget | null, opts: { fetch?: typeof fetch; timeoutMs?: number } = {}): ChReader {
+  const fetchImpl = opts.fetch ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? 20_000;
+  return {
+    async query(sql, params, signal) {
+      const t = target();
+      if (t === null) throw new ChReadError("ClickHouse is not set up (no clickhouse.json; run devstation up with clickhouse.enabled)", null);
+      const qs = new URLSearchParams({ database: CLICKHOUSE_DATABASE, readonly: "1", max_execution_time: String(Math.max(1, Math.ceil(timeoutMs / 1000))) });
+      for (const [k, v] of Object.entries(params)) qs.set(`param_${k}`, paramValue(v));
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const res = await fetchImpl(`${t.url.replace(/\/$/, "")}/?${qs.toString()}`, {
+        method: "POST",
+        headers: { "X-ClickHouse-User": t.user, "X-ClickHouse-Key": t.password, "X-ClickHouse-Format": "JSONEachRow" },
+        body: sql,
+        signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+      });
+      const text = await res.text();
+      const header = res.headers.get("X-ClickHouse-Exception-Code");
+      if (!res.ok || header !== null || text.includes("__exception__")) {
+        const code = header !== null ? Number(header) : Number(/Code: (\d+)\./.exec(text)?.[1] ?? Number.NaN);
+        const first = /Code: \d+\.[^\n]*/.exec(text)?.[0] ?? `HTTP ${res.status}`;
+        throw new ChReadError(`ClickHouse: ${first.slice(0, 300)}`, Number.isFinite(code) ? code : null);
+      }
+      return text
+        .split("\n")
+        .filter((l) => l.trim() !== "")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+    },
+  };
+}

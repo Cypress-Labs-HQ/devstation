@@ -5,7 +5,7 @@
  * defaults). Browser-safe: the UI and the daemon share it.
  */
 import { z } from "zod";
-import { ConfigSchema, defaultConfig, endpointPort, isLocalEndpoint, type DevstationConfig } from "./config.ts";
+import { ConfigSchema, READ_BACKENDS, defaultConfig, endpointPort, isLocalEndpoint, type DevstationConfig } from "./config.ts";
 import { AGENT_TOOLS } from "./keys.ts";
 
 export const SETTING_PATHS = [
@@ -21,6 +21,8 @@ export const SETTING_PATHS = [
   "mcp.response_cap_bytes",
   "mcp.max_search_window_days",
   "mcp.sql_enabled",
+  "read_path.backend.telemetry_list",
+  "read_path.backend.token_spend",
   "notifications.enabled",
   "ports.daemon",
   "ports.otlp_http",
@@ -42,7 +44,8 @@ export const SETTING_GROUPS = [
 ] as const;
 export type SettingGroup = (typeof SETTING_GROUPS)[number]["id"];
 
-export type SettingKind = "integer" | "number" | "boolean" | "port" | "endpoint" | "endpoint_or_aws";
+/** `choice`: one of `SettingMeta.options` (a select in the form). */
+export type SettingKind = "integer" | "number" | "boolean" | "port" | "endpoint" | "endpoint_or_aws" | "choice";
 
 export interface SettingMeta {
   group: SettingGroup;
@@ -52,9 +55,15 @@ export interface SettingMeta {
   apply: "live" | "restart";
   unit: string | null;
   help: string;
+  /** `choice` only: the allowed values, in display order. */
+  options?: readonly string[];
 }
 
 const live = (group: SettingGroup, label: string, kind: SettingKind, unit: string | null, help: string): SettingMeta => ({ group, label, kind, apply: "live", unit, help });
+const backend = (tool: string): SettingMeta => ({
+  ...live("mcp", `${tool} backend`, "choice", null, "index, clickhouse, or shadow (index answers, ClickHouse compared; see doctor). Needs clickhouse.enabled in config.json."),
+  options: READ_BACKENDS,
+});
 const restart = (label: string, kind: SettingKind, help: string): SettingMeta => ({ group: "ports", label, kind, apply: "restart", unit: null, help });
 
 export const SETTING_FIELDS: Record<SettingPath, SettingMeta> = {
@@ -70,6 +79,8 @@ export const SETTING_FIELDS: Record<SettingPath, SettingMeta> = {
   "mcp.response_cap_bytes": live("mcp", "Response cap", "integer", "bytes", "Largest MCP or telemetry response without a cursor."),
   "mcp.max_search_window_days": live("mcp", "Search window", "number", "days", "Widest time window a search or trace lookup scans."),
   "mcp.sql_enabled": live("mcp", "SQL tool (telemetry_sql)", "boolean", null, "Read-only SQL over ClickHouse for agents; needs clickhouse.enabled in config.json."),
+  "read_path.backend.telemetry_list": backend("telemetry_list"),
+  "read_path.backend.token_spend": backend("token_spend"),
   "notifications.enabled": live("notifications", "Notifications", "boolean", null, "In-app toasts and macOS notification banners for new warnings."),
   "ports.daemon": restart("Daemon (web UI, API, MCP)", "port", "The UI moves to this port after the restart."),
   "ports.otlp_http": restart("OTLP/HTTP (collector)", "port", "Agents and apps send telemetry here; agent settings name this port."),

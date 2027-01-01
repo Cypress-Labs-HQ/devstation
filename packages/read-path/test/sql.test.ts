@@ -403,7 +403,7 @@ describe("schema doc", () => {
 
   it("every view column has a comment", () => {
     const views = catalog.tables.filter((t) => t.engine === "View").map((t) => t.name);
-    expect(views.toSorted()).toEqual(["v_requests", "v_sessions", "v_tool_calls"]);
+    expect(views.toSorted()).toEqual(["v_codex_turns", "v_requests", "v_sessions", "v_tool_calls"]);
     const viewCols = catalog.columns.filter((c) => views.includes(c.table));
     expect(viewCols.length).toBeGreaterThan(50);
     expect(viewCols.filter((c) => c.comment === "")).toEqual([]);

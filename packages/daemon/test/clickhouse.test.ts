@@ -45,7 +45,7 @@ class RecordingCh implements ChClient {
     if (this.down) return Promise.reject(new Error("fetch failed"));
     this.queries.push(sql);
     if (sql.includes("schema_migrations")) return Promise.resolve(SHIPPED.filter((m) => m.version <= this.version).map((m) => ({ version: m.version, name: m.name, checksum: m.checksum })));
-    if (sql.includes("FROM otel.otel_logs WHERE session_id")) return Promise.resolve(this.candidates);
+    if (sql.includes("NOT IN (SELECT tool, session_id FROM otel.session_location)")) return Promise.resolve(this.candidates);
     if (sql.startsWith("SELECT count() AS n")) return Promise.resolve([{ n: "2" }]);
     if (sql.startsWith("SELECT _partition_id AS id")) return Promise.resolve(sql.includes("otel_logs") ? [{ id: "20261101", n: "3" }] : []);
     return Promise.reject(new Error(`unexpected query ${sql.slice(0, 60)}`));

@@ -195,6 +195,15 @@ export interface LocatedSession {
   source: string;
 }
 
+/**
+ * A record's session id as the index reads it (read-path `sessionIdOf`): Claude `session.id`; Codex
+ * `conversation.id`, else `thread_id`. Not the `session_id` column, which takes a Codex `session.id`
+ * first and misses `thread_id`.
+ */
+function sessionIdSql(attrs: string): string {
+  return `multiIf(tool = 'claude-code', ${attrs}['session.id'], ${attrs}['conversation.id'] != '', ${attrs}['conversation.id'], ${attrs}['thread_id'])`;
+}
+
 /** read-path's `SessionLocator.locate`: never throws, null when the session's log is not found. */
 export type Locate = (tool: AgentTool, sessionId: string) => Promise<LocatedSession | null>;
 
@@ -205,15 +214,18 @@ export interface LocateResult {
 }
 
 /**
- * Finds a location for sessions in `otel_logs` that have no `session_location` row, newest first:
+ * Finds a location for sessions in the raw tables (logs and spans, session ids as the index reads
+ * them) that have no `session_location` row, newest first:
  * every session when `since` is null (the first pass after a start or a rebuild), else those seen
  * since then. A session whose log is not found gets no row and is asked again on a later pass.
  */
 export async function locateSessions(client: ChClient, locate: Locate, opts: { since: Date | null; limit: number; now: Date }): Promise<LocateResult> {
   const since = opts.since === null ? "" : ` AND Timestamp >= parseDateTime64BestEffort('${opts.since.toISOString()}', 9)`;
+  const records = (table: string, attrs: string): string =>
+    `SELECT tool, ${sessionIdSql(attrs)} AS sid, Timestamp FROM ${db}.${table} WHERE tool IN ('claude-code', 'codex')${since}`;
   const candidates = await client.query(
-    `SELECT tool, session_id, max(Timestamp) AS last FROM ${db}.otel_logs WHERE session_id != '' AND tool IN ('claude-code', 'codex')${since}` +
-      ` AND (tool, session_id) NOT IN (SELECT tool, session_id FROM ${DIM_TABLES.sessionLocation}) GROUP BY tool, session_id ORDER BY last DESC LIMIT ${Math.max(1, Math.floor(opts.limit))}`,
+    `SELECT tool, sid AS session_id, max(Timestamp) AS last FROM (${records("otel_logs", "LogAttributes")} UNION ALL ${records("otel_traces", "SpanAttributes")})` +
+      ` WHERE sid != '' AND (tool, sid) NOT IN (SELECT tool, session_id FROM ${DIM_TABLES.sessionLocation}) GROUP BY tool, sid ORDER BY last DESC LIMIT ${Math.max(1, Math.floor(opts.limit))}`,
   );
   const rows: Record<string, unknown>[] = [];
   for (const c of candidates) {

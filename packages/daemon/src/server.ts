@@ -36,6 +36,7 @@ import {
   type StoragePanel,
   type WorktreeDetail,
 } from "@devstation/contracts";
+import { backendsCheck } from "@devstation/read-path";
 import { appendJsonLine } from "./config.ts";
 import type { EventBus } from "./events.ts";
 import type { AgentPurgeService } from "./purge.ts";
@@ -92,7 +93,13 @@ export function handlers(d: ServerDeps): Record<RouteName, Handler> {
   return {
     health: () => Promise.resolve({ ok: true, version: d.version, started_at: d.startedAt.toISOString(), pid: process.pid }),
     overview: () => views.overview(),
-    doctor: () => ingest.doctor(),
+    doctor: async () => {
+      const report = await ingest.doctor();
+      const status = readPath.parity?.();
+      if (status === undefined) return report;
+      const check = backendsCheck(status);
+      return { ok: report.ok && check.ok, checks: [...report.checks, check] };
+    },
     stackStatus: () => ingest.status(),
     stackUp: () => views.stackUp(),
     stackDown: () => views.stackDown(),

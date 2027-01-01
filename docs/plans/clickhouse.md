@@ -2,7 +2,7 @@
 
 Planning document, 2027-01-01. Inputs: DESIGN.md (unchanged), STATUS.md, `packages/read-path/src`, `packages/contracts/src/mcp.ts`, and a local prototype (a tuned schema, SQL functions, dimension tables, seven query patterns, a low-memory server config, load and lockdown results) that is not in the repo.
 
-**State.** M1, M2 and M3 are built (STATUS.md "ClickHouse M1", "ClickHouse M2", "ClickHouse M3"). M1: ClickHouse in the stack behind `clickhouse.enabled` (off by default), the users, the migration runner with the v1 schema, and the `doctor` check. M1 differs from the text below in two places, both recorded in STATUS.md:
+**State.** M1 to M5 are built (STATUS.md "ClickHouse M1" to "ClickHouse M5"). M1: ClickHouse in the stack behind `clickhouse.enabled` (off by default), the users, the migration runner with the v1 schema, and the `doctor` check. M1 differs from the text below in two places, both recorded in STATUS.md:
 - **Users.** M1 has two: `devstation` (the writer: DDL and inserts on `otel`, for the daemon now and the collector from M3) and `agent_ro`. They are defined in the server's users config (rendered into the Compose file with SHA-256 passwords only), not created by SQL RBAC in a migration; the default user is removed. The split into `devstation_admin`, `otel_writer` and `devstation_ro` waits for the milestone that needs it.
 - **Files.** Migrations live in `packages/ingest/clickhouse/migrations/` and the runner in `packages/ingest/src/ch-migrate.ts`, next to the stack code, instead of a new `packages/chstore`. M1 had no `-- apply:` header (only additive migrations); M2 added it.
 
@@ -19,6 +19,14 @@ Planning document, 2027-01-01. Inputs: DESIGN.md (unchanged), STATUS.md, `packag
 - **`clickhouse_ingest`** reads the exporter's sent/failed/queue metrics and the last catch-up instead of sending a test record; `clickhouse` and `clickhouse_schema` stay one check (M1).
 - **Storage** is one line on the storage panel from `system.tables` (the writer cannot read `system.parts`); the Settings retention preview, `warnings.clickhouse_gb`, the purge's dimension refresh and the nightly `OPTIMIZE` of today's partition are not built.
 - **Collector password** is plaintext in the Compose file's collector env (INSERT-only user; the file is 0600 when ClickHouse is on).
+
+**M5 as built** (STATUS.md "ClickHouse M5"): `read_path.backend.telemetry_list` and `read_path.backend.token_spend` (`index` default | `clickhouse` | `shadow`, live), shadow diffs in `parity.log` and the `doctor` check `read_backends`, the ClickHouse backends of both tools, migration 005 and the parity harness (`packages/daemon/test/parity/`). Differences from the text below:
+- **Reader.** The backends read as the writer with `readonly=1` and `max_execution_time` per request, not as `devstation_ro` (not split out yet); agent_ro's quota stays the agents'.
+- **No `trace_session`.** Orphans (Codex spans, most `codex.api_request` logs) are attributed per query with a window over the trace: the session of the trace's earliest record naming one. The index also forgets a trace after 48 h of archive time; ClickHouse does not (live: no orphan that late).
+- **Views.** 005 recreates `v_requests` (Codex session id as the index reads it, cost on the 1e-9 grid) and adds `v_codex_turns` (Codex only, tokens split as `turnTokens`), not a two-tool `v_turns`. The schema doc stays under its 3,400-byte cap by shorter comments and examples.
+- **Session location.** `locateSessions` now finds sessions in logs and spans with the index's session id (the harness found sessions without a location row).
+- **Speed.** At today's size these two tools are slower on ClickHouse (p50 ≈ 0.3–0.4 s, attribute maps decoded per query) than on the warm index (≈ 10–70 ms); the plan's gains are in search and timelines (M6, M7).
+- **Off-by-4.** The prototype's totals counted `event_name = 'api_request'` (Claude's name) and found no Codex requests; Codex model calls are `codex.sse_event` / `response.completed`. ClickHouse now gives the index's 4 requests, $0.1513996, 3 sessions.
 
 **Goal.** Agent telemetry is queried from ClickHouse, not from index objects or raw scans. The S3 archive stays the source of truth, and the six MCP tools keep their output contracts. Measured on the prototype: a 7-day search went from 39 s to 10–125 ms, and the timeline of a session of about 65,000 rows from 67 s to 39–45 ms.
 

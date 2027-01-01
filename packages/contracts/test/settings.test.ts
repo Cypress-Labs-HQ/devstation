@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
 import {
   ConfigPatchRequestSchema,
+  BACKEND_TOOLS,
   ConfigSchema,
+  READ_BACKENDS,
   ROUTES,
   SETTING_FIELDS,
   SETTING_PATHS,
@@ -37,11 +39,13 @@ const validSettings = fc
     ports: portSet,
     aws: fc.boolean(),
     host: fc.constantFrom("localhost", "127.0.0.1"),
+    backends: fc.array(fc.constantFrom(...READ_BACKENDS), { minLength: 2, maxLength: 2 }),
   })
   .map((r): Partial<Record<SettingPath, number | boolean | string | null>> => {
     const [p0, p1, p2, p3, p4, p5, p6, p7] = r.ports as [number, number, number, number, number, number, number, number];
     const [a, i, ap, t] = r.days as [number, number, number, number];
     const [b, f, l, s, q] = r.warn as [number, number, number, number, number];
+    const [bl, bs] = r.backends as [string, string];
     return {
       "retention.agent_days": a,
       "retention.index_days": i,
@@ -55,6 +59,8 @@ const validSettings = fc
       "mcp.response_cap_bytes": r.cap,
       "mcp.max_search_window_days": r.window,
       "notifications.enabled": r.notify,
+      "read_path.backend.telemetry_list": bl,
+      "read_path.backend.token_spend": bs,
       "ports.daemon": p0,
       "ports.otlp_http": p1,
       "ports.otlp_grpc": p2,
@@ -93,6 +99,18 @@ describe("settings fields", () => {
     expect(SETTING_FIELDS["retention.agent_days"].apply).toBe("live");
     expect(SETTING_FIELDS["ports.daemon"].apply).toBe("restart");
     expect(SETTING_FIELDS["store.endpoint"].apply).toBe("restart");
+  });
+
+  it("read backends: one live choice setting per migrated tool, default index, anything else refused", () => {
+    for (const t of BACKEND_TOOLS) {
+      const p = `read_path.backend.${t}` as SettingPath;
+      expect(SETTING_PATHS).toContain(p);
+      expect(SETTING_FIELDS[p]).toMatchObject({ kind: "choice", apply: "live", options: ["index", "clickhouse", "shadow"] });
+      expect(getPath(defaultConfig(), p)).toBe("index");
+      expect(applySettings(defaultConfig(), { [p]: "shadow" })).toMatchObject({ ok: true });
+      expect(applySettings(defaultConfig(), { [p]: "sqlite" }).ok).toBe(false);
+    }
+    expect(Object.keys(defaultConfig().read_path.backend).toSorted()).toEqual([...BACKEND_TOOLS].toSorted());
   });
 
   it("notifications are off by default", () => {

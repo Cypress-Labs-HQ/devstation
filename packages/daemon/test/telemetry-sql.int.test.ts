@@ -113,7 +113,7 @@ describe("migration 004 and the views", () => {
     expect(r.applied).toEqual(shipped.map((m) => m.version));
     expect((await migrate(writer, shipped, new Date())).applied).toEqual([]);
     const views = await writer.query("SELECT name FROM system.tables WHERE database = 'otel' AND engine = 'View' ORDER BY name");
-    expect(views.map((v) => v.name)).toEqual(["v_requests", "v_sessions", "v_tool_calls"]);
+    expect(views.map((v) => v.name)).toEqual(["v_codex_turns", "v_requests", "v_sessions", "v_tool_calls"]);
   }, 120_000);
 
   it("the views return the fixture rows, deduped, with Codex cost computed and the location joined", async () => {

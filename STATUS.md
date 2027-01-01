@@ -1846,3 +1846,102 @@ throwaway stack): ClickHouse recreated with M2-era users rejects `otel_writer` (
 container and the rejection; the M3 `up` recreates ClickHouse alone (archive services and collector keep their
 container ids), `otel_writer` authenticates, and a live OTLP record is in ClickHouse in about 10 s. On main's
 `module.ts` the same test fails (ClickHouse container id unchanged).
+
+## ClickHouse M5: backend flag, shadow mode, parity harness, Codex views (2027-01-01, branch `feat/clickhouse-m5`)
+
+Plan: `docs/plans/clickhouse.md` §3 and milestone M5. Follows M4 (migration 004); 005 follows it.
+
+**Backend flag** `read_path.backend.telemetry_list` and `read_path.backend.token_spend`: `index` (default) |
+`clickhouse` | `shadow`, live settings (Settings shows a select). Both read `index` while `clickhouse.enabled` is off.
+App-kind `telemetry_list` always reads the archive. Routing is `read-path/src/backends.ts` (`ReadBackends`):
+- `clickhouse`: ClickHouse answers; on an error or after 15 s the index answers instead (counted as a fallback) and
+  ClickHouse is skipped for 60 s.
+- `shadow`: the index answers, unchanged: the ClickHouse query starts after the index answer is ready, in the
+  background, at most one per tool (else `skipped_busy`), 5 s time box, skipped for 60 s after a failure
+  (`skipped_unhealthy`), every error caught and counted. The window is pinned before dispatch (both read the same
+  `from`/`to`) and both get the same cap. Verdicts (`read-path/src/parity.ts`): `equal`; `unsettled` when every
+  difference is explained by records newer than 10 minutes (list: the differing sessions were seen within 10 min,
+  matched by tool and id; spend: the window ends within 10 min); else `differed`. Non-equal answers go to
+  `~/.devstation/parity.log` (JSON lines: input, verdict, first 20 diff paths with both values), rolled to
+  `parity.log.1` at 5 MB (10 MB in all).
+- `doctor` gets a `read_backends` check (composed in `daemon/src/server.ts`, so ingest's `module.ts` is untouched):
+  skipped while both tools read the index; else per tool compared/equal/unsettled/differed, failures, fallbacks,
+  p50 of each side, the last difference's paths. Fails on a settled difference or a ClickHouse failure.
+- Reads go as the writer `devstation` with `readonly=1` and `max_execution_time` on every request (`ch-read.ts`;
+  the server refuses writes with READONLY (164) and stops a query the client gave up on; both settings in the URL
+  were checked against the live server with SELECTs). Not agent_ro: its
+  2,000/h quota and 5,000-row cap are the agents' `telemetry_sql` budget.
+
+**ClickHouse backends** (`read-path/src/ch-sql.ts`, `ch-queries.ts`): one SQL pass gathers per-session facts
+(list) or per session × model × day × cost-source token sums (spend); paging, cursors, caps, grouping, sort order and
+the output are the index's own code, moved to `list-spend.ts` and shared (`agentListPage`, `SpendGroups`,
+`spendDays`). `source_keys` are derived (summary, detail and rollup keys the index would have read), so they compare
+exactly too. Tolerances (`TOLERANCES`): `cost_usd` within 1e-6 relative (or 1e-9 absolute), every other field
+exact, including order. Measured difference on the harness and live: 0 (both sum integer nano-dollars).
+
+**Migration 005** (`005_codex_views.sql`, `-- apply: alter`, no replay, checksum pinned):
+- `v_requests` recreated, same columns: the Codex session id as the index reads it (`conversation.id`, else
+  `thread_id`; 004 used the `session_id` column, `session.id` first, and missed thread-only sessions), the event
+  name from the body when the attribute is absent, cost rounded half up to 1e-9 as the index does.
+- `v_codex_turns`: one row per Codex turn (session, turn id, start, requests, tokens, cost, `tokens_from`,
+  effort) with the index's split (`agg.ts turnTokens`): a turn with a `session_task.turn` span shows the span's
+  usage; `(none)` gives up what the spans claimed beyond their own rows; orphans join through their trace.
+- Shorter comments on `pr_outcomes`, `session_links`, `v_requests`, and a shorter doc header and examples: the
+  schema doc is 3,398 bytes under the unchanged 3,400 cap.
+
+**The off-by-4** (plan §2): the prototype's totals query counted `event_name = 'api_request'`, which is Claude's
+event name; a Codex model call is `codex.sse_event` with `event.kind = response.completed`, so it found 0 Codex
+requests where the index has 4 ($0.1513996, 3 sessions, window 2026-12-18 → 2027-01-01T04:00Z). 004's
+`v_requests` already counted them; 005 also counts thread-id-only sessions. Live now: the ClickHouse `token_spend`
+gives 4 requests, $0.1513996, 3 sessions, equal to the index. Regression test in the parity suite.
+
+**Found by the harness and fixed:**
+- `locateSessions` (M3, `ingest/src/ch-dims.ts`) found sessions from `otel_logs.session_id` only, so sessions
+  named only by spans or by `thread_id` got no `session_location` row (the index locates them: branch differed).
+  It now reads logs and spans with the index's session id.
+- Codex spans carrying only `session.id`: the materialized `session_id` column takes it, the index does not; the
+  backends use the index's rule.
+
+**Known divergence (documented, not fixed):** the index forgets a trace after 48 h of archive time without a record
+(`TRACE_TTL_HOURS`), so an orphan (no session id) arriving later is dropped there and attributed in ClickHouse.
+Live: 0 of 15,056 Codex orphans come more than 47 h after their trace's previous record. The generator keeps orphans
+within that bound.
+
+**Parity harness** (`daemon/test/parity/`, reusable for M6–M9): `archive.ts` (fast-check archives of Claude and
+Codex sessions: requests with costs off the grid, prompts and commands, tool results, errors, rejections, Codex
+long-context and unpriced models, orphans on traces, session-less traces, turn spans with usage, spans across hours
+and days, sub-ms times, tags on resource or record, transcript locations); `clickhouse.ts` (throwaway ClickHouse
+on a free port, migrated); `harness.ts` (`ParityHarness.start()`, `load(archive, now)` → index `Queries` over an
+indexed MemoryStore and `ChQueries` over `rebuildFromArchive` + `locateSessions`, and `diff(tool, a, b)` with
+the shadow tolerances). `parity.int.test.ts`: `token_spend` and `telemetry_list` (every page, following cursors)
+over generated windows (day and hour edges), tools, repos (one or a list), worktrees, services, statuses, limits
+and caps (25 runs each by default, `PARITY_RUNS`; clean at list 4 × 60, spend and views 2 × 50, the whole suite at 60); the off-by-4
+regression; `v_requests` per session and `v_codex_turns` per turn equal the index.
+
+**Live parity** (read-only: S3 reads, ClickHouse SELECTs as the writer with `readonly=1`; counts only): 69 answers
+(common: 24 h, 7 d, 30 d, by tool, by repo, ending now; plus 50 generated, with up to 3 pages each): 58 equal,
+11 unsettled, 0 differed. Every unsettled one is the session active at the live edge (lifetime totals,
+`last_seen_at`, tool calls; spend totals of windows ending now). Timings p50 (max): index 9–68 ms (992 ms cold),
+ClickHouse 293–392 ms (428 ms). ClickHouse is slower than the warm index at this size: each query decodes the
+attribute maps (≈85 ms logs, ≈50 ms spans); orphan attribution moved to a window function (one scan per table),
+which took the list from ≈510 to ≈380 ms. Materialized session-id and token columns would likely remove most of the rest (not measured).
+
+**Tests.** Unit: `backends.test.ts` (routing per value, live flag, clickhouse.enabled off, fallback and unhealthy
+skip, shadow serves the same object before ClickHouse answers, failures/hangs/throws swallowed and counted, busy
+skip per tool, settled vs unsettled, parity.log rollover, a fast-check property that every call is counted once and
+the served answer is always the index's, the doctor check), `parity.test.ts` (diff paths, tolerance, verdicts,
+JSON-copy property), `ch-read.test.ts` (request shape, errors, abort, array-literal property), settings and UI
+select tests, `ch-dims` session discovery. Int: the parity suite above; the M4 and M1 int tests list the new view.
+
+**Deviations from the plan.**
+- Reads as the writer with `readonly=1`, not a `devstation_ro` user (not created yet; agent_ro's quota is the agents').
+- No `trace_session` table: orphans are attributed in SQL (a window over the trace) per query.
+- Codex turns are `v_codex_turns` (Codex only), not a `v_turns` for both tools; prompts, tool calls and errors per
+  turn are left out of it to fit the doc cap (they are in `v_tool_calls` and `otel_logs`).
+- Shadow differences go to `parity.log` and `doctor`, not a metric.
+- ClickHouse is not faster for these two tools at today's size (above).
+
+**Deploy (owner).** Merge, restart devstationd, `devstation up` (applies 004 if not yet, then 005; no replay).
+Both flags stay `index`. Then in Settings set both `read_path.backend.*` to `shadow`; after a day of use check
+`devstation doctor` (`read_backends`: differed 0) and `parity.log`. Then set them to `clickhouse`. Rollback: set
+them back to `index` (live, no restart).

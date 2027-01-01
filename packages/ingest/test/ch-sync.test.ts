@@ -68,13 +68,14 @@ describe("replayOf: what a migration needs replayed from the archive once it is 
     expect(() => replayOf(mig(1, "-- apply: alter\n-- replay: some"))).toThrow(/replay/);
   });
 
-  it("the shipped migrations: 002 (rebuild) replays its window, 003 (the time fix) the whole archive, 004 (views) nothing", () => {
+  it("the shipped migrations: 002 (rebuild) replays its window, 003 (the time fix) the whole archive, 004 and 005 (views) nothing", () => {
     const shipped = loadMigrations(MIGRATIONS_DIR);
     expect(shipped.map((m) => [m.version, replayOf(m)])).toEqual([
       [1, "none"],
       [2, "window"],
       [3, "all"],
       [4, "none"],
+      [5, "none"],
     ]);
   });
 });

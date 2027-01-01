@@ -1,0 +1,104 @@
+/**
+ * The parity harness (docs/plans/clickhouse.md M5, reused by M6-M9): one archive goes into a
+ * MemoryStore and is indexed (the index backend), and into a throwaway ClickHouse through M2's
+ * `rebuildFromArchive` with `session_location` filled by M3's `locateSessions` from the same locator
+ * (the ClickHouse backend). A tool's two answers are then compared with the tolerances shadow mode
+ * uses (read-path parity.ts).
+ *
+ *   const h = await ParityHarness.start();          // beforeAll
+ *   const loaded = await h.load(archive);           // per fast-check run
+ *   expect(loaded.diff("token_spend", await loaded.index.spend(i), await loaded.clickhouse.spend(i))).toEqual([]);
+ *   await h.stop();                                 // afterAll
+ *
+ * A new tool's backend joins by adding its ClickHouse class to `Loaded` (and its tolerances to
+ * `TOLERANCES`); the archive generator (archive.ts) grows with the records the tool reads.
+ */
+import { ConfigSchema, type AgentTool, type BackendTool, type DevstationConfig, type Logger } from "@devstation/contracts";
+import { CLICKHOUSE, DIM_TABLES, RAW_TABLES, codexPriceRows, locateSessions, rebuildFromArchive, syncCodexPrices, type ChClient } from "@devstation/ingest";
+import { CODEX_PRICES, ChQueries, Indexer, LONG_CONTEXT_THRESHOLD, Queries, TOLERANCES, diffOutputs, httpChReader, type ChReader, type Diff, type SessionLocator } from "@devstation/read-path";
+import { MemoryStore } from "@devstation/store";
+import type { Archive } from "./archive.ts";
+import { startClickHouse, type ThrowawayClickHouse } from "./clickhouse.ts";
+
+const quiet: Logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
+
+class FixedClock {
+  private readonly t: number;
+  constructor(t: number) {
+    this.t = t;
+  }
+  now(): Date {
+    return new Date(this.t);
+  }
+}
+
+export interface Loaded {
+  config: DevstationConfig;
+  store: MemoryStore;
+  /** The index backend over the indexed archive. */
+  index: Queries;
+  /** The ClickHouse backend over the rebuilt tables. */
+  clickhouse: ChQueries;
+  /** The writer, for views and ad hoc SELECTs. */
+  writer: ChClient;
+  reader: ChReader;
+  /** The differences between two answers of `tool` under its documented tolerances. */
+  diff(tool: BackendTool, index: unknown, clickhouse: unknown): Diff[];
+}
+
+function tableLocator(table: Archive["locations"]): SessionLocator {
+  return {
+    locate: (tool: AgentTool, sessionId: string) => {
+      const l = table[`${tool}/${sessionId}`];
+      return Promise.resolve(l === undefined ? null : { ...l, source: tool === "claude-code" ? "claude-code-log" : "codex-log" });
+    },
+  };
+}
+
+export class ParityHarness {
+  private readonly ch: ThrowawayClickHouse;
+  private constructor(ch: ThrowawayClickHouse) {
+    this.ch = ch;
+  }
+
+  static async start(): Promise<ParityHarness> {
+    const ch = await startClickHouse("parity");
+    await syncCodexPrices(ch.writer, codexPriceRows(CODEX_PRICES, LONG_CONTEXT_THRESHOLD));
+    return new ParityHarness(ch);
+  }
+
+  get writer(): ChClient {
+    return this.ch.writer;
+  }
+
+  /** Replaces both stores' contents with `archive`, as of `now`. */
+  async load(archive: Archive, now: number, config: DevstationConfig = ConfigSchema.parse({ clickhouse: { enabled: true } })): Promise<Loaded> {
+    const clock = new FixedClock(now);
+    const store = new MemoryStore("devstation-telemetry", () => clock.now());
+    for (const o of archive.objects) await store.put(o.key, o.body);
+    const locator = tableLocator(archive.locations);
+    await new Indexer({ store, clock, log: quiet, locator }, { settleMs: 0 }).rebuild();
+
+    const writer = this.ch.writer;
+    for (const t of [RAW_TABLES.logs, RAW_TABLES.traces, DIM_TABLES.sessionLocation]) await writer.exec(`TRUNCATE TABLE ${t}`);
+    const r = await rebuildFromArchive({ store, client: writer, dryRun: false, from: null, to: null, progressFile: null });
+    if (r.unreadable > 0) throw new Error(`rebuild: ${r.unreadable} unreadable objects`);
+    await locateSessions(writer, (tool, id) => locator.locate(tool, id), { since: null, limit: 100_000, now: clock.now() });
+
+    const target = { url: this.ch.url, user: CLICKHOUSE.users.writer, password: this.ch.secrets.writer_password };
+    const reader = httpChReader(() => target, { timeoutMs: 10_000 });
+    return {
+      config,
+      store,
+      index: new Queries({ store, clock, config, log: quiet }),
+      clickhouse: new ChQueries({ reader, clock, config }),
+      writer,
+      reader,
+      diff: (tool, a, b) => diffOutputs(a, b, TOLERANCES[tool]),
+    };
+  }
+
+  async stop(): Promise<void> {
+    await this.ch.stop();
+  }
+}

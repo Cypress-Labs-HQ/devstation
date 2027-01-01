@@ -91,6 +91,8 @@ export function realModules(deps: ModuleDeps, opts: ModuleOptions = {}): Modules
     outcomes: { run: execFileRunner, home: os.homedir(), ...opts.readPath?.outcomes },
     // telemetry_sql as agent_ro; clickhouse.json is read per call, so the first devstation up is picked up.
     sql: opts.readPath?.sql ?? { target: () => agentRoTarget(deps) },
+    // The ClickHouse read backends as the writer, read-only per request (read_path.backend).
+    clickhouse: opts.readPath?.clickhouse ?? { target: () => writerTarget(deps) },
   };
   return {
     ingest: createIngestModule(deps, opts.ingest),
@@ -103,6 +105,12 @@ export function realModules(deps: ModuleDeps, opts: ModuleOptions = {}): Modules
 function agentRoTarget(deps: ModuleDeps): SqlTarget | null {
   const password = readAgentRoPassword(deps.stateDir);
   return password === null ? null : { url: `http://127.0.0.1:${deps.config.ports.clickhouse_http}`, user: CLICKHOUSE.users.reader, password };
+}
+
+/** The writer's endpoint and password for the read backends; null before the first `devstation up` with ClickHouse on. */
+function writerTarget(deps: ModuleDeps): SqlTarget | null {
+  const password = readWriterPassword(deps.stateDir);
+  return password === null ? null : { url: `http://127.0.0.1:${deps.config.ports.clickhouse_http}`, user: CLICKHOUSE.users.writer, password };
 }
 
 export interface StartOptions {

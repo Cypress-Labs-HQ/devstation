@@ -32,7 +32,6 @@ import {
   sanitizeSegment,
   sessionDetailKey,
   spendRollupKey,
-  zeroTotals,
   type AgentInsightsInput,
   type AgentInsightsOutput,
   type AgentOutcomesInput,
@@ -89,9 +88,12 @@ import { ATTR_VALUE_MAX, matchAttributes, snippetOf, type SearchHit } from "./se
 import { classify, eventNameOf, sessionIdOf, tokenRow } from "./normalize.ts";
 import { RecordCache, decodePosCursor, encodePosCursor, recordsAfter, windowHours, type SessionRecord } from "./session-read.ts";
 import { discoverSignalPrefixes, getIndexJson, hourStartMs } from "./store-json.ts";
-import { addTotals, combineCostSource, pickTotals, totalsOfRow, type CostSource } from "./totals.ts";
+import { pickTotals, totalsOfRow } from "./totals.ts";
 import { sessionTurns, turnRows, unattributedCost } from "./turns.ts";
 import { agentOutcomes } from "./outcomes-query.ts";
+import { SpendGroups, agentListPage, spendDays, type SpendWhere } from "./list-spend.ts";
+import type { ReadBackends } from "./backends.ts";
+import type { ChQueries } from "./ch-queries.ts";
 import { z } from "zod";
 
 const HOUR = 3_600_000;
@@ -115,6 +117,8 @@ export interface QueryDeps {
   clock: Clock;
   config: DevstationConfig;
   log: Logger;
+  /** The migrated tools' other backend and the router (`read_path.backend`); none: the index answers. */
+  backends?: { router: ReadBackends; clickhouse: ChQueries };
 }
 
 interface Window {
@@ -143,10 +147,6 @@ function toTokens(t: TokenTotals): Omit<TokenTotals, "requests"> {
     tool_tokens: t.tool_tokens,
     cost_usd: t.cost_usd,
   };
-}
-
-function dayStart(ms: number): number {
-  return Math.floor(ms / DAY) * DAY;
 }
 
 const SearchCursorBody = z.object({ s: z.object({ f: z.number(), t: z.number(), k: z.string(), i: z.number().int().nonnegative() }) }).strict();
@@ -360,33 +360,27 @@ export class Queries {
 
   // ---------------------------------------------------------------- telemetry_list
 
+  /** The input with its window made explicit, so both backends (and a shadow run) read the same window. */
+  private pinned<T extends { from?: string | undefined; to?: string | undefined }>(input: T): T {
+    const w = this.window(input);
+    return { ...input, from: new Date(w.from).toISOString(), to: new Date(w.to).toISOString() };
+  }
+
   async list(raw: TelemetryListInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<TelemetryListOutput> {
+    const input = TelemetryListInputSchema.parse(raw);
+    const b = this.deps.backends;
+    // App telemetry is not in ClickHouse: kind app always reads the archive.
+    if (b === undefined || input.kind !== "agent") return this.indexList(input, capBytes);
+    return b.router.run("telemetry_list", this.pinned(input), (i) => this.indexList(i, capBytes), (i, signal) => b.clickhouse.list(i, capBytes, signal));
+  }
+
+  private async indexList(raw: TelemetryListInput, capBytes: number): Promise<TelemetryListOutput> {
     const input = TelemetryListInputSchema.parse(raw);
     const w = this.window(input);
     const offset = decodeCursor(input.cursor);
     if (input.kind === "agent") {
-      const found = (await this.summariesOverlapping(w, input.tool === undefined ? AGENT_TOOLS : [input.tool])).filter(({ summary: s }) => {
-        if (input.worktree !== undefined && s.worktree !== input.worktree) return false;
-        if (!repoMatches(input.repo, s.repo)) return false;
-        if (input.service !== undefined && s.service_name !== input.service) return false;
-        if (input.status === "error" && s.error_count === 0) return false;
-        if (input.status === "ok" && s.error_count > 0) return false;
-        return true;
-      });
-      found.sort((a, b) => {
-        const x = a.summary;
-        const y = b.summary;
-        return x.last_seen_at === y.last_seen_at ? (x.session_id < y.session_id ? -1 : 1) : x.last_seen_at < y.last_seen_at ? 1 : -1;
-      });
-      const start = Math.min(offset, found.length);
-      const slice = found.slice(start, start + input.limit);
-      const items: SessionListItem[] = [];
-      for (const loc of slice) items.push(await this.sessionItem(loc, w));
-      return fitHead(items, capBytes, (page, consumed) => ({
-        kind: "agent" as const,
-        items: page,
-        next_cursor: start + consumed < found.length ? encodeCursor(start + Math.max(consumed, 1)) : null,
-      }));
+      const found = await this.summariesOverlapping(w, input.tool === undefined ? AGENT_TOOLS : [input.tool]);
+      return agentListPage(found, (l) => l.summary, input, offset, input.limit, capBytes, (loc) => this.sessionItem(loc, w));
     }
     const items: RequestListItem[] = [];
     const prefixes = await this.appSignalPrefixes(input.worktree, input.service, ["logs"]);
@@ -706,27 +700,16 @@ export class Queries {
 
   async spend(raw: TokenSpendInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<TokenSpendOutput> {
     const input = TokenSpendInputSchema.parse(raw);
+    const b = this.deps.backends;
+    if (b === undefined) return this.indexSpend(input, capBytes);
+    return b.router.run("token_spend", this.pinned(input), (i) => this.indexSpend(i, capBytes), (i, signal) => b.clickhouse.spend(i, capBytes, signal));
+  }
+
+  private async indexSpend(raw: TokenSpendInput, capBytes: number): Promise<TokenSpendOutput> {
+    const input = TokenSpendInputSchema.parse(raw);
     const w = this.window(input);
-    const groups = new Map<string, { totals: TokenTotals; sessions: Set<string>; source: CostSource | null }>();
+    const groups = new SpendGroups(input.group_by);
     const sourceKeys = new Set<string>();
-    const add = (g: string, t: TokenTotals, session: string, source: CostSource): void => {
-      const prev = groups.get(g) ?? { totals: zeroTotals(), sessions: new Set<string>(), source: null };
-      prev.totals = addTotals(prev.totals, t);
-      prev.sessions.add(session);
-      prev.source = combineCostSource(prev.source, source);
-      groups.set(g, prev);
-    };
-    interface Where {
-      worktree: string | null;
-      repo: string | null;
-    }
-    const groupKey = (tool: AgentTool, sessionId: string, model: string, where: Where, day: string): string =>
-      input.group_by === "session" ? sessionId
-      : input.group_by === "tool" ? tool
-      : input.group_by === "model" ? model
-      : input.group_by === "worktree" ? (where.worktree ?? NONE)
-      : input.group_by === "repo" ? (where.repo ?? NONE)
-      : day;
     // Rows carry the session's location, so the filters and groups are per session.
     const rollup = async (day: string) => {
       const key = spendRollupKey(new Date(`${day}T00:00:00Z`));
@@ -739,70 +722,30 @@ export class Queries {
           repoMatches(input.repo, row.repo),
       );
     };
+    const { full, partial } = spendDays(w);
     // Whole UTC days inside the window come from the daily rollups.
-    const firstFull = dayStart(w.from) === w.from ? w.from : dayStart(w.from) + DAY;
-    let fullEnd = firstFull;
-    while (fullEnd + DAY - 1 <= w.to) {
-      const day = new Date(fullEnd).toISOString().slice(0, 10);
-      for (const row of await rollup(day)) add(groupKey(row.tool, row.session_id, row.model, row, day), pickTotals(row), `${row.tool}/${row.session_id}`, row.cost_source);
-      fullEnd += DAY;
+    for (const day of full) {
+      for (const row of await rollup(day)) groups.add(row.tool, row.session_id, row.model, row, day, pickTotals(row), row.cost_source);
     }
     // The partial days at either end come from the session details, cut exactly at the window.
-    const partial: Window[] = fullEnd === firstFull ? [w] : [{ from: w.from, to: firstFull - 1 }, { from: fullEnd, to: w.to }];
     for (const range of partial) {
-      if (range.from > range.to) continue;
-      const sessions = new Map<string, { tool: AgentTool; session_id: string; where: Where }>();
+      const sessions = new Map<string, { tool: AgentTool; session_id: string; where: SpendWhere }>();
       for (const day of daysBetween(new Date(range.from), new Date(range.to))) {
         for (const row of await rollup(day)) sessions.set(`${row.tool}/${row.session_id}`, { tool: row.tool, session_id: row.session_id, where: row });
       }
-      for (const [sk, s] of [...sessions].toSorted(([a], [b]) => (a < b ? -1 : 1))) {
+      for (const [, s] of [...sessions].toSorted(([a], [b]) => (a < b ? -1 : 1))) {
         const { hours } = await this.windowAgg(s.tool, s.session_id, range);
         sourceKeys.add(sessionDetailKey(s.tool, s.session_id));
         for (const [hk, agg] of hours) {
           for (const [model, totals] of Object.entries(agg.by_model)) {
-            add(groupKey(s.tool, s.session_id, model, s.where, hk.slice(0, 10)), totals, sk, agg.cost_source[model] ?? "unknown");
+            groups.add(s.tool, s.session_id, model, s.where, hk.slice(0, 10), totals, agg.cost_source[model] ?? "unknown");
           }
         }
       }
     }
-    const rows = [...groups.entries()]
-      .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([key, g]) => ({ ...g.totals, key, sessions: g.sessions.size, cost_source: g.source ?? ("unknown" as const) }));
-    const totals = rows.reduce<TokenTotals>((t, r) => addTotals(t, pickTotals(r)), zeroTotals());
-    const out: TokenSpendOutput = {
-      group_by: input.group_by,
-      from: new Date(w.from).toISOString(),
-      to: new Date(w.to).toISOString(),
-      rows,
-      totals,
-      source_keys: [...sourceKeys].toSorted(),
-    };
-    return jsonBytes(out) <= capBytes ? out : this.foldTail(out, capBytes);
+    return groups.output(w, sourceKeys, capBytes);
   }
 
-  /** No cursor exists for token_spend: past the cap, the smallest groups fold into one `(other)` row. */
-  private foldTail(out: TokenSpendOutput, cap: number): TokenSpendOutput {
-    const bySize = out.rows.toSorted((a, b) => b.cost_usd - a.cost_usd || b.requests - a.requests);
-    const build = (keep: number): TokenSpendOutput => {
-      const head = bySize.slice(0, keep);
-      const tail = bySize.slice(keep);
-      const other = tail.reduce(
-        (acc, r) => ({ totals: addTotals(acc.totals, pickTotals(r)), sessions: acc.sessions + r.sessions, source: combineCostSource(acc.source, r.cost_source) }),
-        { totals: zeroTotals(), sessions: 0, source: null as CostSource | null },
-      );
-      const rows = tail.length === 0 ? head : [...head, { ...other.totals, key: "(other)", sessions: other.sessions, cost_source: other.source ?? ("unknown" as const) }];
-      return { ...out, rows, source_keys: out.source_keys };
-    };
-    let lo = 0;
-    let hi = bySize.length;
-    while (lo < hi) {
-      const mid = Math.ceil((lo + hi) / 2);
-      if (jsonBytes(build(mid)) <= cap) lo = mid;
-      else hi = mid - 1;
-    }
-    const folded = build(lo);
-    return jsonBytes(folded) <= cap ? folded : fitPrefix(folded.source_keys, cap, (kept) => ({ ...folded, source_keys: kept }));
-  }
   // ---------------------------------------------------------------- agent_insights
 
   async insights(raw: AgentInsightsInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<AgentInsightsOutput> {

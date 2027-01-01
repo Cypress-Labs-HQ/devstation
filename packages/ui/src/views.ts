@@ -448,8 +448,11 @@ function settingRow(path: SettingPath, config: ConfigView, draft: SettingsDraft)
   const entered = draft.values[path];
   const id = `setting-${path.replace(".", "-")}`;
   const error = draft.errors[path];
+  const chosen = typeof entered === "string" ? entered : shown(saved);
   const control =
-    f.kind === "boolean"
+    f.kind === "choice"
+      ? html`<select id="${id}" name="${path}" data-field="${path}">${(f.options ?? []).map((o) => html`<option value="${o}" ${o === chosen ? raw("selected") : ""}>${o}</option>`)}</select>`
+      : f.kind === "boolean"
       ? html`<label class="switch"><input type="checkbox" id="${id}" name="${path}" data-field="${path}" ${(entered ?? saved) === true ? raw("checked") : ""}> ${(entered ?? saved) === true ? "On" : "Off"}</label>`
       : html`<input type="${f.kind === "endpoint" || f.kind === "endpoint_or_aws" ? "text" : "number"}" ${f.kind === "endpoint" || f.kind === "endpoint_or_aws" ? "" : raw('step="any"')} id="${id}" name="${path}" data-field="${path}" value="${typeof entered === "string" ? entered : shown(saved)}" ${f.kind === "endpoint_or_aws" ? raw('placeholder="AWS S3"') : ""}>${f.unit === null ? null : html` <span class="unit">${f.unit}</span>`}`;
   return html`<div class="setting${changed ? " changed" : ""}${error === undefined ? "" : " invalid"}" data-setting="${path}" data-changed="${String(changed)}">

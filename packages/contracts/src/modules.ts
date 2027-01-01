@@ -36,6 +36,7 @@ import type { RepoEntry, WorktreeEntry } from "./registry.ts";
 import type { StoreClient } from "./store.ts";
 import type { OutcomeCheckResult, OutcomesBackfillInput, OutcomesBackfillResult } from "./outcomes.ts";
 import type { AgentTool } from "./keys.ts";
+import type { ParityStatus } from "./backends.ts";
 import type { z } from "zod";
 
 export class NotImplementedError extends Error {
@@ -200,6 +201,8 @@ export interface ReadPathModule {
   storage(): Promise<StoragePanel>;
   activity(worktrees: readonly string[]): Promise<WorktreeActivity[]>;
   indexerLag(): Promise<{ checkpoint_at: string | null; lag_seconds: number | null }>;
+  /** The read backends and shadow-mode parity (`read_path.backend`), for doctor; absent in stubs. */
+  parity?(): ParityStatus;
   /** Node http handler for streamable-HTTP MCP at /mcp. */
   mcpHandler(): (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void;
 }

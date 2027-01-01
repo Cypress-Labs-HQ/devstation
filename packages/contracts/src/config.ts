@@ -12,6 +12,14 @@ export const MIN_RESPONSE_CAP_BYTES = 8 * 1024;
 
 const port = z.number().int().min(1).max(65535);
 
+/** Where a migrated read tool is answered from (`read_path.backend.<tool>`). */
+export const READ_BACKENDS = ["index", "clickhouse", "shadow"] as const;
+export const ReadBackendSchema = z.enum(READ_BACKENDS);
+export type ReadBackend = z.infer<typeof ReadBackendSchema>;
+/** The tools with a ClickHouse implementation (M5); later milestones add theirs. */
+export const BACKEND_TOOLS = ["telemetry_list", "token_spend"] as const;
+export type BackendTool = (typeof BACKEND_TOOLS)[number];
+
 function compileRegex(s: string): RegExp | null {
   try {
     return new RegExp(s);
@@ -154,6 +162,25 @@ export const ConfigSchema = z
       .strict()
       .prefault({}),
     /**
+     * Which store answers each migrated read tool (docs/plans/clickhouse.md section 3), applied live:
+     * `index` (the derived index, the default), `clickhouse` (ClickHouse; falls back to the index when
+     * ClickHouse fails), or `shadow` (the index answers; ClickHouse runs alongside and differences go to
+     * `parity.log`). ClickHouse needs `clickhouse.enabled` too; without it every tool reads the index.
+     * `telemetry_list` covers kind `agent` only: app telemetry is not in ClickHouse.
+     */
+    read_path: z
+      .object({
+        backend: z
+          .object({
+            telemetry_list: ReadBackendSchema.default("index"),
+            token_spend: ReadBackendSchema.default("index"),
+          })
+          .strict()
+          .prefault({}),
+      })
+      .strict()
+      .prefault({}),
+    /**
      * ClickHouse, the derived query store for agent telemetry (docs/plans/clickhouse.md). Off by
      * default. On: the stack runs it and `devstation up` applies its migrations. The S3 archive stays
      * the source of truth. Its passwords live in `clickhouse.json` in the state dir, never here.
@@ -221,4 +248,6 @@ export const STATE_FILES = {
    * live rows (a rebuild's copy) or changes how rows are mapped, removed when a catch-up covered it.
    */
   clickhouseReplay: "clickhouse-replay.json",
+  /** Shadow-mode differences between the index and ClickHouse answers (read_path.backend); rolls over to `.1` at 5 MB. */
+  parityLog: "parity.log",
 } as const;

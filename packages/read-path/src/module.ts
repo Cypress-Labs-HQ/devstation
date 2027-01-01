@@ -1,6 +1,8 @@
 /** `createReadPathModule`: the read path track's implementation of the `ReadPathModule` contract. */
+import path from "node:path";
 import {
   OutcomesBackfillInputSchema,
+  STATE_FILES,
   SessionLinksSchema,
   StorageSnapshotSchema,
   sessionLinksKey,
@@ -16,6 +18,9 @@ import { agentLogRoots, toolCallFolders, type SessionLocator } from "./locate.ts
 import { registeredWorktrees, scanBackfill, writeBackfill } from "./outcome-backfill.ts";
 import { OutcomeChecker, noRun, type Run } from "./outcome-checker.ts";
 import { createMcpHttpHandler } from "./mcp.ts";
+import { ReadBackends, SERVE_TIMEOUT_MS } from "./backends.ts";
+import { httpChReader, type ChReadTarget } from "./ch-read.ts";
+import { ChQueries } from "./ch-queries.ts";
 import { Queries } from "./queries.ts";
 import { SqlTool, type SqlTarget } from "./sql.ts";
 import { StorageAccountant } from "./storage.ts";
@@ -39,6 +44,11 @@ export interface ReadPathOptions {
    * (the default): no target, so a call says to run devstation up.
    */
   sql?: { target: () => SqlTarget | null; fetch?: typeof fetch };
+  /**
+   * The ClickHouse read backends (`read_path.backend`): the writer's endpoint and password, used with
+   * `readonly=1` (ch-read.ts). None (the default): every tool reads the index.
+   */
+  clickhouse?: { target: () => ChReadTarget | null; fetch?: typeof fetch };
 }
 
 export interface ReadPath extends ReadPathModule {
@@ -49,7 +59,9 @@ export interface ReadPath extends ReadPathModule {
 export function createReadPathModule(deps: ModuleDeps, opts: ReadPathOptions = {}): ReadPath {
   const { store, clock, log, config } = deps;
   const indexer = new Indexer({ store, clock, log, locator: opts.locator ?? null }, opts.indexer);
-  const queries = new Queries({ store, clock, config, log });
+  const router = new ReadBackends({ config, log, available: opts.clickhouse !== undefined, parityLog: path.join(deps.stateDir, STATE_FILES.parityLog) });
+  const reader = httpChReader(opts.clickhouse?.target ?? (() => null), { timeoutMs: SERVE_TIMEOUT_MS, ...(opts.clickhouse?.fetch === undefined ? {} : { fetch: opts.clickhouse.fetch }) });
+  const queries = new Queries({ store, clock, config, log, backends: { router, clickhouse: new ChQueries({ reader, clock, config }) } });
   const storage = new StorageAccountant({ store, clock, config });
   const sql = new SqlTool({ config, log, target: opts.sql?.target ?? (() => null), ...(opts.sql?.fetch === undefined ? {} : { fetch: opts.sql.fetch }) });
   const checker = new OutcomeChecker({ store, clock, log, stateDir: deps.stateDir, run: opts.outcomes?.run ?? noRun });
@@ -70,6 +82,7 @@ export function createReadPathModule(deps: ModuleDeps, opts: ReadPathOptions = {
     insights: (input) => queries.insights(input),
     outcomes: (input) => queries.outcomes(input),
     sql: (input) => sql.call(input, config.mcp.response_cap_bytes),
+    parity: () => router.status(),
     checkOutcomes,
 
     async backfillOutcomes(raw) {
