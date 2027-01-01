@@ -1400,7 +1400,7 @@ clock and notifications; nothing real is run, and files are written only in temp
   - deletions only of `ha.sock`/`ha.pid`, only when no lsof holder and `ha.pid`'s pid is dead or a verified
     non-lima process (the random crashes mix dead, live-lima, live-other pids, `ps` failures and lsof holders);
   - no command while wanted is down;
-  - action spacing ≥ the backoff until a healthy check;
+  - action spacing ≥ the backoff until a healthy check (exact rule under "Backoff spacing rule" below);
   - at most one command in flight;
   - a non-vacuity check that the generator reaches restarts, `ha.sock` and `ha.pid` removals and compose starts.
 
@@ -1417,6 +1417,32 @@ clock and notifications; nothing real is run, and files are written only in temp
   owner-approved rule, the supervisor now removes both stale files and recovers. This is tested against the fake
   only. `ps` output for a reused root-owned pid was not exercised live; a `ps` failure falls back to held.
 - The daemon runs the old code until it is restarted; nothing was deployed.
+
+**Backoff spacing rule and the flaky property (2027-01-01, branch `fix/supervisor-backoff`).** The property
+"action spacing respects the backoff" failed rarely (seed -1593326010 at 4000 runs, counterexample
+`[containerStops rustfs, tick2, tick2, containerStops rustfs, tick2, wait 10000]`, "expected 0 to be ≥ 30000").
+- **A test-model artifact, not a supervisor bug.** Trace, all at t = 0: check 1 sees rustfs down and starts the
+  stack (action 1, backoff armed to 30 s); check 2 (the first `tick2`; its twin is skipped) sees everything running,
+  notifies "back up" and resets the backoff; rustfs stops; check 3 sees it down and starts at once (action 2). That
+  is the design: a healthy check resets. The model recorded healthy checks by timestamp and counted one only if it
+  was strictly later than the previous action, so check 2 (same instant) was missed and action 2 was judged a
+  retry; and even with a healthy check between, it demanded 30 s, which only the timer supplies.
+- **The live daemon could not do this.** Checks come only from `start()` (once) and the timer, each scheduled
+  30 s after the previous tick finishes, and a tick is skipped while anything holds the lock. `devstation up` goes
+  through the same lock and runs no check. So live, that sequence is action at T, healthy check at T+30 s, action
+  at T+60 s.
+- **The rule, as the property now checks it:** two consecutive actions (a colima start and the compose start it runs
+  are one) with no healthy check between them are at least 30 s apart after the 1st action of a streak, 1 min after
+  the 2nd, 2 min after the 3rd, 5 min after each later one. A healthy check (every supervised service running) ends
+  the streak: the next action may come at the next check that sees a failure, with no backoff. "Between" is by
+  order (how many actions had been taken when each healthy check ran), not by timestamp. Check-to-check spacing
+  is the timer's, not the backoff's. `devstation up` also resets (unchanged; `simulate` does not call it).
+- The supervisor code is unchanged. Regression: the counterexample is a permanent example test (its actions, the
+  "back up" notice, the re-armed 30 s backoff, and the spacing rule); the property passed at 4000 runs with seeds
+  -1593326010, 1, 424242 and -987654321. The committed runs stay at 150.
+- Known limit of the rule, not changed: a service that is still up at the check after its start and dies before
+  the one after that is restarted about every minute with no backoff and no restart-failed notice, because each
+  start is followed by a healthy check. (One that dies before the next check counts as a failure and backs off.)
 
 ## ClickHouse M1: in the stack, off by default (2027-01-01, branch `feat/clickhouse-m1`)
 
@@ -1516,7 +1542,10 @@ supervisor does not re-render the compose file and does not supervise ClickHouse
 **Pre-existing flaky property (not this change).** `supervisor.test.ts` "action spacing respects the backoff" fails
 rarely: reproduced on unmodified `main` (`cbb5e28`) with numRuns raised to 4000, seed -1593326010, counterexample
 `[containerStops rustfs, tick2, tick2, containerStops rustfs, tick2, wait 10000]`: "expected 0 to be ≥ 30000" (two
-actions at the same instant). It is the one unit failure seen before the rebase. Undo: flag off and restart devstationd; `up` does not remove orphans, so remove the container
+actions at the same instant). It is the one unit failure seen before the rebase. Resolved as a test-model artifact (see "Backoff
+spacing rule" in "Stack supervisor").
+
+Undo: flag off and restart devstationd; `up` does not remove orphans, so remove the container
 (`docker compose -p devstation rm -s -f clickhouse`), then `docker volume rm devstation_clickhouse-data` and
 `~/.devstation/clickhouse.json`.
 

@@ -874,16 +874,17 @@ const FORBIDDEN = new Set(["stop", "restart", "kill", "rm", "down", "delete", "p
 interface Run {
   w: World;
   sup: StackSupervisor;
-  okAt: number[];
+  /** One entry per healthy check: how many actions had been taken when it ran (order, not time: model checks can share an instant). */
+  okMarks: number[];
 }
 
 async function simulate(steps: Step[]): Promise<Run> {
   const w = world();
   const sup = w.supervisor();
-  const okAt: number[] = [];
+  const okMarks: number[] = [];
   const tick = async (): Promise<void> => {
     await sup.tick();
-    if (sup.status().state === "ok") okAt.push(w.now);
+    if (sup.status().state === "ok") okMarks.push(w.actions.length);
   };
   await tick();
   for (const s of steps) {
@@ -899,7 +900,7 @@ async function simulate(steps: Step[]): Promise<Run> {
       }
       case "tick2":
         await Promise.all([sup.tick(), sup.tick()]);
-        if (sup.status().state === "ok") okAt.push(w.now);
+        if (sup.status().state === "ok") okMarks.push(w.actions.length);
         break;
       case "crash":
         w.crash({ pid: s.pid, pidAlive: s.pidAlive, pidIdentity: s.pidIdentity, psFails: s.psFails, lsof: s.lsof });
@@ -924,10 +925,35 @@ async function simulate(steps: Step[]): Promise<Run> {
         break;
     }
   }
-  return { w, sup, okAt };
+  return { w, sup, okMarks };
 }
 
 const stepsArb = fc.array(stepArb, { minLength: 1, maxLength: 40 });
+
+/**
+ * The spacing rule. Two consecutive actions with no healthy check between them are at least the
+ * backoff apart: 30 s after the 1st action of a streak, 1 min after the 2nd, 2 min after the 3rd,
+ * 5 min after every later one. A healthy check (every service running) ends the streak: the next
+ * action may come at the next check that sees a failure, with no backoff. Check-to-check spacing
+ * is the timer's (30 s, each scheduled after the last finishes), not the backoff's; the model runs
+ * checks at the same instant too, so "between" is by order (`okMarks`), not by timestamp.
+ */
+function expectBackoffSpacing({ w, okMarks }: Run): void {
+  // Colima start and the compose start that follows it are one action.
+  const starts = w.actions.map((a, i) => ({ ...a, i })).filter((a) => !(a.what !== "colima start" && w.actions[a.i - 1]?.what === "colima start"));
+  let streak = 0;
+  for (let k = 1; k < starts.length; k++) {
+    const prev = starts[k - 1];
+    const cur = starts[k];
+    if (prev === undefined || cur === undefined) continue;
+    // A healthy check ran after action `prev` was taken and before action `cur` was.
+    const healthyBetween = okMarks.some((m) => m > prev.i && m <= cur.i);
+    streak = healthyBetween ? 0 : streak + 1;
+    if (healthyBetween) continue;
+    const need = BACKOFF_MS[Math.min(streak - 1, BACKOFF_MS.length - 1)] ?? CHECK_MS;
+    expect(cur.at - prev.at).toBeGreaterThanOrEqual(need);
+  }
+}
 
 describe("properties over random observation and clock sequences", () => {
   it("never issues a stop, restart, kill, rm, down or recreate; colima only `status` and `start`", async () => {
@@ -969,23 +995,24 @@ describe("properties over random observation and clock sequences", () => {
   it("action spacing respects the backoff (30 s, 1 min, 2 min, 5 min) until a healthy check; at most one command in flight", async () => {
     await fc.assert(
       fc.property(stepsArb, async (steps) => {
-        const { w, okAt } = await simulate(steps);
-        // Colima start and the compose start that follows it are one action.
-        const starts = w.actions.filter((a, i) => !(a.what !== "colima start" && w.actions[i - 1]?.what === "colima start"));
-        let streak = 0;
-        for (let i = 1; i < starts.length; i++) {
-          const prev = starts[i - 1];
-          const cur = starts[i];
-          if (prev === undefined || cur === undefined) continue;
-          const healthyBetween = okAt.some((t) => t > prev.at && t <= cur.at);
-          streak = healthyBetween ? 0 : streak + 1;
-          const need = healthyBetween ? CHECK_MS : (BACKOFF_MS[Math.min(streak - 1, BACKOFF_MS.length - 1)] ?? CHECK_MS);
-          expect(cur.at - prev.at).toBeGreaterThanOrEqual(need);
-        }
-        expect(w.maxInFlight).toBeLessThanOrEqual(1);
+        const run = await simulate(steps);
+        expectBackoffSpacing(run);
+        expect(run.w.maxInFlight).toBeLessThanOrEqual(1);
       }),
       { numRuns: 150 },
     );
+  });
+
+  it("counterexample (seed -1593326010): a start, a healthy check, then a new failure acts at once; the backoff resets on the healthy check", async () => {
+    // Checks 2 and 3 run at the same instant as check 1 only in the model; the live timer runs them 30 s apart.
+    const steps: Step[] = [{ kind: "containerStops", service: "rustfs" }, { kind: "tick2" }, { kind: "tick2" }, { kind: "containerStops", service: "rustfs" }, { kind: "tick2" }, { kind: "wait", ms: 10_000 }];
+    const run = await simulate(steps);
+    expect(run.w.actions).toEqual([{ at: 0, what: "compose up" }, { at: 0, what: "compose up" }]);
+    expect(run.w.sent.map((x) => x.n.title)).toEqual(["Devstation stack is back up"]);
+    expect(run.sup.status().failures).toBe(1);
+    expect(run.sup.status().next_action_at).toBe(new Date(BACKOFF_MS[0]).toISOString());
+    expectBackoffSpacing(run);
+    expect(run.w.maxInFlight).toBeLessThanOrEqual(1);
   });
 
   it("the generator reaches colima restarts, ha.sock removals and failed-start backoff (the properties are not vacuous)", async () => {
