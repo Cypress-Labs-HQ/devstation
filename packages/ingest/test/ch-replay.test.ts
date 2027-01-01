@@ -113,10 +113,10 @@ describe("rebuildFromArchive", () => {
     expect(again.rows_after).toEqual({ otel_logs: 6, otel_traces: 4 });
   });
 
-  it("a dry run reads and maps everything and writes nothing", async () => {
+  it("a dry run reads and maps everything, counts the partitions, and writes nothing", async () => {
     const ch = new FakeCh();
     const r = await rebuildFromArchive(opts(await fixture(), ch, { dryRun: true }));
-    expect(r).toMatchObject({ dry_run: true, objects: 6, rows: { otel_logs: 9, otel_traces: 4 }, rows_after: null, partitions: { otel_logs: 0, otel_traces: 0 } });
+    expect(r).toMatchObject({ dry_run: true, objects: 6, rows: { otel_logs: 9, otel_traces: 4 }, rows_after: null, partitions: { otel_logs: 2, otel_traces: 1 } });
     expect(ch.executed).toEqual([]);
   });
 

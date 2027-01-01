@@ -32,7 +32,11 @@ export interface RebuildOptions {
   to: Date | null;
   /** Where progress is kept for a resume; null: no resume. */
   progressFile: string | null;
-  /** A batch is inserted at this many rows or bytes, whichever comes first. */
+  /**
+   * A batch is inserted at this many rows or bytes, whichever comes first. The writer's queries are
+   * capped at 512 MiB, and an INSERT builds the text indexes of its parts in memory: on the live
+   * archive a 16 MiB batch hit the cap (MEMORY_LIMIT_EXCEEDED), 4 MiB stays well under it.
+   */
   batchRows?: number;
   batchBytes?: number;
   /** Objects fetched ahead of the one being mapped. */
@@ -59,7 +63,7 @@ export interface RebuildResult {
   unreadable: number;
   /** Rows mapped (dry run) or inserted by this run. */
   rows: TableCounts;
-  /** Partitions (days) optimized, per table. */
+  /** Partitions (days) the rows fall in, per table: optimized at the end (a dry run only counts them). */
   partitions: TableCounts;
   /** After the merge: the rows in the partitions this run wrote. Null on a dry run. */
   rows_after: TableCounts | null;
@@ -129,8 +133,8 @@ const tableKey = (s: RawSignal): keyof TableCounts => (s === "logs" ? "otel_logs
 export async function rebuildFromArchive(o: RebuildOptions): Promise<RebuildResult> {
   const now = o.now ?? Date.now;
   const started = now();
-  const batchRows = o.batchRows ?? 20_000;
-  const batchBytes = o.batchBytes ?? 16 * 1024 * 1024;
+  const batchRows = o.batchRows ?? 10_000;
+  const batchBytes = o.batchBytes ?? 4 * 1024 * 1024;
   const prefetch = Math.max(1, o.prefetch ?? 8);
   const from = o.from?.toISOString() ?? null;
   const to = o.to?.toISOString() ?? null;
@@ -223,12 +227,12 @@ export async function rebuildFromArchive(o: RebuildOptions): Promise<RebuildResu
   }
   report("replayed");
 
+  for (const signal of RAW_SIGNALS) result.partitions[tableKey(signal)] = partitions[signal].size;
   if (!o.dryRun) {
     const after: TableCounts = { otel_logs: 0, otel_traces: 0 };
     for (const signal of RAW_SIGNALS) {
       const ids = [...partitions[signal]].toSorted();
       for (const id of ids) await o.client.exec(`OPTIMIZE TABLE ${RAW_TABLES[signal]} PARTITION ID '${id}' FINAL`);
-      result.partitions[tableKey(signal)] = ids.length;
       if (ids.length > 0) {
         const [row] = await o.client.query(`SELECT count() AS n FROM ${RAW_TABLES[signal]} WHERE _partition_id IN (${ids.map((id) => `'${id}'`).join(", ")})`);
         after[tableKey(signal)] = Number(row?.n ?? 0);

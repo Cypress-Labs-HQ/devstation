@@ -1549,3 +1549,109 @@ Undo: flag off and restart devstationd; `up` does not remove orphans, so remove 
 (`docker compose -p devstation rm -s -f clickhouse`), then `docker volume rm devstation_clickhouse-data` and
 `~/.devstation/clickhouse.json`.
 
+
+## ClickHouse M2: record-hash dedupe, rebuild from the archive, dimension tables (2027-01-01, branch `feat/clickhouse-m2`)
+
+Plan: `docs/plans/clickhouse.md` (milestone M2). The collector and the read path are still untouched: ClickHouse
+holds what `devstation clickhouse rebuild` put there, and the dimension tables the daemon writes.
+
+**Migration 002** (`packages/ingest/clickhouse/migrations/002_dedupe_dimensions.sql`, checksum pinned):
+- `-- apply: rebuild` header, new in the runner (`ch-migrate.ts`, `applyModeOf`). For each `CREATE TABLE` whose
+  table exists, the runner creates `<t>__rebuild`, copies the inserted columns (`DESCRIBE`: no `MATERIALIZED`, so
+  those are recomputed), `EXCHANGE TABLES`, drops the old one. The live table holds every row at every step, so a
+  run that stops anywhere re-runs cleanly (fast-check: a crash at any statement, then a re-run, ends as one clean
+  run). Rows inserted between the copy and the exchange would be lost: nothing inserts yet (M3), and
+  `clickhouse rebuild` restores them from the archive.
+- `otel_logs`, `otel_traces`: `ReplacingMergeTree`, `ORDER BY (tool, session_id, Timestamp, rec_hash)`.
+  `rec_hash` = `cityHash64` over **every** column the exporter inserts (16 for logs, 23 for spans; a unit test keeps
+  the SQL and `ch-rows.ts` `LOG_COLUMNS`/`SPAN_COLUMNS` equal). Logs gain `event_kind`, `turn_id`,
+  `parent_agent_id`, `tool_use_id` (+ bloom index) and the Codex `thread_id` session fallback; spans the fallback
+  and the six `turn_*_tokens` from `codex.turn.token_usage.*`.
+- Dimension tables, each with `engineer` (empty locally): `session_location` (RMT(updated_at), (tool, session_id)),
+  `session_links` (MergeTree, (tool, session_id, at), with `pr_repo_key`), `pr_outcomes` (RMT(checked_at),
+  (repo_key, pr_number)), `repo_alias` (MergeTree, alias), `codex_prices` (MergeTree, model).
+
+**Rows = the exporter's rows** (`packages/ingest/src/ch-rows.ts`). The mapping mirrors collector-contrib 0.167.0's
+ClickHouse exporter: pdata `AsString` (Go float format, base64 bytes, arrays/maps as JSON **without** HTML escapes
+but with `\u2028`/`\u2029` escaped), observed time for logs without `timeUnixNano`, lowercase hex ids (all-zero →
+""), Go enum names, unsigned `Duration`, `EventName`, `ScopeAttributes` last. Findings from the real exporter:
+- **Map keys are sorted.** The exporter builds attribute maps with clickhouse-go's `orderedmap.CollectN`, which
+  sorts with Go's `slices.SortFunc`: byte order, and *not stable*, so a repeated key's values come out in pdqsort's
+  order. `packages/ingest/src/go-sort.ts` ports it line for line (cross-checked against Go 1.26's binary on 4,000
+  inputs up to 1,904 elements, 0 mismatches; two Go-printed vectors pinned in `go-sort.test.ts`).
+- Identity keys (`AGENT_IDENTITY_ATTRS`, moved to contracts) are dropped from resource, scope, record and span-event
+  attributes; `clickhouseRedactProcessor()` is the same redaction as a collector transform for M3.
+
+**Parity evidence.**
+- `ingest/test/clickhouse-m2.int.test.ts`: a fixture of edge cases (doubles 1e21/1.5e-7, arrays with `<&>`,
+  U+2028/9, control chars, kvlists, int-like keys, a repeated key, 20 attributes with repeats, logs without time,
+  events, links, kinds, status, identity keys) goes through the stack's collector into the archive, and through a
+  throwaway collector-contrib 0.167.0 (route → redact → `clickhouse` exporter, `create_schema: false`) into the
+  test's ClickHouse. `SELECT *` plus hashes after `rebuildFromArchive` equals the exporter's rows exactly.
+- Real data (read-only, counts only): 1,600 archive objects (400 per tool × signal, evenly spaced; 8,233 logs,
+  9,732 spans), and separately all 4 objects with repeated keys (6,223 spans): the exporter's and the mapping's
+  rows, compared as multisets of `(rec_hash, cityHash64(*))`, differ in 0 rows.
+
+**`devstation clickhouse rebuild [--dry-run] [--from <time>] [--to <time>]`** (CLI-local like `telemetry purge`;
+`packages/ingest/src/ch-replay.ts`). Needs `clickhouse.enabled` and `clickhouse.json`. Applies pending migrations
+(dry run: reports them), then reads `agent/<tool>/{logs,traces}/` with `list`/`get` only (metrics stay
+archive-only), objects whose key hour overlaps the window, maps and inserts in batches of 10,000 rows / 4 MiB as
+`devstation` (a 16 MiB batch hit the writer's 512 MiB query cap on live data: the INSERT builds text indexes in
+memory), then `OPTIMIZE … PARTITION ID … FINAL` on each day it wrote and counts them. Progress (last object per
+prefix) goes to `<state dir>/clickhouse-rebuild.json` after each batch: a re-run of the same window resumes, a
+finished run removes it. Unreadable objects are skipped and their keys logged. Audited (`clickhouseRebuild`, counts).
+`ch replay` is not separate: `--from/--to` is the replay.
+
+**Dimension writers** (`packages/daemon/src/clickhouse.ts`, `ch-dims.ts`; best-effort, skipped with one warning per
+cause when passwords are missing, ClickHouse is down or the schema is older than the code):
+- `session_location`: job `clickhouse-location` every `jobs.indexer_seconds` (30 s), sessions seen in the last hour
+  with no row; first after start and then hourly, every session with no row (so rebuilt history is located).
+  `SessionLocator` as the read path uses it. Insert-only, newest `updated_at` wins.
+- `session_links`, `pr_outcomes`, `repo_alias`: after each outcome-checker pass (`jobs.outcomes_minutes`), when the
+  listing of `index/outcomes/` changed; full replace via `<t>__refresh` + `EXCHANGE TABLES`. Source: the
+  `index/outcomes/session/` objects (names only), not the raw link files (they hold paths). `pr_repo_key` is the
+  PR's repo exactly as `agent_outcomes` resolves the link (the stored PR object's GitHub name, else the spelling),
+  lowercased; `repo_alias` maps every spelling and GitHub name to the newest check's repo.
+- `codex_prices`: replaced from `CODEX_PRICES` on the first pass after start (long-context prices 0 when none).
+
+**Live run** (after the gates; live archive read-only; branch CLI; `--to 2027-01-01T05:59:59.999Z`):
+- Dry run: 13,345 objects, 435.6 MB, 107,874 log and 73,509 span records, 11 s.
+- First real run applied 002 through the runner (v1 → v2, tables empty) and stopped at the 16 MiB batch
+  (MEMORY_LIMIT_EXCEEDED); with 4 MiB batches the re-run resumed after 3,571 objects and finished. Then, from
+  truncated tables, a clean run: 21 s, rows = records exactly (107,874 logs: claude-code 106,823, codex 1,051;
+  73,509 spans: 59,416 / 14,093), `count()` = `FINAL` = `uniqExact(rec_hash)`. A second run: same counts (no-op).
+- Peak container memory 300 MiB of 1 GiB (baseline 107 MiB).
+- Cost: Claude Code `api_request` `sum(cost_usd)` (FINAL) vs `agent_insights` `overall.totals` (tool claude-code),
+  2026-12-18T00:00Z..2027-01-01T05:00Z: 17,373 requests and $945.146218545 on both sides (difference 0); last
+  24 h: 4,410 and $238.65100729 both (difference 3e-14, float summation order). Tolerance set at ±$0.01; sessions
+  22 vs 21 (insights counts sessions with any record, the query only those with an api_request).
+- Dimensions filled once with the branch code: `pr_outcomes` 28 (= 28 distinct GitHub repo#number over 31 PR
+  objects), `session_links` 182 (= the links in the 6 session objects), `repo_alias` 6, `codex_prices` 5,
+  `session_location` 16 (9 sessions have no local log); a second refresh was a no-op; store object count unchanged.
+
+**Deviations from the plan.**
+- The rebuild maps in TypeScript instead of a one-shot replay collector: no extra container, own batching, resume
+  and dry-run counts; parity with the real exporter is tested instead.
+- `rec_hash` covers every inserted column, not six: two records differing only in, say, severity stay two rows.
+- Apply-rebuild migrations run automatically (`devstation up`, `clickhouse rebuild`) by copy + `EXCHANGE`, not a
+  blue/green procedure behind `--yes`: the tables are derived and the copy is crash-safe.
+- `session_links` comes from `index/outcomes/session/` objects (not `links/*.jsonl`) and adds `pr_repo_key`;
+  `pr_outcomes` keys on `repo_key` (lowercased GitHub name) as `outcomes-query.ts` does, not a repo id.
+- `codex_prices` rows are written by the daemon from code, not generated into a migration.
+- Not in M2: `trace_session` (with the views, M5), column `COMMENT`s (with the schema doc, M4), the collector's
+  `fix_ts` (M3). Codex logs carry no `timeUnixNano`, so their `Timestamp` is the observed time, as the live
+  exporter will write it; the index uses `event.timestamp` (<1 s apart on the 42 logs that have both).
+
+**Tests.** Unit: `ch-rows.test.ts` (AsString, goldens, properties: pure, collision-free on distinct records,
+redaction; SQL agrees with the column lists), `go-sort.test.ts`, `ch-migrate-rebuild.test.ts` (crash property),
+`ch-replay.test.ts` (read-only store, idempotent, dry run, window, resume, "replay twice = once" property),
+`ch-dims.test.ts`, `daemon/test/clickhouse.test.ts` (dims skip/timing, CLI usage, dry run, migrations, audit).
+Int: `clickhouse-m2.int.test.ts` (002 over v1 with duplicate rows, fresh = migrated by `SHOW CREATE`, parity,
+re-run no-op, live+replay collapse, no identity keys, rec_hash property on the real server, dimensions filled and
+idempotent); `clickhouse.int.test.ts` now lists the M2 tables.
+
+**Deploy (owner).** The running daemon is main's: its `doctor` now says "schema version 2, expected 1" (checked),
+and its `devstation up` would log "refusing to downgrade" and carry on (ClickHouse is best-effort). After merging,
+restart devstationd; the location job and the first outcomes pass fill the dimension tables (already filled once
+live). To refill the raw tables at any time: `devstation clickhouse rebuild` (add `--from` for a recent window).
+Undo: `DROP DATABASE otel` as `devstation` and `devstation up` (recreates v1+v2), or flag off as in M1.
