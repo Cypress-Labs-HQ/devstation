@@ -36,7 +36,7 @@ export const SETTING_GROUPS = [
   { id: "warnings", label: "Warnings", note: "Applies at once to the overview's warnings." },
   { id: "mcp", label: "MCP", note: "Applies at once to MCP and telemetry queries." },
   { id: "notifications", label: "Notifications", note: "Applies at once. Warnings always stay on the overview." },
-  { id: "ports", label: "Ports and endpoints", note: "Saved now, used after a daemon restart (the stack is re-rendered on start)." },
+  { id: "ports", label: "Ports and endpoints", note: "Saved now, used after a daemon restart and `devstation up` (which re-renders the stack)." },
 ] as const;
 export type SettingGroup = (typeof SETTING_GROUPS)[number]["id"];
 

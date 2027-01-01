@@ -590,8 +590,8 @@ Runtime: Node 24.4 runs `.ts` directly. The web UI is the only build: `pnpm --fi
 ## How the daemon is wired
 
 - `startDaemon` builds `createIngestModule`, `createWorktreesModule`, `createReadPathModule` from one `ModuleDeps`
-  (config, state dir, `S3Store`, clock, log, notify/emit → the SSE `EventBus`). `devstationd` brings the stack up at
-  start (single-flight, shared with `POST /api/stack/up`), then starts the jobs.
+  (config, state dir, `S3Store`, clock, log, notify/emit → the SSE `EventBus`). `devstationd` runs the stack
+  supervisor's first check at start (see "Stack supervisor", 2027-01-01), then starts the jobs.
 - Jobs: indexer, health (caches checks, emits `health` + `overview.updated` on change), storage accounting (incremental
   + daily full), worktree reconcile, template check, reaper (records last run/ok for the overview), retention sweep, and
   `overview-watch` (every health interval: composes the overview, tracks export-failure / queue / `_unassigned` growth,
@@ -1264,3 +1264,135 @@ Not live: the running daemon still runs `main`. No index rebuild (no stored obje
   live worktrees so activity/idle detection is not fooled, then `accountStorage({ full: true })` (the
   incremental job re-lists only the last two hours). A cheaper alternative is to do nothing and let 365-day
   retention age the old objects out.
+
+## Stack supervisor (2027-01-01, branch `feat/stack-supervisor`)
+
+**Why.** On 12-28 an unclean shutdown left a stale `~/.colima/_lima/colima/ha.sock`. colima's login item
+(`brew services`, `colima start -f`, `KeepAlive {SuccessfulExit: true}`) failed with `errors inspecting instance:
+failed to get Info from …/ha.sock … connection refused` and exited 1, so launchd did not retry. devstationd tried
+`stack up` once at start and never again, and notifications were off, so the stack stayed down for 60 h.
+
+**What it does** (`packages/daemon/src/supervisor.ts`, wired in `daemon.ts`):
+- **Wanted state.** `<state dir>/stack-wanted.json` holds `up` or `down`; missing or unreadable means up.
+  `devstation install` and `devstation up` set it to up; `devstation down` sets it to down (the CLI writes it before
+  calling the daemon, and `POST /api/stack/up|down` writes it too). The supervisor works only towards it.
+- **Check every 30 s** while wanted is up. The first check runs at daemon start and replaces the one-shot
+  `stack up`; the jobs start when it is done. Each check runs `docker info` and `docker compose -p <project> ps --all`.
+
+  | Observed | Action |
+  | --- | --- |
+  | Docker up, all Devstation services running | nothing |
+  | Docker up, a service stopped or missing | `docker compose -p <project> -f <state>/compose/compose.yaml up -d --no-recreate --wait` (start-only). With no compose file yet (first install) the full `ingest.up` runs, as `devstation up` does |
+  | Docker unreachable < 60 s | wait (boot, wake). A gap of over 90 s between checks (the Mac slept) restarts the 60 s |
+  | ≥ 60 s, colima crashed | remove `ha.sock` (only if no live holder), `colima start`, wait up to 180 s for Docker, then the compose start |
+  | ≥ 60 s, colima cleanly stopped | nothing started; one notification: "colima is stopped; Devstation is down. Run `devstation up` to start it." |
+  | ≥ 60 s, a live holder, or the signal is unclear | nothing removed or started; notify once Docker has been unreachable 5 min (a live hostagent is usually colima still booting) |
+  | ≥ 60 s, colima reports running | colima left alone; notify |
+  | Docker not colima's (no colima, `docker context show` ≠ `colima`, or `DOCKER_HOST` set) | no colima command; notify |
+  | repeated failures | next action after 30 s, 1 min, 2 min, then every 5 min, until a check sees everything running. An action that "succeeds" but leaves services down counts as a failure. Restart-failed is notified on the first failure, then at most hourly |
+
+- `devstation up` starts colima first when it is not running (a cleanly stopped colima too: the user asked), refusing
+  when a live process holds `ha.sock`. It then runs the full `ingest.up`.
+
+**Crashed vs cleanly stopped: the signal.** The signal is lima's hostagent files in `~/.colima/_lima/colima/` (the
+instance dir follows `$COLIMA_HOME`):
+- `ha.pid` names a live process, or lsof shows a holder of `ha.sock`: **held**.
+- Neither `ha.pid` nor `ha.sock` exists: **cleanly stopped**.
+- `ha.sock` (a socket) or `ha.pid` is left with no live holder: **crashed**.
+- Anything unclear (unparsable `ha.pid`, `ha.sock` not a socket, lsof errors): treated as held, so notify and never
+  start.
+
+Evidence, read-only, against colima 0.10.3 / lima 2.1.4 (Homebrew) and their source at those tags:
+- `cmd/limactl/hostagent.go`: the hostagent writes `ha.pid` with `defer os.RemoveAll(pidfile)`, listens on
+  `ha.sock` with `net.Listen("unix")` and `defer srv.Close()`. Go unlinks a socket it created when the listener
+  closes. A clean exit removes both files.
+- `pkg/instance/stop.go`: `limactl stop` (what `colima stop` calls) sends SIGINT and waits. `StopForcibly`
+  (`colima stop -f`) removes every `*.pid`, `*.sock` and `*.tmp` in the instance dir. So both clean stops leave
+  neither file. A crash (power loss, SIGKILL) runs no defers, so both are left.
+- `pkg/store/instance.go` `ReadPIDFile`: any inspection (`colima status`, `limactl list`) deletes an `ha.pid`
+  whose process is gone (signal 0 → ESRCH). So after a crash `ha.pid` may vanish, and the leftover `ha.sock` is
+  the durable signal. EPERM counts as alive.
+- `pkg/store/instance.go` `Inspect`: "failed to get Info from ha.sock" is only reached when `ReadPIDFile` returned
+  a **live** pid. So on 12-28 `ha.pid` named a pid that was alive at 22:01:03, most likely reused after the reboot.
+  `colima.log` shows the fatal at 12-27 22:01:03 (local) and no retry until the manual start on 12-30.
+- `pkg/instance/start.go`: `limactl start` refuses while `ha.pid` exists ("instance seems running (hint: remove
+  ha.pid…)"). The new hostagent itself `RemoveAll`s a stale `ha.sock`. The hostagent runs with `Setpgid`, so it
+  is not in devstationd's process group: a daemon restart does not take the VM with it. Checked live: hostagent
+  ppid 1, own pgid.
+- Rejected signals:
+  - launchd's last exit status of the colima job. On this Mac the job is `sh.brew.colima`, not
+    `homebrew.mxcl.colima`. `colima start -f` only returns on SIGINT/SIGTERM (`awaitForInterruption`), so a
+    user's `colima stop` never changes it: `last exit code = (never exited)` while running.
+  - `colima status`: its exit code is 1 for both stopped and broken. It is used only for running vs not.
+- Live state when this was written: `colima status` running, `ha.pid` = the `limactl hostagent` pid, and
+  `lsof -t ha.sock` lists that pid.
+
+**Safety rules, each enforced in code and tested:**
+1. Colima is never stopped, restarted or killed. The only colima commands are `colima status` and `colima start`.
+   `colima start` runs only when `colima status` says not running, asked again right before the start.
+2. Only `ha.sock` is ever deleted, and only when `ha.pid` is absent or dead and lsof succeeds with no holder. This is
+   re-checked right before the unlink. `ha.pid` and everything else under `~/.colima` are never touched.
+3. Containers: only `compose up -d --no-recreate` on the Devstation project (or the first-install `ingest.up`). No
+   stop, restart, rm, down or recreate.
+4. Every action, decision transition, removal and critical notification is logged (`supervisor: …` in
+   `devstationd.log`). Bad states show as a `stack_supervisor` pipeline warning on the overview and in
+   `devstation status`.
+5. These go out even with notifications off: restart-failed, colima-stopped, Docker-down and held, plus the health
+   check's "Collector is down" / "Telemetry store is down". That routing is `routeNotification`, and the titles are
+   pinned by a test against the real ingest module. Others (including "stack is back up") honor the setting. With
+   the wanted state down, the health check's down notices are dropped.
+6. One check or action at a time: a promise-chain lock, and a tick is skipped while anything is queued.
+   `devstation down` writes the wanted state synchronously. Every step re-reads it, so an in-flight recovery stops at
+   its next step; `down` then waits for the lock before `ingest.down`.
+
+**Environment.** The supervisor runs `docker`, `colima` and `lsof` through the same `execFileRunner` and
+`process.env` as the rest of the daemon. Under the LaunchAgent that is the plist's PATH (node's dir,
+`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`) and `HOME`. Docker is reached
+through the CLI's current context, `colima` (`~/.docker/config.json`, endpoint `~/.colima/default/docker.sock`),
+with no `DOCKER_HOST`. Only colima's default profile is handled.
+
+**Behavior changes.**
+- DESIGN.md "Daemon" says the daemon brings the stack up at start (re-render, bucket, lifecycle). It now does that
+  only when the stack is not running. A daemon restart with the stack running changes nothing, so a saved
+  port/endpoint setting applies on `devstation up`, which re-renders and lets compose recreate the changed services.
+  The Settings note says so.
+- `POST /api/stack/down` now goes through the supervisor.
+- The in-process test station runs the supervisor with colima handling off (`colimaDir: null`).
+- No config keys were added.
+
+**Tests** (`packages/daemon/test/supervisor.test.ts`, a fake World for Docker, compose, colima, files, pids, lsof,
+clock and notifications; nothing real is run, and files are written only in temp dirs):
+- One test per table row. Also: boot (Docker at 20 s, no colima action), the 12-28 scenario, a live `ha.pid` pid, an
+  lsof holder, lsof failing, clean stop (one notification over 6 h), colima running with Docker dead, no colima, a
+  non-colima Docker context, wake from sleep, and wanted down (zero commands).
+- Backoff gaps of exactly 30 s / 1 min / 2 min / 5 min, with notifications at most hourly. "Success" that does not
+  hold still backs off, and `up` resets it.
+- `down` during an in-flight `colima start`, and overlapping ticks.
+- Notification routing: off, on, and wanted down.
+- Daemon wiring: the first check at start, `/api/stack/up|down`, critical notices on the SSE stream and the overview
+  warning with notifications off. CLI install/up/down write the wanted state.
+- fast-check (150 runs each over up to 40 random steps: waits, crashes, clean stops, container stops, wanted flips,
+  failing starts, concurrent ticks):
+  - no forbidden verb or flag, and colima only ever `status` or `start`;
+  - `colima start` never while running or cleanly stopped;
+  - unlink only of `ha.sock`, only with the holder dead;
+  - no command while wanted is down;
+  - action spacing ≥ the backoff until a healthy check;
+  - at most one command in flight;
+  - a non-vacuity check that the generator reaches restarts, removals and compose starts.
+
+**Verified vs not.**
+- Verified: the unit and property tests above, and the read-only colima/lima inspection and source reading above.
+  The int gate `ui-live.int.test.ts` passed: its e2e station's stack came up through the supervisor's first check
+  (the no-compose-file path, real Docker, its own project).
+- Not verified live:
+  - a real colima crash and recovery;
+  - `colima start` from under launchd;
+  - the lsof output format while colima is stopped;
+  - a real wake from sleep.
+- **Known gap.** The 12-28 evidence points to a *live, reused* pid in `ha.pid`. The supervisor treats that as
+  "held": it notifies after 5 min and does not recover, because rule 2 forbids deleting `ha.pid`. A full automatic
+  recovery there needs an owner decision: allow removing `ha.pid` when its pid is alive but is not
+  `limactl hostagent`.
+- The daemon runs the old code until it is restarted; nothing was deployed.
+

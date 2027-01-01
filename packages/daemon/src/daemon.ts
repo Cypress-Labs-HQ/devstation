@@ -9,7 +9,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
-  errorFields,
+  STATE_FILES,
   errorMessage,
   UNASSIGNED_WORKTREE,
   type DevstationConfig,
@@ -26,7 +26,17 @@ import {
   type WorktreeActivity,
   type WorktreeDetail,
 } from "@devstation/contracts";
-import { createIngestModule, execFileRunner, isPortFree, type IngestOptions } from "@devstation/ingest";
+import {
+  DEFAULT_COMPOSE_PROJECT_ENV,
+  DEFAULT_PROJECT,
+  SERVICES,
+  createIngestModule,
+  execFileRunner,
+  isPortFree,
+  usesLocalQueue,
+  usesLocalStore,
+  type IngestOptions,
+} from "@devstation/ingest";
 import { createReadPathModule, homeLocator, type ReadPathOptions } from "@devstation/read-path";
 import { S3Store } from "@devstation/store";
 import { createWorktreesModule, type WorktreesAdapters } from "@devstation/worktrees";
@@ -37,6 +47,7 @@ import { Scheduler } from "./scheduler.ts";
 import { createServer, type Views } from "./server.ts";
 import { AgentPurgeService } from "./purge.ts";
 import { manualRestartMessage, SettingsService } from "./settings.ts";
+import { StackSupervisor, colimaInstanceDir, readWanted, realHost, routeNotification, supervisorWarning, type Alert, type Host, type SupervisorStatus } from "./supervisor.ts";
 
 export const VERSION = "0.1.0";
 
@@ -95,8 +106,13 @@ export interface StartOptions {
   uiDir?: string | null;
   /** Start background jobs (default true). */
   jobs?: boolean;
-  /** Bring the Compose stack up after listening, as devstationd does at login (default false). */
-  upOnStart?: boolean;
+  /**
+   * The stack supervisor (STATUS.md "Stack supervisor"). `run`: its first check right after
+   * listening, then every 30 s, as devstationd does (default false). `host` replaces the machine
+   * (tests); `colimaDir` is colima's lima instance dir, null to never run colima (default:
+   * `$COLIMA_HOME` or `~/.colima`, `/_lima/colima`).
+   */
+  stack?: { run?: boolean; host?: Host; colimaDir?: string | null };
   /** The object store; default an `S3Store` on `config.store` (tests pass a MemoryStore). */
   store?: StoreClient;
   /**
@@ -114,8 +130,9 @@ export interface RunningDaemon {
   events: EventBus;
   modules: Modules;
   views: Views;
-  /** Brings the stack up; concurrent calls share one run. */
+  /** Brings the stack up (`devstation up`); concurrent calls share one run. */
   stackUp(): Promise<StackStatus>;
+  stack: StackSupervisor;
   stop(): Promise<void>;
 }
 
@@ -164,11 +181,13 @@ class Station {
   private readonly m: Modules;
   private readonly deps: ModuleDeps;
   private readonly events: EventBus;
+  private readonly stackStatus: () => SupervisorStatus;
 
-  constructor(m: Modules, deps: ModuleDeps, events: EventBus) {
+  constructor(m: Modules, deps: ModuleDeps, events: EventBus, stackStatus: () => SupervisorStatus) {
     this.m = m;
     this.deps = deps;
     this.events = events;
+    this.stackStatus = stackStatus;
   }
 
   /** Health job: runs the checks and announces a change (UI refreshes on `health`). */
@@ -240,8 +259,12 @@ class Station {
     return { inputs, activity };
   }
 
+  /** The composed overview, plus the stack supervisor's state as a pipeline warning (not notified here: the supervisor notifies). */
   async overview(): Promise<Overview> {
-    return composeOverview((await this.gather()).inputs);
+    const o = composeOverview((await this.gather()).inputs);
+    const w = supervisorWarning(this.stackStatus());
+    if (w !== null) o.pipeline.warnings.push(w);
+    return o;
   }
 
   async storage(): Promise<StoragePanel> {
@@ -305,33 +328,49 @@ export async function startDaemon(opts: StartOptions): Promise<RunningDaemon> {
   const log = opts.log ?? jsonLogger();
   fs.mkdirSync(opts.stateDir, { recursive: true });
   const events = new EventBus();
+  const send = (n: Alert): void => {
+    events.notify(n);
+  };
+  /** Critical: sent even with notifications off (STATUS.md "Stack supervisor"). */
+  const route = (n: Alert, critical: boolean): void => {
+    routeNotification(n, { enabled: config.notifications.enabled, wanted: readWanted(opts.stateDir), critical, send, log });
+  };
   const deps: ModuleDeps = {
     config,
     stateDir: opts.stateDir,
     store: opts.store ?? new S3Store(config.store),
     clock: { now: () => new Date() },
     log,
-    // Notifications (toasts and macOS banners) are a live setting, off by default; warnings stay on the overview.
+    // Notifications (toasts and macOS banners) are a live setting, off by default; warnings stay on the
+    // overview. The health check's stack-down notices are critical and go out regardless.
     notify: (n) => {
-      if (config.notifications.enabled) events.notify(n);
-      else log.info("notification not sent: notifications are off in Settings", { title: n.title, link: n.link });
+      route(n, false);
     },
     emit: (e) => {
       events.emit(e);
     },
   };
   const modules = opts.modules ? opts.modules(deps) : realModules(deps, opts.moduleOptions);
-  const station = new Station(modules, deps, events);
+  const composeFile = path.join(opts.stateDir, STATE_FILES.compose);
+  const stack = new StackSupervisor({
+    host: opts.stack?.host ?? realHost(execFileRunner),
+    log,
+    stateDir: opts.stateDir,
+    project: opts.moduleOptions?.ingest?.project ?? (process.env[DEFAULT_COMPOSE_PROJECT_ENV] || DEFAULT_PROJECT),
+    // The same services `ingest.up` brings up.
+    services: [...(usesLocalStore(config) ? [SERVICES.store] : []), SERVICES.postgres, ...(usesLocalQueue(config) ? [SERVICES.queue] : []), SERVICES.collector],
+    composeFile: () => (fs.existsSync(composeFile) ? composeFile : null),
+    colimaDir: opts.stack?.colimaDir === undefined ? colimaInstanceDir(process.env, os.homedir()) : opts.stack.colimaDir,
+    fullUp: () => modules.ingest.up(),
+    down: () => modules.ingest.down(),
+    notify: (n, critical) => {
+      route(n, critical);
+    },
+  });
+  const station = new Station(modules, deps, events, () => stack.status());
   const scheduler = new Scheduler(log);
   registerJobs(scheduler, modules, config, station);
-
-  let upRun: Promise<StackStatus> | null = null;
-  const stackUp = (): Promise<StackStatus> => {
-    upRun ??= modules.ingest.up().finally(() => {
-      upRun = null;
-    });
-    return upRun;
-  };
+  const stackUp = (): Promise<StackStatus> => stack.up();
 
   const views: Views = {
     overview: () => station.overview(),
@@ -339,6 +378,7 @@ export async function startDaemon(opts: StartOptions): Promise<RunningDaemon> {
     storage: () => station.storage(),
     reap: (dryRun) => station.reap(dryRun),
     stackUp,
+    stackDown: () => stack.down(),
     jobs: () => scheduler.status(),
   };
 
@@ -388,15 +428,12 @@ export async function startDaemon(opts: StartOptions): Promise<RunningDaemon> {
   const addr = server.address();
   const actualPort = typeof addr === "object" && addr !== null ? addr.port : port;
   log.info("devstationd listening", { port: actualPort, state_dir: opts.stateDir });
-  if (opts.upOnStart ?? false) {
-    // Jobs start once the stack is up (or failed to come up), so the first health check is meaningful.
-    void stackUp()
-      .catch((err: unknown) => {
-        log.error("stack did not come up", { ...errorFields(err) });
-      })
-      .finally(() => {
-        if (opts.jobs ?? true) scheduler.start();
-      });
+  if (opts.stack?.run ?? false) {
+    // The supervisor's first check replaces the one-shot stack up at start. Jobs start once it is
+    // done (the stack started, or the supervisor decided to wait), so the first health check is meaningful.
+    void stack.start().finally(() => {
+      if (opts.jobs ?? true) scheduler.start();
+    });
   } else if (opts.jobs ?? true) scheduler.start();
 
   return {
@@ -408,7 +445,9 @@ export async function startDaemon(opts: StartOptions): Promise<RunningDaemon> {
     modules,
     views,
     stackUp,
+    stack,
     stop: async () => {
+      await stack.stop();
       await scheduler.stop();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => {

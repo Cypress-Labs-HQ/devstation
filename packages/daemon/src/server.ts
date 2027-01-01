@@ -49,6 +49,8 @@ export interface Views {
   storage(): Promise<StoragePanel>;
   reap(dryRun: boolean): Promise<ReapRun>;
   stackUp(): Promise<StackStatus>;
+  /** `devstation down`: wanted state down (the supervisor stops acting), then the stack down. */
+  stackDown(): Promise<StackStatus>;
   jobs(): JobStatus[];
 }
 
@@ -93,7 +95,7 @@ export function handlers(d: ServerDeps): Record<RouteName, Handler> {
     doctor: () => ingest.doctor(),
     stackStatus: () => ingest.status(),
     stackUp: () => views.stackUp(),
-    stackDown: () => ingest.down(),
+    stackDown: () => views.stackDown(),
     reposList: () => worktrees.listRepos(),
     repoAdd: (_p, b) => worktrees.addRepo(parse(R.repoAdd.request, b).path),
     worktreesList: () => worktrees.list(),

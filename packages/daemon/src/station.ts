@@ -79,7 +79,10 @@ export interface StationOptions {
   /** Indexer settle window for the in-process daemon (production default 60 s). */
   settleMs?: number;
   uiDir?: string | null;
-  /** In-process daemon: bring the stack up at start, as devstationd does (default true). */
+  /**
+   * In-process daemon: run the stack supervisor from start, as devstationd does, so the stack comes
+   * up at start (default true). Its colima handling is off: tests never touch the real colima.
+   */
   upOnStart?: boolean;
   /** Run devstationd as `node <entry>` with these extra env vars instead of in-process. */
   child?: { entry: string; env?: Record<string, string> };
@@ -188,7 +191,7 @@ export async function startStation(opts: StationOptions = {}): Promise<Station> 
         config,
         log,
         uiDir: opts.uiDir ?? null,
-        upOnStart: opts.upOnStart ?? true,
+        stack: { run: opts.upOnStart ?? true, colimaDir: null },
         moduleOptions: { ingest: { project, home }, readPath: { indexer: { settleMs: opts.settleMs ?? 5_000 }, locator: homeLocator(home, stateDir) } },
       });
       return;

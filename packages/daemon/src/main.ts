@@ -1,7 +1,8 @@
 /**
  * devstationd entry point. launchd runs this at login (plist from `@devstation/ingest`
- * `renderLaunchAgent`). On start it listens on 127.0.0.1, brings the Compose stack up (which
- * ensures the bucket and lifecycle rules and renders the collector config), then starts the jobs.
+ * `renderLaunchAgent`). On start it listens on 127.0.0.1 and runs the stack supervisor's first
+ * check (which starts the Compose stack when it is not running and the wanted state is up), then
+ * starts the jobs; the supervisor checks again every 30 s.
  */
 import { errorFields } from "@devstation/contracts";
 import { isLaunchAgentProcess } from "@devstation/ingest";
@@ -20,7 +21,7 @@ export async function main(extra: Partial<StartOptions> = {}): Promise<RunningDa
         shutdown("restart");
       },
     };
-    const d = await startDaemon({ stateDir: stateDir(), log, uiDir: UI_DIST_DIR, upOnStart: true, supervisor, ...extra });
+    const d = await startDaemon({ stateDir: stateDir(), log, uiDir: UI_DIST_DIR, stack: { run: true }, supervisor, ...extra });
     function shutdown(sig: string): void {
       log.info("devstationd stopping", { signal: sig });
       void d.stop().then(() => process.exit(0));

@@ -13,6 +13,7 @@ import { AgentPurgeInputSchema, MANIFEST_FILE, ROUTES, STATE_FILES, UI_PATHS, ty
 import { agentPurgePlan, agentsSetup, ensureColimaAtLogin, execFileRunner, installLaunchAgent, purgeAgent, shellInit, type Exec } from "@devstation/ingest";
 import { S3Store } from "@devstation/store";
 import { appendJsonLine, loadConfig, stateDir } from "./config.ts";
+import { writeWanted } from "./supervisor.ts";
 
 export interface CliIo {
   out: (s: string) => void;
@@ -180,6 +181,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
   try {
     switch (true) {
       case cmd === "up": {
+        // The wanted state is the supervisor's goal (the daemon writes it too; written here so it holds if the daemon is not up yet).
+        writeWanted(stateDir(io.env), "up", "devstation up");
         if (!(await daemonUp())) {
           io.spawnDaemon();
           const deadline = Date.now() + 15_000;
@@ -192,6 +195,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         return EXIT.ok;
       }
       case cmd === "down":
+        // First, so the supervisor stops acting at once, even if the daemon cannot be reached.
+        writeWanted(stateDir(io.env), "down", "devstation down");
         print(await call("stackDown"));
         return EXIT.ok;
       case cmd === "status":
@@ -295,8 +300,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         try {
           const docker = await ensureColimaAtLogin(exec, dryRun);
           const agent = await installLaunchAgent({ home, launchctl: exec, dryRun, ...(devstationHome === undefined ? {} : { devstationHome }) });
+          // The stack is installed: the supervisor keeps it up.
+          if (!dryRun) writeWanted(stateDir(io.env), "up", "devstation install");
           print({
             dry_run: dryRun,
+            stack_wanted: dryRun ? "unchanged" : "up",
             docker_at_login: { action: docker.action, detail: docker.detail, command: docker.command },
             daemon_at_login: {
               plist: agent.path,
