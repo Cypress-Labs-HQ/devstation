@@ -1,6 +1,7 @@
 /**
  * ClickHouse M2 in the daemon and CLI: the dimension writers (best-effort, when they run, what they
- * skip) and `devstation clickhouse rebuild` (usage, dry run, migrations first, audit). Fakes only.
+ * skip), `devstation clickhouse rebuild` (usage, dry run, migrations first, audit) and `devstation clickhouse
+ * parity` (usage, exit codes; the sweep itself is faked). Fakes only.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -12,6 +13,7 @@ import { MIGRATIONS_DIR, latestVersion, loadMigrations, type ChClient } from "@d
 import { MemoryStore } from "@devstation/store";
 import { ClickHouseDims, LOCATE_LIMIT } from "../src/clickhouse.ts";
 import { runCli, type CliIo } from "../src/cli.ts";
+import type { SweepReport } from "../src/parity-report.ts";
 
 const tmpDirs: string[] = [];
 const tmp = (): string => {
@@ -285,5 +287,55 @@ describe("devstation telemetry purge with ClickHouse on (M3)", () => {
     expect(await runCli(["telemetry", "purge", "--older-than", "30", "--yes", "--json"], io)).toBe(0);
     expect(JSON.parse(io.outs.join(""))).toMatchObject({ clickhouse: { error: "fetch failed" } });
     expect(io.errs.join("\n")).toContain("ClickHouse not purged");
+  });
+});
+
+const parityReport = (differed: number): SweepReport => ({
+  started_at: "2027-01-01T00:00:00.000Z",
+  finished_at: "2027-01-01T00:01:00.000Z",
+  seed: 1,
+  tools: [{ tool: "token_spend", cases: 2, equal: 2 - differed, unsettled: 0, differed, errored: 0, capped: 0, retried: 0, pages: { index: 2, clickhouse: 2 }, index: { p50_ms: 10, p95_ms: 12 }, clickhouse: { p50_ms: 300, p95_ms: 320 } }],
+  cases: differed === 0 ? [] : [{ tool: "token_spend", label: "30d by day", input: { group_by: "day" }, outcome: "differed", paths: ["rows[0].cost_usd"], error: null, ms: { index: 1, clickhouse: 2 }, pages: { index: 1, clickhouse: 1 }, retried: 0, retry_errors: [] }],
+});
+
+describe("devstation clickhouse parity", () => {
+
+  it("refuses unknown tools, a bad seed and ClickHouse off, before reading anything", async () => {
+    let ran = 0;
+    const sweep = () => {
+      ran += 1;
+      return Promise.resolve(parityReport(0));
+    };
+    for (const argv of [
+      ["clickhouse", "parity", "--tools", "nope"],
+      ["clickhouse", "parity", "--tools"],
+      ["clickhouse", "parity", "--seed", "x"],
+      ["clickhouse", "parity", "extra"],
+    ]) {
+      const io = { ...cliIo(stateWith(true), new RecordingCh(), new MemoryStore()), paritySweep: sweep };
+      expect(await runCli(argv, io), argv.join(" ")).toBe(2);
+      expect(io.errs.join("\n")).toContain("usage: devstation clickhouse parity");
+    }
+    const off = { ...cliIo(stateWith(false), new RecordingCh(), new MemoryStore()), paritySweep: sweep };
+    expect(await runCli(["clickhouse", "parity"], off)).toBe(1);
+    expect(off.errs.join("\n")).toContain("ClickHouse is off");
+    expect(ran).toBe(0);
+  });
+
+  it("runs the sweep for the tools and seed given; prints the table (or JSON); exits 1 when a case differed", async () => {
+    const seen: { tools: readonly string[]; seed: number }[] = [];
+    const io = {
+      ...cliIo(stateWith(true), new RecordingCh(), new MemoryStore()),
+      paritySweep: (o: { tools: readonly string[]; seed: number }) => {
+        seen.push({ tools: o.tools, seed: o.seed });
+        return Promise.resolve(parityReport(0));
+      },
+    };
+    expect(await runCli(["clickhouse", "parity", "--tools", "telemetry_search,token_spend", "--seed", "7"], io)).toBe(0);
+    expect(seen).toEqual([{ tools: ["token_spend", "telemetry_search"], seed: 7 }]);
+    expect(io.outs.join("\n")).toContain("every case equal");
+    const bad = { ...cliIo(stateWith(true), new RecordingCh(), new MemoryStore()), paritySweep: () => Promise.resolve(parityReport(1)) };
+    expect(await runCli(["clickhouse", "parity", "--json"], bad)).toBe(1);
+    expect(JSON.parse(bad.outs.join(""))).toMatchObject({ cases: [{ outcome: "differed", paths: ["rows[0].cost_usd"] }] });
   });
 });

@@ -5,8 +5,9 @@
  * at every shell start and must not need the daemon), `agents setup` edits the user's own agent
  * settings under $HOME, `e2e` starts its own isolated station, and `telemetry purge` deletes from
  * the store itself (the daemon's purge route is web-UI-only) and then has the daemon rebuild the index,
- * and `clickhouse rebuild` reads the archive itself and writes ClickHouse as the writer user (it applies
- * pending ClickHouse migrations first, as `devstation up` does).
+ * `clickhouse rebuild` reads the archive itself and writes ClickHouse as the writer user (it applies
+ * pending ClickHouse migrations first, as `devstation up` does), and `clickhouse parity` reads both the
+ * archive's index and ClickHouse (read-only) to compare the read backends.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -39,6 +40,9 @@ import {
 } from "@devstation/ingest";
 import { S3Store } from "@devstation/store";
 import { appendJsonLine, loadConfig, stateDir } from "./config.ts";
+import { formatReport, type SweepReport } from "./parity-report.ts";
+import { liveSweep, type LiveSweepOptions } from "./parity-run.ts";
+import { parseTools } from "./parity-sweep.ts";
 import { writeWanted } from "./supervisor.ts";
 
 export interface CliIo {
@@ -59,6 +63,8 @@ export interface CliIo {
   exec?: Exec;
   /** ClickHouse as the writer for `clickhouse rebuild` (default: HTTP with the password in clickhouse.json; tests pass a fake). */
   clickhouse?: (config: DevstationConfig) => ChClient;
+  /** The live parity sweep for `clickhouse parity` (default: `liveSweep`; tests pass a fake). */
+  paritySweep?: (o: LiveSweepOptions) => Promise<SweepReport>;
 }
 
 export const EXIT = { ok: 0, failed: 1, usage: 2, notImplemented: 3, daemonDown: 4 } as const;
@@ -78,7 +84,7 @@ export function parseArgs(argv: readonly string[]): Parsed {
       if (eq > 0) flags[a.slice(2, eq)] = a.slice(eq + 1);
       else {
         const next = argv[i + 1];
-        const valueFlags = new Set(["repo", "path", "hours", "older-than", "tool", "from", "to"]);
+        const valueFlags = new Set(["repo", "path", "hours", "older-than", "tool", "from", "to", "tools", "seed"]);
         if (valueFlags.has(a.slice(2)) && next !== undefined && !next.startsWith("--")) {
           flags[a.slice(2)] = next;
           i++;
@@ -102,10 +108,14 @@ export const USAGE = `usage: devstation <command> [--json]
   index rebuild | open [ui-path] | e2e [--replay]
   outcomes backfill [--dry-run]   (outcomes --help for details)
   telemetry purge --older-than <days> [--tool claude-code|codex] [--dry-run | --yes]
-  clickhouse rebuild [--dry-run] [--from <time>] [--to <time>]`;
+  clickhouse rebuild [--dry-run] [--from <time>] [--to <time>]
+  clickhouse parity [--tools <a,b>] [--seed <n>] [--json]`;
 
 export const CLICKHOUSE_REBUILD_USAGE =
   "usage: devstation clickhouse rebuild [--dry-run] [--from <time>] [--to <time>]  (times ISO 8601, e.g. 2026-12-20 or 2026-12-20T14:00Z; an object is read when its key hour overlaps the window)";
+
+export const CLICKHOUSE_PARITY_USAGE =
+  "usage: devstation clickhouse parity [--tools token_spend,telemetry_list,telemetry_get,telemetry_search] [--seed <n>] [--json]  (read-only: runs a broad set of calls on the index and on ClickHouse and compares them as shadow mode does; exit 1 when a case differed or failed)";
 
 export const OUTCOMES_USAGE = `usage: devstation outcomes backfill [--dry-run] [--json]
 
@@ -399,6 +409,28 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         print({ schema, ...result });
         if (dryRun) io.err("devstation: dry run, nothing written to ClickHouse");
         return EXIT.ok;
+      }
+      case cmd === "clickhouse parity" || (words[0] === "clickhouse" && words[1] === "parity"): {
+        if (words.length > 2) throw new CliError(EXIT.usage, CLICKHOUSE_PARITY_USAGE);
+        let tools;
+        try {
+          tools = parseTools(flags.tools);
+        } catch (err) {
+          throw new CliError(EXIT.usage, `${errorMessage(err)}\n${CLICKHOUSE_PARITY_USAGE}`);
+        }
+        const seed = flags.seed === undefined ? 1 : typeof flags.seed === "string" && /^-?\d+$/.test(flags.seed) ? Number(flags.seed) : Number.NaN;
+        if (!Number.isSafeInteger(seed)) throw new CliError(EXIT.usage, `--seed needs an integer\n${CLICKHOUSE_PARITY_USAGE}`);
+        if (!config.clickhouse.enabled) throw new CliError(EXIT.failed, "ClickHouse is off: set clickhouse.enabled in config.json, then run devstation up");
+        let report: SweepReport;
+        try {
+          report = await (io.paritySweep ?? liveSweep)({ config, stateDir: stateDir(io.env), tools, seed, progress: (l) => {
+            io.err(`devstation: ${l}`);
+          } });
+        } catch (err) {
+          throw new CliError(EXIT.failed, `clickhouse parity: ${errorMessage(err)}`);
+        }
+        io.out(flags.json === true ? JSON.stringify(report) : formatReport(report));
+        return report.tools.some((t) => t.differed + t.errored > 0) ? EXIT.failed : EXIT.ok;
       }
       case words[0] === "open": {
         const target = arg(1) ?? UI_PATHS.overview;
