@@ -413,6 +413,94 @@
                 "clickhouse",
                 "shadow"
               ]
+            },
+            "agent_insights": {
+              "default": {},
+              "type": "object",
+              "properties": {
+                "core": {
+                  "default": "index",
+                  "type": "string",
+                  "enum": [
+                    "index",
+                    "clickhouse",
+                    "shadow"
+                  ]
+                },
+                "cost": {
+                  "default": "index",
+                  "type": "string",
+                  "enum": [
+                    "index",
+                    "clickhouse",
+                    "shadow"
+                  ]
+                },
+                "subagents": {
+                  "default": "index",
+                  "type": "string",
+                  "enum": [
+                    "index",
+                    "clickhouse",
+                    "shadow"
+                  ]
+                },
+                "cache": {
+                  "default": "index",
+                  "type": "string",
+                  "enum": [
+                    "index",
+                    "clickhouse",
+                    "shadow"
+                  ]
+                },
+                "latency": {
+                  "default": "index",
+                  "type": "string",
+                  "enum": [
+                    "index",
+                    "clickhouse",
+                    "shadow"
+                  ]
+                },
+                "quality": {
+                  "default": "index",
+                  "type": "string",
+                  "enum": [
+                    "index",
+                    "clickhouse",
+                    "shadow"
+                  ]
+                },
+                "tools": {
+                  "default": "index",
+                  "type": "string",
+                  "enum": [
+                    "index",
+                    "clickhouse",
+                    "shadow"
+                  ]
+                },
+                "skills": {
+                  "default": "index",
+                  "type": "string",
+                  "enum": [
+                    "index",
+                    "clickhouse",
+                    "shadow"
+                  ]
+                },
+                "bash_commands": {
+                  "default": "index",
+                  "type": "string",
+                  "enum": [
+                    "index",
+                    "clickhouse",
+                    "shadow"
+                  ]
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false

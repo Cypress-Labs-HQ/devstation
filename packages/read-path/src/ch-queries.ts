@@ -30,10 +30,13 @@ import {
   type TokenSpendInput,
   type TokenSpendOutput,
   type TokenTotals,
+  type AgentInsightsInput,
+  type AgentInsightsOutput,
 } from "@devstation/contracts";
 import { decodeCursor } from "./cap.ts";
 import type { ChReader } from "./ch-read.ts";
 import { ChSessions } from "./ch-session.ts";
+import { chInsights } from "./ch-insights.ts";
 import { chSearch, type ChSearchOptions } from "./ch-search.ts";
 import { listSql, rollupDaysSql, spendSql } from "./ch-sql.ts";
 import { daysBetween } from "./index-core.ts";
@@ -158,6 +161,11 @@ export class ChQueries {
       return { tool, session_id: sessionId, worktree, repo, service_name: orNull(r.service) ?? tool, error_count: item.error_count, last_seen_at: lastSeenAt, item };
     });
     return agentListPage(found, (x) => x, input, offset, input.limit, capBytes, (x) => Promise.resolve(x.item));
+  }
+
+  /** `agent_insights` (ch-insights.ts). */
+  insights(input: AgentInsightsInput, capBytes = this.d.config.mcp.response_cap_bytes, signal?: AbortSignal): Promise<AgentInsightsOutput> {
+    return chInsights({ reader: this.d.reader, now: () => this.d.clock.now().getTime(), defaultWindowHours: this.d.config.mcp.default_window_hours }, input, capBytes, signal);
   }
 
   /** `telemetry_search` kind agent (ch-search.ts). */

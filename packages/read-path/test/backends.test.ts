@@ -214,6 +214,86 @@ describe("shadow", () => {
   });
 });
 
+const CORE = "agent_insights.core" as const;
+const COST = "agent_insights.cost" as const;
+const LAT = "agent_insights.latency" as const;
+interface Ins {
+  from: string;
+  to: string;
+  rows: { key: string; records: number }[];
+  overall: { insights: { cost?: number; latency?: number } };
+}
+const ins = (records: number[], cost: number, latency: number): Ins => ({ ...OLD, rows: records.map((n) => ({ key: "k", records: n })), overall: { insights: { cost, latency } } });
+const parts = (set: Partial<Record<"core" | "cost" | "latency", ReadBackend>>, enabled = true) => {
+  const config = ConfigSchema.parse({ clickhouse: { enabled }, read_path: { backend: { agent_insights: set } } });
+  return new ReadBackends({ config, log: quietLog, available: true, parityLog: null, shadowTimeoutMs: 50, serveTimeoutMs: 50 });
+};
+const stat2 = (r: ReadBackends, t: BackendTool) => {
+  const s = r.status().tools.find((x) => x.tool === t);
+  if (s === undefined) throw new Error(t);
+  return s;
+};
+
+describe("parts (agent_insights: core and its sections, one flag each)", () => {
+  it("every part the call needs on clickhouse: ClickHouse serves; any other mix: the index serves", async () => {
+    const idx = ins([1], 1, 1);
+    const ch = ins([2], 2, 2);
+    const call = (r: ReadBackends) => r.runParts([CORE, COST], 1, () => Promise.resolve(idx), () => Promise.resolve(ch));
+    expect(await call(parts({ core: "clickhouse", cost: "clickhouse" }))).toBe(ch);
+    // latency is not asked: its flag does not matter
+    expect(await call(parts({ core: "clickhouse", cost: "clickhouse", latency: "index" }))).toBe(ch);
+    expect(await call(parts({ core: "clickhouse", cost: "index" }))).toBe(idx);
+    expect(await call(parts({ core: "clickhouse", cost: "shadow" }))).toBe(idx);
+    expect(await call(parts({ core: "clickhouse", cost: "clickhouse" }, false))).toBe(idx);
+    let asked = 0;
+    const r = parts({});
+    expect(await r.runParts([CORE, COST], 1, () => Promise.resolve(idx), () => Promise.resolve((asked++, ch)))).toBe(idx);
+    await r.settled();
+    expect(asked).toBe(0);
+  });
+
+  it("a ClickHouse failure while serving falls back to the index, counted on every part", async () => {
+    const r = parts({ core: "clickhouse", cost: "clickhouse" });
+    const idx = ins([1], 1, 1);
+    expect(await r.runParts([CORE, COST], 1, () => Promise.resolve(idx), () => Promise.reject(new Error("down")))).toBe(idx);
+    for (const t of [CORE, COST]) expect(stat2(r, t)).toMatchObject({ fallbacks: 1, failed: 1 });
+    expect(stat2(r, LAT)).toMatchObject({ fallbacks: 0, failed: 0 });
+  });
+
+  it("shadow compares each involved part on its own: a difference in one section fails that section only", async () => {
+    const r = parts({ core: "shadow", cost: "shadow", latency: "clickhouse" });
+    await r.runParts([CORE, COST, LAT], 1, () => Promise.resolve(ins([1], 1, 1)), () => Promise.resolve(ins([1], 1, 9)));
+    await r.settled();
+    expect(stat2(r, CORE)).toMatchObject({ compared: 1, equal: 1, differed: 0 });
+    expect(stat2(r, COST)).toMatchObject({ compared: 1, equal: 1, differed: 0 });
+    expect(stat2(r, LAT)).toMatchObject({ compared: 1, equal: 0, differed: 1 });
+    // a core difference (a row's counts) is core's, not a section's
+    const r2 = parts({ core: "shadow", cost: "shadow" });
+    await r2.runParts([CORE, COST], 1, () => Promise.resolve(ins([1], 1, 1)), () => Promise.resolve(ins([2], 1, 1)));
+    await r2.settled();
+    expect(stat2(r2, CORE)).toMatchObject({ differed: 1 });
+    expect(stat2(r2, COST)).toMatchObject({ equal: 1 });
+  });
+
+  it("property: whatever the flags and ClickHouse do, the answer is ClickHouse's only when every asked part is on clickhouse", async () => {
+    const backend = fc.constantFrom<ReadBackend>("index", "clickhouse", "shadow");
+    await fc.assert(
+      fc.property(backend, backend, backend, fc.boolean(), fc.constantFrom("ok", "fail", "hang"), async (core, cost, latency, askLatency, ch) => {
+        const r = parts({ core, cost, latency });
+        const idx = ins([1], 1, 1);
+        const other = ins([2], 2, 2);
+        const asked = askLatency ? [CORE, COST, LAT] : [CORE, COST];
+        const out = await r.runParts(asked, 1, () => Promise.resolve(idx), () => (ch === "ok" ? Promise.resolve(other) : ch === "fail" ? Promise.reject(new Error("x")) : never<Ins>()));
+        await r.settled();
+        const serve = [core, cost, ...(askLatency ? [latency] : [])].every((b) => b === "clickhouse");
+        expect(out).toBe(serve && ch === "ok" ? other : idx);
+        if (!askLatency) expect(stat2(r, LAT)).toMatchObject({ compared: 0, fallbacks: 0, failed: 0, timed_out: 0 });
+      }),
+      { numRuns: 100 },
+    );
+  });
+});
+
 describe("doctor check", () => {
   it("skipped while every tool reads the index; ok when shadow agrees", async () => {
     expect(backendsCheck(setup("index").r.status())).toMatchObject({ ok: true, skipped: true, detail: "every tool reads the index (read_path.backend)" });

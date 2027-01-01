@@ -2351,3 +2351,211 @@ late-span tolerance, page caps, and a property that differing values never reach
 --check` clean; `pnpm test` 85 files, 983 tests passed; int: `parity.int.test.ts` and `search.int.test.ts` 2 files,
 10 tests passed (173 s), `ingest/test/clickhouse-m2.int.test.ts` (the real exporter against `ch-rows.ts`, after the
 `go-sort.ts` move) 9 tests passed.
+
+## ClickHouse M8: `agent_insights` on ClickHouse, section by section (2027-01-01, branch `feat/clickhouse-m8`)
+
+Plan: `docs/plans/clickhouse.md` §3 (the `agent_insights` row) and milestone M8. Follows M7; no migration.
+
+**Backend flags** `read_path.backend.agent_insights.<part>`, nine parts: `core` and the eight sections (`cost`,
+`subagents`, `cache`, `latency`, `quality`, `tools`, `skills`, `bash_commands`), each `index` (default) |
+`clickhouse` | `shadow`, live, one Settings select each, and each its own `BackendTool` (`agent_insights.<part>`:
+its own line in `doctor`'s `read_backends`, its own counters and `parity.log` entries). Why this shape:
+- The plan says "flag per section", but an answer also holds what no section owns (rows and their counts,
+  `overall` counts, `turns` with the turn-cost percentiles, sessions, paging): that is `core`.
+- One flag per part lets a section be shadowed or cut over alone; one flag for the tool could not, and nine flat
+  `read_path.backend.agent_insights_<part>` keys would not read as one tool.
+- Routing (`ReadBackends.runParts`): ClickHouse serves a call only when `core` and every section the call asks
+  for (default cost, cache, latency, quality) are on `clickhouse`. Otherwise the index serves; if any asked part is
+  on `shadow` or `clickhouse`, one background ClickHouse run (M5's box: 5 s, one at a time, unhealthy skip) is
+  compared part by part, each part counted on its own (`parity.ts insightsPart`: core is the answer without
+  insights; a section is its `INSIGHT_SECTION_KEYS`, overall and per row by key). A part on `clickhouse` whose
+  call is still served by the index is compared as if on shadow.
+- Config: a nested object under `read_path.backend` with `.prefault({})`, so a config without it (the live one)
+  reads all nine as `index`. Shadow verdicts: unsettled when `to` is within `SETTLE_MS` of now, and for core when
+  every difference is in `overall.turns` (a turn started in the window is costed whole and may still run).
+- Cursors are offsets in both backends (the shared paging code), so a flag flip mid-paging continues correctly.
+
+**ClickHouse backend** (`read-path/src/ch-insights.ts`): all aggregation in SQL, one query per call; TypeScript
+only puts the summed cells back into one `SessionAgg` per group and runs the index's own code on it
+(`insights-answer.ts`: rows, overall, turn-cost quantiles, paging and the byte cap, moved verbatim out of
+`queries.ts` and shared by both backends; `agg.ts toInsights`, `histQuantile`). Shape:
+- One pass over each raw table (`FINAL`, explicit `PREWHERE tool`): every record gets the facts the index's fold
+  reads (`normalize.ts factsOf`, `tokenRow`) and its session: its own id (Claude: the materialized `session_id`,
+  as M6), else its trace's owner from `owners`, a `GROUP BY` over the narrow key columns of the traces that have
+  orphans (M5's rule). For worktree/repo grouping and filters, `tags` (the least tag of the session's records
+  over its life, the index's summary rule; another narrow `GROUP BY`) and `session_location` are joined in.
+- Records become cells `(group key, cell, name, name2, bucket, sums, min, max)`, summed with `sumForEach`. Per
+  section (a section's cells are in the SQL only when it is asked for):
+
+| Part | Cells (SQL) | TS |
+|---|---|---|
+| core | `b` (25 scalar counters: records, prompts, commands, tool calls, errors, retries, compactions, cache writes, time split), `s` (sessions per group), `tok` (tokens and nano-dollars per model × query source × cost source), `h ttft`, `tool` (per tool × duration bucket), `turn` (per turn over the session's life: first time, row cost, turn-span cost; `HAVING` keeps turns started in the window) | fold into `SessionAgg`; turn costs and their quantiles |
+| cost | none beyond core (`cost_split`, `top_sources` are from `tok`) | `toInsights` |
+| cache | `co`, `mc` (outcomes, miss causes) | same |
+| latency | `h api`, `h turn_ttft` (duration buckets) | `histQuantile` on the summed buckets |
+| quality | none beyond core (`b`, `tool`) | same |
+| tools / skills | `tool` / `skill` (name × bucket: calls, failures, rejections, ms, sizes) | same |
+| bash_commands | `bash`: per command text × bucket, plus time-limit hits and subagent calls | the class of each distinct command text by `bashCommandClass` (the index's classifier), then summed per class |
+| subagents | `sa` (per type: count, tokens, tool uses, ms) | same |
+
+  Bash classification is in TypeScript, as the task allowed when SQL does not serve: the SQL port
+  (`bashClassSql`, M4's, checked equal to the TS classifier) works, but its ≈ 16 RE2 patterns with wide Unicode
+  classes run on every record, and their automata are memory ClickHouse's tracker does not see: with them a 30-day
+  `bash_commands` call grouped by day failed on the live server 4 times in 5 (code 241), without them 1 in 5. So the SQL
+  groups Bash calls by their command text (the minimal column: the text, the duration bucket and the sums), and
+  the daemon classifies each distinct text once; the text stays in the daemon, only classes are answered.
+  The plan's "one query per section" became one query per call: the scan is the cost, cells are cheap, and a
+  call asks for several sections.
+- Exactness, ported rather than approximated:
+  - attribute values are text; numbers are read as JavaScript's `Number()` (`numSql`: a decimal with JS white
+    space around it, then `toFloat64OrNull`, finite only; ClickHouse alone refuses a leading space), `count` as
+    `>= 0` then `Math.round` half up (`jsRound`, exact for every double), booleans as `true`/`false`;
+  - `tool_parameters` keys as `JSON.parse` reads them (`jsonStr`: the text an object, the value a JSON string;
+    ClickHouse's `JSONExtractString` alone returns a number's digits, `"5"` for `{"full_command": 5}`);
+  - histogram buckets: ClickHouse's `log(1.1)` is 0.09531017994926055, V8's `Math.log(1.1)` 0.09531017980432493,
+    so a logarithm only estimates the bucket; `bucketSql` corrects it against the exact integer bounds
+    `HIST_BOUNDS` (computed with `bucketOf`, to 2^53);
+  - cost in integer nano-dollars (the 1e-9 grid), Codex prices inline from `CODEX_PRICES` with the long-context
+    switch, in `codexCost`'s arithmetic order.
+- Not covered (no agent sends them): hex/octal/binary number text (JS reads it, SQL gives null), duplicate keys in
+  `tool_parameters` JSON (ClickHouse takes the first, JS the last; `JSON.stringify` never writes one; reading every
+  key and raw value to take the last cost a Bash call ≈ 0.45 s on 30 live days), a lone surrogate escape in it
+  (ClickHouse refuses the whole text), values above 2^53 (approximate bucket),
+  same-millisecond ties for a trace's owner, and M5's 48 h trace memory on the index.
+- Reads run with `readonly=1`, which refuses a `SETTINGS` clause; the query sets nothing (a lower `max_threads`
+  did not stop the memory refusals).
+
+**Found live, fixed before the harness could** (read-only runs against the live server): the first SQL attributed
+orphans and tagged sessions with window functions over the wide rows; the live server (768 MiB cap, ≈ 492 MiB
+resident idle) refused it at 1 d (code 241, 584 MiB). A second version found each window's sessions and their
+records as M6 finds one session's (`IN` subqueries); ClickHouse re-ran its subplans (2.7M rows read for 213k
+records) and also ran out. The third (above) reads each table once plus the two narrow passes: 0.45–0.92M rows,
+20–50 MB peak. The live server still refuses one now and then: it counts its resident set at the cap (Docker shows
+≈ 500–600 MiB) and stops the largest query, ours, whose tracked peak is 20–50 MB (15 of 150 timed ClickHouse calls in the first timings below, none of 135 in the final ones; 1 retry in the 90 parity answers before the fixes, none after; M6's own summary query was refused 12 times in the same hour, M5's list and spend not at all); a serving backend falls back to the index then (counted), shadow swallows it.
+
+**Found by the harness**:
+- The cell tuple aliased as `c` was shadowed by `cell.2 AS c` (ClickHouse error 43, first run).
+- A Bash call whose `tool_parameters` was `{"full_command": 5}` (seed -730957500, shrunk to two records): the index
+  reads no command (a number is not a string: `(unrecorded)`), ClickHouse's `JSONExtractString` read `"5"`
+  (`other`). Fixed with `jsonStr` (above), used for every key the facts read (MCP server and tool, skill name,
+  command); a building-block property checks it against `JSON.parse` on generated texts (objects, numbers,
+  booleans, nulls, nested values, invalid JSON). Verified on the seed, then unpinned.
+- Query analysis was most of a call: each ClickHouse call took ≈ 0.85 s in the harness on archives of a few
+  records. `EXPLAIN QUERY TREE` alone took 0.95 s on the live server (parse 15 ms): the facts were aliases of one
+  `SELECT` reading each other (`kind` reads `ev`, dozens read `kind`), and the analyzer resolved a copy of an
+  alias's expression at each use; the Codex price lookup was inlined nine times per cost, twice. Now
+  `factsSelect` computes the facts in nested levels by dependency (each level reads the ones below as columns),
+  the cost inputs are named columns (`k_*`) and each `tool_parameters` key one column (`p_*`): SQL 117 KB to
+  66 KB (all sections), analysis 0.95 s to 0.35 s; live, old and new SQL interleaved, median of 9 (30 days,
+  load ≈ 5): all sections 2,340 to 1,874 ms, default 1,815 to 1,528 ms, `bash_commands` 1,948 to 1,702 ms (median of 7).
+  Harness calls 0.85 to 0.55 s each.
+- M6's `telemetry_get` property failed on the extended generator (seed -621455225): at its 1,500-byte test cap
+  (below the smallest setting, 8 KiB) a raw record of ≈ 1.3 KB did not fit a page alone on the index (object
+  key and cursor longer than ClickHouse's hour prefix), so `fitHead` consumed it unshown there, while ClickHouse
+  showed it; at other seeds one side showed such a record truncated. Both are `fitHead`'s documented behaviour
+  for an item too big alone (truncate, else skip), and it contradicts the tool's "each record once, for any
+  page size" only for records bigger than the cap. The test now states it: each side's pages equal its unbounded
+  stream with those records truncated or skipped, and when either side cut one the backends compare on the
+  unbounded streams (`parity.int.test.ts shownOf`; `cap.ts` exports `SHRINK_STEPS`). Code unchanged.
+- M5's `token_spend` property stopped reaching data often enough (its guard: more than a fifth of the answers
+  non-empty; 26 against 27.2): the new Claude event kinds had diluted model calls from 5 in 11 to 5 in 16. Their
+  weight is 9 in 20 now, as before; the guard is unchanged.
+- The gate found a counterexample in `attribution.test.ts` (seed 977028825; M4's outcomes, not touched here):
+  two links at the same millisecond, and the test moved the one `attribute` puts first (ties by target,
+  `ordered`) past the other, a real change of owner. The test's order ignored that tie-break; it now sorts as
+  `attribution.ts` does. Code unchanged; verified on the seed.
+- At the first full int gate two files timed out (the insights property at 715 s, all sections at 1,200 s, M6's
+  property at 900 s, and the M6 tests after it then found the harness ClickHouse reloaded under them) while other
+  sessions loaded the machine (load average 5–10, other agents' containers in the same VM). Alone, the insights file
+  took 105 s and M6's 139 s (after the fixes above); the gate below was run with nothing of this branch beside it.
+
+**telemetry_get summary: not reused.** The summary's insights come from M6's fold of the session's records, which
+the summary needs anyway for its counts, turns, `by_model` and `raw_keys`; the same fold yields the `SessionAgg`,
+so the insights SQL would be a second query on top, not a replacement. The filter itself is clean
+(`session: <id>` is a `WHERE` on the session). Measured live on the three largest sessions of 30 days (medians of 3 after a warm-up, final SQL, load ≈ 5, none refused): the whole summary 2,222, 1,568 and 427 ms, the insights SQL alone for the same session (all sections) 1,863, 1,704 and 1,531 ms (before the analysis fix: summary 2,288, 1,511, 426; SQL 2,268, 2,160, 1,949, with M6's summary query refused 12 times). Even where the SQL alone is faster than the whole summary, the summary still needs its fold for everything else, so the SQL would be added, not swapped in. The session filter does not prune the pass (every record is read, then filtered), so the SQL costs a whole-table pass for any session.
+
+**Harness** (`packages/daemon/test/parity/insights.int.test.ts`; generator `archive.ts` extended): TTFT, durations
+as ints, halves, padded text, exponents, garbage and negatives; near the Bash time limits; query sources (main,
+agent, side); 5m/1h cache writes, cache outcomes and miss causes; Bash commands of every class with separators,
+Read/Edit, Skill with and without a name, MCP tools via `tool_parameters`, garbled `tool_parameters`; Codex tools
+with `mcp_server`; tool sizes; decisions (reject/deny/abort); retries exhausted; compactions (auto/manual);
+subagent completions; `codex.turn_ttft`; `llm_request` `stop_reason`, `blocked_on_user` spans, Codex
+`receive_wait_ms`; Codex turn ids. Properties:
+- every part (`diff("agent_insights.<part>")`) and the whole answer, on every page, for generated windows, tool,
+  repo (one or a list), worktree and session filters, groupings, sections, `row_insights`, limits and byte caps;
+  the run asserts the data reached every part (tools, skills, bash classes, subagents, TTFT, cache outcomes,
+  blocked time, retries, compactions, turns, paging);
+- all sections at once, grouped each way, with row insights;
+- building blocks on the real server: `bucketSql` = `bucketOf` for every integer to 2,000,000 and at and above
+  each bound, and sampled to 2^53; `numSql`/`countSql` = `Number()`/`count` on generated text; `jsRound` =
+  `Math.round`; `jsonStr` = `JSON.parse` on generated `tool_parameters` texts.
+`PARITY_RUNS` 60 clean for the whole suite (317 s) before the `jsonStr` counterexample turned up at 25; 25 (the
+default) clean on the final SQL (105 s alone).
+
+**Live parity** (read-only: the index over the live store, ClickHouse SELECTs as the writer with `readonly=1`;
+counts and verdicts only; windows end 15 min before the run): 90 answers: per window (1 d 29, 7 d 30, 30 d 31) every grouping with default and all sections, each section alone, and filters (the first sessions, worktrees and repos of the window; tool codex, claude-code); every part compared on every answer: **core 90, cost 69, cache 69, latency 69, quality 69, subagents 54, tools 54, skills 54, bash_commands 54 equal; 0 unsettled, 0 differed**, on the final SQL (2027-01-01 12:50), no memory refusal. The run before the fixes above gave the same counts, with one answer retried once after a memory refusal.
+
+**Timings** (live, `group_by` tool, median of 5 after a warm-up, the same call on both sides, index and ClickHouse
+calls interleaved): ms. Final SQL, 2027-01-01 13:00–13:06, with the machine loaded by other sessions (load
+average 6.5–20; the index itself 40–80 % slower than in the first table); 135 ClickHouse runs timed, none refused:
+
+| Section | 1 d index | 1 d ClickHouse | 7 d index | 7 d ClickHouse | 30 d index | 30 d ClickHouse |
+|---|---|---|---|---|---|---|
+| default (cost, cache, latency, quality) | 636 | 1,476 | 697 | 1,678 | 592 | 1,633 |
+| cost | 559 | 1,325 | 531 | 1,380 | 813 | 1,650 |
+| subagents | 563 | 1,402 | 524 | 1,443 | 868 | 1,677 |
+| cache | 574 | 1,382 | 664 | 1,566 | 955 | 2,085 |
+| latency | 598 | 1,390 | 535 | 1,437 | 756 | 1,580 |
+| quality | 1,270 | 1,708 | 637 | 1,452 | 571 | 1,482 |
+| tools | 562 | 1,323 | 681 | 1,443 | 573 | 1,508 |
+| skills | 603 | 1,411 | 1,096 | 1,870 | 568 | 1,516 |
+| bash_commands | 662 | 1,600 | 696 | 1,756 | 644 | 1,941 |
+
+The first measurement, before the analysis fix (above), at lower load: 150 ClickHouse runs timed, 15 refused for
+memory and run again (pauses not timed):
+
+| Section | 1 d index | 1 d ClickHouse | 7 d index | 7 d ClickHouse | 30 d index | 30 d ClickHouse |
+|---|---|---|---|---|---|---|
+| default (cost, cache, latency, quality) | 550 | 1,159 | 414 | 1,235 | 376 | 1,278 |
+| cost | 580 | 1,047 | 451 | 1,094 | 377 | 1,166 |
+| subagents | 554 | 1,141 | 405 | 1,189 | 384 | 1,257 |
+| cache | 594 | 1,137 | 375 | 1,162 | 367 | 1,253 |
+| latency | 560 | 1,113 | 366 | 1,152 | 401 | 1,188 |
+| quality | 711 | 1,061 | 374 | 1,116 | 375 | 1,177 |
+| tools | 634 | 1,085 | 364 | 1,090 | 370 | 1,153 |
+| skills | 661 | 1,121 | 382 | 1,135 | 383 | 1,247 |
+| bash_commands | 434 | 1,302 | 342 | 1,374 | 376 | 1,516 |
+
+The two tables are at different loads; the fix's own effect is the interleaved old/new measurement above (16–20 %
+at 30 days). ClickHouse is 1.3–3.0 times slower than the index in the final table (1.5–4.0 in the first): every
+call reads every record of the tools (≈ 213k live, 0.45M rows read with the owners pass) and computes every
+fact per record, so the window hardly changes it; a fixed ≈ 0.3 s of it is still query analysis.
+
+**Tests.** Unit: `backends.test.ts` (part routing: serve only when every asked part is on clickhouse, fallback
+counted per part, shadow per part, a property over every flag mix and ClickHouse outcome), `parity.test.ts` (part
+projection, verdicts, cost tolerance, `HIST_BOUNDS`, `bucketFromBounds` property), `settings.test.ts` (nine
+live settings, `configuredBackend`, parts = core + sections), `screens.test.ts` (a select per part). Int: the new
+suite above and the listed suites (gate output below).
+
+**Gates** (2027-01-01, final tree): `pnpm lint` (`oxlint && eslint .`) exit 0; `pnpm typecheck` exit 0;
+`pnpm schemas --check` exit 0; `pnpm test`: 84 files, 972 tests passed (42 s); int (`parity/`, `telemetry-sql`,
+`clickhouse`, `ui-live`, `settings-ui`): 8 files, 46 tests passed, 436 s, exit 0. The run before it had the same
+result except `clickhouse.int.test.ts`, whose Compose `up` could not bind its chosen host port ("address already
+in use", a free-port race with other sessions); alone it passed 10 of 10, and the whole gate above.
+
+**Deviations from the plan.**
+- One query per call, not per section (above).
+- A `core` flag besides the eight section flags.
+- No `v_*` view and no migration: the cells are built per query.
+- Outside M8's code: M6's test states `fitHead`'s cut of records bigger than the cap (`shownOf`, `cap.ts`
+  exports `SHRINK_STEPS`), and `attribution.test.ts`'s tie order is fixed (above); no product code outside M8 changed.
+
+**Pending / not verified.**
+- ClickHouse is slower than the warm index on today's data (1.3–2.1 s against 0.52–1.27 s under load, 1.0–1.5 s against 0.34–0.71 s before the analysis fix at lower load; tables above; whole-table pass per call); the gain is in not folding index objects,
+  not speed at this size. Not tuned further: the pass computes every fact per record, whichever sections are asked.
+- The live server's memory headroom (≈ 270 MiB over its idle resident set) is the stack's config, not M8's.
+
+**Deploy (owner).** Merge, restart devstationd. Nothing to apply (no migration). Every part starts on `index`.
+Set the parts to `shadow` (all nine, or one section with `core`), use it for a day, check `doctor` (`read_backends`,
+one line per part: differed 0) and `parity.log`, then set `core` and the sections to `clickhouse`. A section set to
+`clickhouse` serves only together with `core` and the other asked sections. Rollback: back to `index` (live).

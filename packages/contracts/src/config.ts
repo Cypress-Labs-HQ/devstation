@@ -16,9 +16,32 @@ const port = z.number().int().min(1).max(65535);
 export const READ_BACKENDS = ["index", "clickhouse", "shadow"] as const;
 export const ReadBackendSchema = z.enum(READ_BACKENDS);
 export type ReadBackend = z.infer<typeof ReadBackendSchema>;
-/** The tools with a ClickHouse implementation (M5, M6 `telemetry_get`, M7 `telemetry_search`); later milestones add theirs. */
-export const BACKEND_TOOLS = ["telemetry_list", "token_spend", "telemetry_get", "telemetry_search"] as const;
-export type BackendTool = (typeof BACKEND_TOOLS)[number];
+/**
+ * `agent_insights` cuts over by part (M8), each with its own `read_path.backend.agent_insights.<part>`:
+ * `core` (the rows, the overall counts and totals, the turn costs: everything but the insights) and
+ * each insights section (the `sections` input, mcp.ts `INSIGHT_SECTIONS`, in that order). A call is
+ * served by ClickHouse when every part it needs (core and its sections) is on `clickhouse`.
+ */
+export const INSIGHT_PARTS = ["core", "cost", "subagents", "cache", "latency", "quality", "tools", "skills", "bash_commands"] as const;
+export type InsightPart = (typeof INSIGHT_PARTS)[number];
+export type InsightsBackendTool = `agent_insights.${InsightPart}`;
+export const insightsBackendTool = (part: InsightPart): InsightsBackendTool => `agent_insights.${part}`;
+/** The tools with a ClickHouse implementation (M5, M6 `telemetry_get`, M7 `telemetry_search`, M8 the parts of `agent_insights`); later milestones add theirs. */
+export type BackendTool = "telemetry_list" | "token_spend" | "telemetry_get" | "telemetry_search" | InsightsBackendTool;
+export const BACKEND_TOOLS: readonly BackendTool[] = ["telemetry_list", "token_spend", "telemetry_get", "telemetry_search", ...INSIGHT_PARTS.map(insightsBackendTool)];
+
+/** The part of an `agent_insights.<part>` backend tool; null for the other tools. */
+export function insightPartOf(tool: BackendTool): InsightPart | null {
+  return INSIGHT_PARTS.find((p) => tool === insightsBackendTool(p)) ?? null;
+}
+
+/** `read_path.backend.<tool>` as configured (before `clickhouse.enabled` is taken into account). */
+export function configuredBackend(config: Pick<DevstationConfig, "read_path">, tool: BackendTool): ReadBackend {
+  const part = insightPartOf(tool);
+  const b = config.read_path.backend;
+  if (part !== null) return b.agent_insights[part];
+  return tool === "telemetry_list" ? b.telemetry_list : tool === "token_spend" ? b.token_spend : tool === "telemetry_get" ? b.telemetry_get : b.telemetry_search;
+}
 
 function compileRegex(s: string): RegExp | null {
   try {
@@ -172,6 +195,7 @@ export const ConfigSchema = z
      * ClickHouse fails), or `shadow` (the index answers; ClickHouse runs alongside and differences go to
      * `parity.log`). ClickHouse needs `clickhouse.enabled` too; without it every tool reads the index.
      * `telemetry_list`, `telemetry_get` and `telemetry_search` cover kind `agent` only: app telemetry is not in ClickHouse.
+     * `agent_insights` has one backend per part (`agent_insights.<part>`, INSIGHT_PARTS).
      */
     read_path: z
       .object({
@@ -181,6 +205,21 @@ export const ConfigSchema = z
             token_spend: ReadBackendSchema.default("index"),
             telemetry_get: ReadBackendSchema.default("index"),
             telemetry_search: ReadBackendSchema.default("index"),
+            /** One backend per part (INSIGHT_PARTS); see there. */
+            agent_insights: z
+              .object({
+                core: ReadBackendSchema.default("index"),
+                cost: ReadBackendSchema.default("index"),
+                subagents: ReadBackendSchema.default("index"),
+                cache: ReadBackendSchema.default("index"),
+                latency: ReadBackendSchema.default("index"),
+                quality: ReadBackendSchema.default("index"),
+                tools: ReadBackendSchema.default("index"),
+                skills: ReadBackendSchema.default("index"),
+                bash_commands: ReadBackendSchema.default("index"),
+              })
+              .strict()
+              .prefault({}),
           })
           .strict()
           .prefault({}),

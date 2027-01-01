@@ -29,7 +29,7 @@ import {
 } from "@devstation/contracts";
 import { CODEX_PRICES, Queries, ReadBackends } from "@devstation/read-path";
 import { turnTokens } from "../../../read-path/src/agg.ts";
-import { jsonBytes } from "../../../read-path/src/cap.ts";
+import { SHRINK_STEPS, jsonBytes, shrinkStrings } from "../../../read-path/src/cap.ts";
 import { DAY, HOUR, MIN, NOW, REPOS, SERVICES, SPAN_DAYS, T0, WORKTREES, archiveArb, type Archive } from "./archive.ts";
 import { ParityHarness, type Loaded } from "./harness.ts";
 
@@ -251,6 +251,37 @@ function joined(pages: readonly Paged[]): Paged {
     : { ...first, records: items as Extract<Paged, { view: "raw" }>["records"], next_cursor: null };
 }
 
+/**
+ * What a paged stream shows: its unbounded stream, except where `fitHead` (cap.ts) met a record that does
+ * not fit the cap alone: it shows it with its strings truncated (a page of that one record), or, when even
+ * that does not fit, consumes it unshown (a page with no item but a cursor). Only caps below the smallest
+ * setting (8 KiB) reach either with the generated records. `cut`: how many records were truncated or skipped.
+ */
+function shownOf(big: Paged, pages: readonly Paged[]): { shown: Paged; cut: number } {
+  const all = itemsOf(big);
+  const keep: unknown[] = [];
+  let i = 0;
+  let cut = 0;
+  for (const p of pages) {
+    const items = itemsOf(p);
+    if (items.length === 0 && p.next_cursor !== null) {
+      i += 1;
+      cut += 1;
+      continue;
+    }
+    const whole = all.slice(i, i + items.length);
+    const lone = items.length === 1 && JSON.stringify(items[0]) !== JSON.stringify(whole[0]) ? SHRINK_STEPS.map((m) => shrinkStrings(whole[0], m)).find((t) => JSON.stringify(t) === JSON.stringify(items[0])) : undefined;
+    if (lone !== undefined) cut += 1;
+    keep.push(...(lone === undefined ? whole : [lone]));
+    i += items.length;
+  }
+  const shown =
+    big.view === "timeline"
+      ? { ...big, entries: keep as Extract<Paged, { view: "timeline" }>["entries"] }
+      : { ...big, records: keep as Extract<Paged, { view: "raw" }>["records"] };
+  return { shown, cut };
+}
+
 const sectionsArb = fc.option(fc.uniqueArray(fc.constantFrom<InsightSection>(...INSIGHT_SECTIONS), { minLength: 1, maxLength: INSIGHT_SECTIONS.length }), { nil: undefined });
 /** Small caps split a session's records over many pages (and cut single entries). */
 const getCapArb = fc.constantFrom(1_500, 3_000, MIN_RESPONSE_CAP_BYTES, 50 * 1024);
@@ -267,12 +298,13 @@ async function sessionIds(l: Loaded): Promise<string[]> {
  * and raw (every page on each backend's own cursors: the first pages and the whole streams compare,
  * each record comes once, every page fits the cap).
  */
-async function checkSession(l: Loaded, id: string, cap: number, sections?: InsightSection[]): Promise<{ pages: number; prompts: number; ties: number }> {
+async function checkSession(l: Loaded, id: string, cap: number, sections?: InsightSection[]): Promise<{ pages: number; prompts: number; ties: number; skipped: number }> {
   const index = (i: TelemetryGetInput, c: number) => l.index.get(i, c);
   const clickhouse = (i: TelemetryGetInput, c: number) => l.clickhouse.get(i, c);
   let pagesFollowed = 0;
   let prompts = 0;
   let ties = 0;
+  let skipped = 0;
   const summary: TelemetryGetInput = { kind: "agent", id, view: "summary", ...(sections === undefined ? {} : { sections }) };
   expect(l.diff("telemetry_get", await index(summary, cap), await clickhouse(summary, cap)), JSON.stringify(summary)).toEqual([]);
 
@@ -295,16 +327,25 @@ async function checkSession(l: Loaded, id: string, cap: number, sections?: Insig
     pagesFollowed += a.length + b.length;
     // The first pages, then the whole stream.
     expect(l.diff("telemetry_get", a[0], b[0]), `${view} first page`).toEqual([]);
-    expect(l.diff("telemetry_get", joined(a), joined(b)), `${view} all pages`).toEqual([]);
-    // Each record once: the pages, put together, are the pages an unbounded cap gives.
-    expect(joined(b)).toEqual(joined(await allPages(clickhouse, input, BIG_CAP)));
-    expect(joined(a)).toEqual(joined(await allPages(index, input, BIG_CAP)));
+    const [bigA, bigB] = [joined(await allPages(index, input, BIG_CAP)), joined(await allPages(clickhouse, input, BIG_CAP))];
+    const [sa, sb] = [shownOf(bigA, a), shownOf(bigB, b)];
+    // Each record once: the pages, put together, are the pages an unbounded cap gives (a record too big alone
+    // truncated or skipped).
+    expect(joined(a)).toEqual(sa.shown);
+    expect(joined(b)).toEqual(sb.shown);
+    if (sa.cut + sb.cut === 0) expect(l.diff("telemetry_get", joined(a), joined(b)), `${view} all pages`).toEqual([]);
+    else {
+      // The backends' pages differ in size (object key or hour prefix, cursor), so at a cap this small one may
+      // cut a record the other still fits whole: the streams compare unbounded.
+      skipped += sa.cut + sb.cut;
+      expect(l.diff("telemetry_get", bigA, bigB), `${view} all pages, unbounded`).toEqual([]);
+    }
     if (view === "timeline") {
       const at = itemsOf(joined(a)).map((e) => (e as { at: string }).at);
       ties += at.length - new Set(at).size;
     }
   }
-  return { pages: pagesFollowed, prompts, ties };
+  return { pages: pagesFollowed, prompts, ties, skipped };
 }
 
 describe("parity: telemetry_get (kind agent) on ClickHouse answers as the index does", () => {

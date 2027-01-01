@@ -63,7 +63,8 @@ describe("attribute", () => {
   it("moving a link event later (up to the next event) never reduces its target's cost", async () => {
     await fc.assert(
       fc.property(turnsArb, linksArb.filter((l) => l.length > 0), fc.nat(), fc.integer({ min: 0, max: 500 }), (turns, links, pick, delta) => {
-        const sorted = links.toSorted((x, y) => x.at - y.at);
+        // attribution.ts's order: by time, equal times by target (the first of a tie owns the turns at or before it).
+        const sorted = links.toSorted((x, y) => x.at - y.at || (x.target < y.target ? -1 : x.target > y.target ? 1 : 0));
         const i = pick % sorted.length;
         const moved = sorted[i];
         if (moved === undefined) return;

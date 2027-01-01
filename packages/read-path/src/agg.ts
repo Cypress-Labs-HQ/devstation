@@ -34,6 +34,46 @@ export function bucketOf(v: number): number {
   return v <= 1 ? 0 : Math.ceil(Math.log(v) / LOG_RATIO - 1e-9);
 }
 
+/** 2^53: integers above it are not all representable, so bucket bounds stop there. */
+const MAX_EXACT = 2 ** 53;
+
+/**
+ * The largest integer of each bucket: `HIST_BOUNDS[k]` = max { v integer : bucketOf(v) <= k }, for
+ * k = 0 up to the first bound at or above 2^53 (bucketOf is monotone). ClickHouse finds a value's
+ * bucket by these (`ch-insights.ts`): its `log` differs from V8's `Math.log` in the last digits, so a
+ * bucket computed from its own logarithm could land one off near a boundary.
+ */
+export const HIST_BOUNDS: readonly number[] = (() => {
+  const out: number[] = [];
+  let lo = 0;
+  for (let k = 0; lo < MAX_EXACT; k++) {
+    // The largest v in [lo, 2^53] with bucketOf(v) <= k (bucketOf(lo) <= k holds).
+    let hi = MAX_EXACT;
+    if (bucketOf(hi) > k) {
+      while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (bucketOf(mid) <= k) lo = mid;
+        else hi = mid;
+      }
+    } else lo = hi;
+    out.push(lo);
+  }
+  return out;
+})();
+
+/**
+ * A value's bucket from `HIST_BOUNDS`, given an estimate `k0` of it that is at most 2 off (ClickHouse's
+ * logarithm): the bucket is the number of bounds below the value, counted among the four around `k0`.
+ * The same arithmetic as the SQL (`ch-insights.ts bucketSql`), so a unit test can check it.
+ */
+export function bucketFromBounds(v: number, k0: number): number {
+  if (v <= 1) return 0;
+  const last = HIST_BOUNDS.at(-1) ?? 0;
+  if (v > last) return k0;
+  const start = Math.max(0, k0 - 2);
+  return start + HIST_BOUNDS.slice(start, start + 4).filter((b) => b < v).length;
+}
+
 export function histAdd(h: Hist, value: number): void {
   const v = Math.max(0, Math.round(value));
   const k = String(bucketOf(v));

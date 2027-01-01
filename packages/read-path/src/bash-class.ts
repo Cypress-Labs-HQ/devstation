@@ -116,7 +116,7 @@ export function bashCommandClass(command: string): BashClass {
  * JavaScript's `\s` (ECMAScript WhiteSpace and LineTerminator) as an RE2 class body: RE2's own `\s`
  * is ASCII only and lacks `\v`.
  */
-const JS_SPACE = String.raw`\t\n\v\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}`;
+export const JS_SPACE = String.raw`\t\n\v\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}`;
 
 /** A pattern source in RE2 terms: `\s` and `\S` as JavaScript means them. */
 const re2 = (src: string): string => src.replaceAll(String.raw`\s`, `[${JS_SPACE}]`).replaceAll(String.raw`\S`, `[^${JS_SPACE}]`);

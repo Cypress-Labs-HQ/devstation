@@ -87,7 +87,18 @@
       "telemetry_list": "index",
       "token_spend": "index",
       "telemetry_get": "index",
-      "telemetry_search": "index"
+      "telemetry_search": "index",
+      "agent_insights": {
+        "core": "index",
+        "cost": "index",
+        "subagents": "index",
+        "cache": "index",
+        "latency": "index",
+        "quality": "index",
+        "tools": "index",
+        "skills": "index",
+        "bash_commands": "index"
+      }
     }
   },
   "clickhouse": {

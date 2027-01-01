@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
-import { InsightsSchema, SETTING_PATHS, UI_PATHS, defaultConfig, type ConfigView } from "@devstation/contracts";
+import { INSIGHT_PARTS, InsightsSchema, SETTING_PATHS, UI_PATHS, defaultConfig, type ConfigView } from "@devstation/contracts";
 import { createApiClient, type ApiClient } from "../src/api.ts";
 import { createMock, EXAMPLE_NOW, type Mock } from "../src/mock/data.ts";
 import { parseUiPath } from "../src/routes.ts";
@@ -422,6 +422,18 @@ describe("Settings screen", () => {
     expect(row).toContain('<option value="shadow" selected>shadow</option>');
     expect(row).toContain('data-changed="true"');
     expect(draftSet(config, { "read_path.backend.token_spend": "clickhouse", "read_path.backend.telemetry_list": "index" })).toEqual({ "read_path.backend.token_spend": "clickhouse" });
+  });
+
+  it("each agent_insights part is a select of its own (read_path.backend.agent_insights.<part>)", async () => {
+    const d = await settingsData();
+    const backend = d.config.saved.read_path.backend;
+    const config: ConfigView = { ...d.config, saved: { ...d.config.saved, read_path: { backend: { ...backend, agent_insights: { ...backend.agent_insights, latency: "shadow" } } } } };
+    const out = renderScreen({ ...d, config }, NOW).value;
+    for (const p of INSIGHT_PARTS) expect(out).toMatch(new RegExp(`<select[^>]*name="read_path.backend.agent_insights.${p}"`));
+    const row = out.slice(out.indexOf('data-setting="read_path.backend.agent_insights.latency"'), out.indexOf('data-setting="read_path.backend.agent_insights.quality"'));
+    expect(row).toContain('<option value="shadow" selected>shadow</option>');
+    expect(row).toContain('data-changed="true"');
+    expect(draftSet(config, { "read_path.backend.agent_insights.latency": "clickhouse", "read_path.backend.agent_insights.core": "index" })).toEqual({ "read_path.backend.agent_insights.latency": "clickhouse" });
   });
 
   it("marks changed values and offers reset-to-default on them only", async () => {

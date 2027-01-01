@@ -12478,13 +12478,112 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "agent_insights": {
+                      "type": "object",
+                      "properties": {
+                        "core": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "cost": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "subagents": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "cache": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "latency": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "quality": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "tools": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "skills": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "bash_commands": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "core",
+                        "cost",
+                        "subagents",
+                        "cache",
+                        "latency",
+                        "quality",
+                        "tools",
+                        "skills",
+                        "bash_commands"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
                     "telemetry_list",
                     "token_spend",
                     "telemetry_get",
-                    "telemetry_search"
+                    "telemetry_search",
+                    "agent_insights"
                   ],
                   "additionalProperties": false
                 }
@@ -13284,13 +13383,112 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "agent_insights": {
+                      "type": "object",
+                      "properties": {
+                        "core": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "cost": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "subagents": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "cache": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "latency": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "quality": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "tools": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "skills": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "bash_commands": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "core",
+                        "cost",
+                        "subagents",
+                        "cache",
+                        "latency",
+                        "quality",
+                        "tools",
+                        "skills",
+                        "bash_commands"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
                     "telemetry_list",
                     "token_spend",
                     "telemetry_get",
-                    "telemetry_search"
+                    "telemetry_search",
+                    "agent_insights"
                   ],
                   "additionalProperties": false
                 }
@@ -13829,13 +14027,112 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "agent_insights": {
+                      "type": "object",
+                      "properties": {
+                        "core": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "cost": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "subagents": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "cache": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "latency": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "quality": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "tools": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "skills": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "bash_commands": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "core",
+                        "cost",
+                        "subagents",
+                        "cache",
+                        "latency",
+                        "quality",
+                        "tools",
+                        "skills",
+                        "bash_commands"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
                     "telemetry_list",
                     "token_spend",
                     "telemetry_get",
-                    "telemetry_search"
+                    "telemetry_search",
+                    "agent_insights"
                   ],
                   "additionalProperties": false
                 }
@@ -14374,13 +14671,112 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "agent_insights": {
+                      "type": "object",
+                      "properties": {
+                        "core": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "cost": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "subagents": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "cache": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "latency": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "quality": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "tools": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "skills": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
+                        "bash_commands": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "core",
+                        "cost",
+                        "subagents",
+                        "cache",
+                        "latency",
+                        "quality",
+                        "tools",
+                        "skills",
+                        "bash_commands"
+                      ],
+                      "additionalProperties": false
                     }
                   },
                   "required": [
                     "telemetry_list",
                     "token_spend",
                     "telemetry_get",
-                    "telemetry_search"
+                    "telemetry_search",
+                    "agent_insights"
                   ],
                   "additionalProperties": false
                 }
@@ -14467,6 +14863,15 @@
                   "read_path.backend.token_spend",
                   "read_path.backend.telemetry_get",
                   "read_path.backend.telemetry_search",
+                  "read_path.backend.agent_insights.core",
+                  "read_path.backend.agent_insights.cost",
+                  "read_path.backend.agent_insights.subagents",
+                  "read_path.backend.agent_insights.cache",
+                  "read_path.backend.agent_insights.latency",
+                  "read_path.backend.agent_insights.quality",
+                  "read_path.backend.agent_insights.tools",
+                  "read_path.backend.agent_insights.skills",
+                  "read_path.backend.agent_insights.bash_commands",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14559,6 +14964,15 @@
               "read_path.backend.token_spend",
               "read_path.backend.telemetry_get",
               "read_path.backend.telemetry_search",
+              "read_path.backend.agent_insights.core",
+              "read_path.backend.agent_insights.cost",
+              "read_path.backend.agent_insights.subagents",
+              "read_path.backend.agent_insights.cache",
+              "read_path.backend.agent_insights.latency",
+              "read_path.backend.agent_insights.quality",
+              "read_path.backend.agent_insights.tools",
+              "read_path.backend.agent_insights.skills",
+              "read_path.backend.agent_insights.bash_commands",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -14618,6 +15032,15 @@
                   "read_path.backend.token_spend",
                   "read_path.backend.telemetry_get",
                   "read_path.backend.telemetry_search",
+                  "read_path.backend.agent_insights.core",
+                  "read_path.backend.agent_insights.cost",
+                  "read_path.backend.agent_insights.subagents",
+                  "read_path.backend.agent_insights.cache",
+                  "read_path.backend.agent_insights.latency",
+                  "read_path.backend.agent_insights.quality",
+                  "read_path.backend.agent_insights.tools",
+                  "read_path.backend.agent_insights.skills",
+                  "read_path.backend.agent_insights.bash_commands",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14699,6 +15122,15 @@
                           "read_path.backend.token_spend",
                           "read_path.backend.telemetry_get",
                           "read_path.backend.telemetry_search",
+                          "read_path.backend.agent_insights.core",
+                          "read_path.backend.agent_insights.cost",
+                          "read_path.backend.agent_insights.subagents",
+                          "read_path.backend.agent_insights.cache",
+                          "read_path.backend.agent_insights.latency",
+                          "read_path.backend.agent_insights.quality",
+                          "read_path.backend.agent_insights.tools",
+                          "read_path.backend.agent_insights.skills",
+                          "read_path.backend.agent_insights.bash_commands",
                           "notifications.enabled",
                           "ports.daemon",
                           "ports.otlp_http",
@@ -14843,6 +15275,15 @@
               "read_path.backend.token_spend",
               "read_path.backend.telemetry_get",
               "read_path.backend.telemetry_search",
+              "read_path.backend.agent_insights.core",
+              "read_path.backend.agent_insights.cost",
+              "read_path.backend.agent_insights.subagents",
+              "read_path.backend.agent_insights.cache",
+              "read_path.backend.agent_insights.latency",
+              "read_path.backend.agent_insights.quality",
+              "read_path.backend.agent_insights.tools",
+              "read_path.backend.agent_insights.skills",
+              "read_path.backend.agent_insights.bash_commands",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -14902,6 +15343,15 @@
                   "read_path.backend.token_spend",
                   "read_path.backend.telemetry_get",
                   "read_path.backend.telemetry_search",
+                  "read_path.backend.agent_insights.core",
+                  "read_path.backend.agent_insights.cost",
+                  "read_path.backend.agent_insights.subagents",
+                  "read_path.backend.agent_insights.cache",
+                  "read_path.backend.agent_insights.latency",
+                  "read_path.backend.agent_insights.quality",
+                  "read_path.backend.agent_insights.tools",
+                  "read_path.backend.agent_insights.skills",
+                  "read_path.backend.agent_insights.bash_commands",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -15468,13 +15918,112 @@
                             "clickhouse",
                             "shadow"
                           ]
+                        },
+                        "agent_insights": {
+                          "type": "object",
+                          "properties": {
+                            "core": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "cost": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "subagents": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "cache": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "latency": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "quality": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "tools": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "skills": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "bash_commands": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "core",
+                            "cost",
+                            "subagents",
+                            "cache",
+                            "latency",
+                            "quality",
+                            "tools",
+                            "skills",
+                            "bash_commands"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "required": [
                         "telemetry_list",
                         "token_spend",
                         "telemetry_get",
-                        "telemetry_search"
+                        "telemetry_search",
+                        "agent_insights"
                       ],
                       "additionalProperties": false
                     }
@@ -16013,13 +16562,112 @@
                             "clickhouse",
                             "shadow"
                           ]
+                        },
+                        "agent_insights": {
+                          "type": "object",
+                          "properties": {
+                            "core": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "cost": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "subagents": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "cache": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "latency": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "quality": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "tools": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "skills": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "bash_commands": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "core",
+                            "cost",
+                            "subagents",
+                            "cache",
+                            "latency",
+                            "quality",
+                            "tools",
+                            "skills",
+                            "bash_commands"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "required": [
                         "telemetry_list",
                         "token_spend",
                         "telemetry_get",
-                        "telemetry_search"
+                        "telemetry_search",
+                        "agent_insights"
                       ],
                       "additionalProperties": false
                     }
@@ -16558,13 +17206,112 @@
                             "clickhouse",
                             "shadow"
                           ]
+                        },
+                        "agent_insights": {
+                          "type": "object",
+                          "properties": {
+                            "core": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "cost": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "subagents": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "cache": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "latency": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "quality": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "tools": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "skills": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            },
+                            "bash_commands": {
+                              "default": "index",
+                              "type": "string",
+                              "enum": [
+                                "index",
+                                "clickhouse",
+                                "shadow"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "core",
+                            "cost",
+                            "subagents",
+                            "cache",
+                            "latency",
+                            "quality",
+                            "tools",
+                            "skills",
+                            "bash_commands"
+                          ],
+                          "additionalProperties": false
                         }
                       },
                       "required": [
                         "telemetry_list",
                         "token_spend",
                         "telemetry_get",
-                        "telemetry_search"
+                        "telemetry_search",
+                        "agent_insights"
                       ],
                       "additionalProperties": false
                     }
@@ -16651,6 +17398,15 @@
                       "read_path.backend.token_spend",
                       "read_path.backend.telemetry_get",
                       "read_path.backend.telemetry_search",
+                      "read_path.backend.agent_insights.core",
+                      "read_path.backend.agent_insights.cost",
+                      "read_path.backend.agent_insights.subagents",
+                      "read_path.backend.agent_insights.cache",
+                      "read_path.backend.agent_insights.latency",
+                      "read_path.backend.agent_insights.quality",
+                      "read_path.backend.agent_insights.tools",
+                      "read_path.backend.agent_insights.skills",
+                      "read_path.backend.agent_insights.bash_commands",
                       "notifications.enabled",
                       "ports.daemon",
                       "ports.otlp_http",

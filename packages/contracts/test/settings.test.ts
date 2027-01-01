@@ -3,6 +3,11 @@ import * as fc from "fast-check";
 import {
   ConfigPatchRequestSchema,
   BACKEND_TOOLS,
+  INSIGHT_PARTS,
+  INSIGHT_SECTIONS,
+  configuredBackend,
+  insightPartOf,
+  insightsBackendTool,
   ConfigSchema,
   READ_BACKENDS,
   ROUTES,
@@ -113,7 +118,19 @@ describe("settings fields", () => {
       expect(applySettings(defaultConfig(), { [p]: "shadow" })).toMatchObject({ ok: true });
       expect(applySettings(defaultConfig(), { [p]: "sqlite" }).ok).toBe(false);
     }
-    expect(Object.keys(defaultConfig().read_path.backend).toSorted()).toEqual([...BACKEND_TOOLS].toSorted());
+    const { agent_insights, ...tools } = defaultConfig().read_path.backend;
+    expect(Object.keys(tools).toSorted()).toEqual(BACKEND_TOOLS.filter((t) => insightPartOf(t) === null).toSorted());
+    expect(Object.keys(agent_insights)).toEqual([...INSIGHT_PARTS]);
+  });
+
+  it("agent_insights parts: core, then the insights sections in their order; each read by configuredBackend", () => {
+    expect(INSIGHT_PARTS.slice(1)).toEqual([...INSIGHT_SECTIONS]);
+    for (const part of INSIGHT_PARTS) {
+      const r = applySettings(defaultConfig(), { [`read_path.backend.agent_insights.${part}`]: "clickhouse" });
+      if (!r.ok) throw new Error("refused");
+      for (const p of INSIGHT_PARTS) expect(configuredBackend(r.config, insightsBackendTool(p)), p).toBe(p === part ? "clickhouse" : "index");
+      expect(configuredBackend(r.config, "telemetry_get")).toBe("index");
+    }
   });
 
   it("notifications are off by default", () => {

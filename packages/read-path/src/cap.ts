@@ -48,7 +48,8 @@ export function shrinkStrings<T>(v: T, max: number): T {
   return walk(v) as T;
 }
 
-const SHRINK_STEPS = [8192, 2048, 512, 128, 32];
+/** The string lengths a lone item too big for the cap is truncated to, in turn. */
+export const SHRINK_STEPS: readonly number[] = [8192, 2048, 512, 128, 32];
 
 /**
  * The largest page of `items` starting at `offset` (at most `limit` items) whose built output

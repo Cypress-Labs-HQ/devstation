@@ -18,11 +18,16 @@
  * skips a telemetry_search first page with more to follow (`skipped_paged`): the backends cut pages
  * at different places, so only whole answers compare.
  *
- * `status()` is what `doctor` shows: per tool, the backend and the shadow counters and timings.
+ * `runParts` routes a call whose answer is cut into parts with a flag each (agent_insights: core and
+ * its sections, `read_path.backend.agent_insights.<part>`, M8): ClickHouse serves only when every part
+ * the call needs is on `clickhouse`; otherwise the index answers and, when any part is on `shadow` or
+ * `clickhouse`, one background ClickHouse run is compared part by part (each part counted on its own).
+ *
+ * `status()` is what `doctor` shows: per tool (and per part), the backend and the shadow counters and timings.
  */
 import fs from "node:fs";
 import path from "node:path";
-import { BACKEND_TOOLS, BadRequestError, NotFoundError, type BackendTool, type DevstationConfig, type Logger, type ParityStatus, type ReadBackend, type Timing, type ToolParity } from "@devstation/contracts";
+import { BACKEND_TOOLS, BadRequestError, NotFoundError, configuredBackend, type BackendTool, type DevstationConfig, type Logger, type ParityStatus, type ReadBackend, type Timing, type ToolParity } from "@devstation/contracts";
 import { z } from "zod";
 import { pagedAnswer, verdict, type Diff, type Verdict } from "./parity.ts";
 
@@ -141,7 +146,7 @@ export class ReadBackends {
   /** The backend in effect for `tool`. */
   backendOf(tool: BackendTool): ReadBackend {
     if (!this.d.available || !this.d.config.clickhouse.enabled) return "index";
-    return this.d.config.read_path.backend[tool];
+    return configuredBackend(this.d.config, tool);
   }
 
   private c(tool: BackendTool): Counters {
@@ -161,10 +166,10 @@ export class ReadBackends {
         return index(input);
       }
       try {
-        return await this.timed(c, (signal) => clickhouse(input, signal), this.d.serveTimeoutMs ?? SERVE_TIMEOUT_MS);
+        return await this.timed([c], (signal) => clickhouse(input, signal), this.d.serveTimeoutMs ?? SERVE_TIMEOUT_MS);
       } catch (err) {
         if (inputError(err)) throw err;
-        this.failure(c, tool, err);
+        this.failure([c], tool, err);
         c.fallbacks += 1;
         return index(input);
       }
@@ -174,6 +179,79 @@ export class ReadBackends {
     c.index.add(this.now() - started);
     this.shadow(tool, c, input, answer, clickhouse, opts);
     return answer;
+  }
+
+  /**
+   * A tool cut over by part (`agent_insights`: core and each section, `INSIGHT_PARTS`); `parts` are
+   * the ones this call needs. ClickHouse serves the call only when every part is on `clickhouse`
+   * (falling back to the index as `run` does). Otherwise the index answers, and when some part is on
+   * `shadow` or `clickhouse`, ClickHouse runs in the background as in shadow mode and each such part
+   * is compared on its own slice of the answer (`diffAnswers(part, …)`), counted under that part.
+   * Failures, timeouts, skips, fallbacks and timings are counted under every part involved.
+   */
+  async runParts<I, O>(parts: readonly BackendTool[], input: I, index: (input: I) => Promise<O>, clickhouse: ChRun<I, O>): Promise<O> {
+    const involved = parts.filter((p) => this.backendOf(p) !== "index");
+    if (involved.length === 0) return index(input);
+    const cs = involved.map((p) => this.c(p));
+    if (involved.length === parts.length && involved.every((p) => this.backendOf(p) === "clickhouse")) {
+      const fallback = (): Promise<O> => {
+        for (const c of cs) c.fallbacks += 1;
+        return index(input);
+      };
+      if (this.now() < this.unhealthyUntil) return fallback();
+      try {
+        return await this.timed(cs, (signal) => clickhouse(input, signal), this.d.serveTimeoutMs ?? SERVE_TIMEOUT_MS);
+      } catch (err) {
+        if (inputError(err)) throw err;
+        this.failure(cs, involved.join(", "), err);
+        return fallback();
+      }
+    }
+    const started = this.now();
+    const answer = await index(input);
+    for (const c of cs) c.index.add(this.now() - started);
+    this.shadowParts(involved, cs, input, answer, clickhouse);
+    return answer;
+  }
+
+  /** `shadow` for a call compared part by part (see `runParts`). */
+  private shadowParts<I, O>(parts: readonly BackendTool[], cs: readonly Counters[], input: I, answer: O, clickhouse: ChRun<I, O>): void {
+    const skip = (k: "skipped_busy" | "skipped_unhealthy"): void => {
+      for (const c of cs) c[k] += 1;
+    };
+    if (cs.some((c) => c.busy)) {
+      skip("skipped_busy");
+      return;
+    }
+    if (this.now() < this.unhealthyUntil) {
+      skip("skipped_unhealthy");
+      return;
+    }
+    for (const c of cs) c.busy = true;
+    const run = (async () => {
+      try {
+        const other = await this.timed(cs, (signal) => clickhouse(input, signal), this.d.shadowTimeoutMs ?? SHADOW_TIMEOUT_MS).catch((err: unknown) => {
+          if (inputError(err)) return { error: errorText(err) };
+          throw err;
+        });
+        parts.forEach((part, i) => {
+          const c = cs[i];
+          if (c === undefined) return;
+          const v = verdict(part, answer, other, this.now());
+          c.compared += 1;
+          if (v.verdict === "equal") c.equal += 1;
+          else this.record(part, c, v.verdict, input, v.diffs);
+        });
+      } catch (err) {
+        this.failure(cs, parts.join(", "), err);
+      }
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        for (const c of cs) c.busy = false;
+        this.pending.delete(run);
+      });
+    this.pending.add(run);
   }
 
   /**
@@ -190,10 +268,10 @@ export class ReadBackends {
     if (flag !== "clickhouse") c.skipped_cursor += 1;
     if (!this.d.available || !this.d.config.clickhouse.enabled) throw unavailable(this.d.available ? "clickhouse.enabled is false in config.json" : "no ClickHouse backend in this server");
     try {
-      return await this.timed(c, (signal) => clickhouse(input, signal), this.d.serveTimeoutMs ?? SERVE_TIMEOUT_MS);
+      return await this.timed([c], (signal) => clickhouse(input, signal), this.d.serveTimeoutMs ?? SERVE_TIMEOUT_MS);
     } catch (err) {
       if (inputError(err)) throw err;
-      this.failure(c, tool, err);
+      this.failure([c], tool, err);
       throw unavailable(c.last_error ?? "failed");
     }
   }
@@ -217,7 +295,7 @@ export class ReadBackends {
     const run = (async () => {
       try {
         // An input error is ClickHouse's answer: compared, it differs from the index's.
-        const other = await this.timed(c, (signal) => clickhouse(input, signal), this.d.shadowTimeoutMs ?? SHADOW_TIMEOUT_MS).catch((err: unknown) => {
+        const other = await this.timed([c], (signal) => clickhouse(input, signal), this.d.shadowTimeoutMs ?? SHADOW_TIMEOUT_MS).catch((err: unknown) => {
           if (inputError(err)) return { error: errorText(err) };
           throw err;
         });
@@ -227,7 +305,7 @@ export class ReadBackends {
         if (v.verdict === "equal") c.equal += 1;
         else this.record(tool, c, v.verdict, input, v.diffs);
       } catch (err) {
-        this.failure(c, tool, err);
+        this.failure([c], tool, err);
       }
     })()
       .catch(() => undefined)
@@ -238,7 +316,7 @@ export class ReadBackends {
     this.pending.add(run);
   }
 
-  private async timed<O>(c: Counters, f: (signal: AbortSignal) => Promise<O>, ms: number): Promise<O> {
+  private async timed<O>(cs: readonly Counters[], f: (signal: AbortSignal) => Promise<O>, ms: number): Promise<O> {
     const ac = new AbortController();
     const started = this.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -250,19 +328,21 @@ export class ReadBackends {
     });
     try {
       const out = await Promise.race([f(ac.signal), timeout]);
-      c.clickhouse.add(this.now() - started);
+      for (const c of cs) c.clickhouse.add(this.now() - started);
       return out;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  private failure(c: Counters, tool: BackendTool, err: unknown): void {
-    if (err instanceof Timeout) c.timed_out += 1;
-    else c.failed += 1;
-    c.last_error = errorText(err);
+  private failure(cs: readonly Counters[], tool: string, err: unknown): void {
+    for (const c of cs) {
+      if (err instanceof Timeout) c.timed_out += 1;
+      else c.failed += 1;
+      c.last_error = errorText(err);
+    }
     this.unhealthyUntil = this.now() + UNHEALTHY_MS;
-    this.d.log.warn("read path: ClickHouse backend failed", { tool, error: c.last_error });
+    this.d.log.warn("read path: ClickHouse backend failed", { tool, error: errorText(err) });
   }
 
   private record(tool: BackendTool, c: Counters, v: Exclude<Verdict, "equal">, input: unknown, diffs: readonly Diff[]): void {
@@ -304,7 +384,7 @@ export class ReadBackends {
         return {
           tool,
           backend: this.backendOf(tool),
-          configured: this.d.config.read_path.backend[tool],
+          configured: configuredBackend(this.d.config, tool),
           compared: c.compared,
           equal: c.equal,
           differed: c.differed,

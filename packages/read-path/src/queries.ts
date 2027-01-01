@@ -43,7 +43,6 @@ import {
   type RequestListItem,
   type SearchMatch,
   type InsightSection,
-  type InsightsRow,
   type SessionAgg,
   type SessionDetail,
   type SessionListItem,
@@ -62,18 +61,13 @@ import { appTimelineEntry, canonicalItem, recordTime, spanSummary, type SpanSumm
 import {
   NONE,
   aggTotals,
-  cacheHitRate,
-  costByCategory,
   emptyAgg,
   errorTotal,
-  histQuantile,
   mergeAll,
   mergeInto,
-  toInsights,
-  toolFailureRate,
   turnTokens,
 } from "./agg.ts";
-import { decodeCursor, encodeCursor, fitHead, fitPage, fitPrefix, jsonBytes, shrinkStrings } from "./cap.ts";
+import { decodeCursor, fitHead, fitPage, fitPrefix, shrinkStrings } from "./cap.ts";
 import { decodeObject, strAttr, type DecodedRecord } from "./decode.ts";
 import { daysBetween, sessionKeyOf } from "./index-core.ts";
 import { loadSessionMap, sessionKeyFromSummaryKey } from "./indexer.ts";
@@ -83,9 +77,10 @@ import { matchRecord, searchMatch, type MatchOrigin } from "./search-match.ts";
 import { chSearchUnavailable, decodeSearchCursor, encodeIndexCursor, foreignCursor, type IndexSearchPos } from "./search-cursor.ts";
 import { RecordCache, encodePosCursor, recordsAfter, windowHours } from "./session-read.ts";
 import { chCursorUnavailable, cursorOrigin, decodeIndexPosCursor } from "./get-cursors.ts";
-import { RAW_GATHER, TIMELINE_GATHER, leanInsights, pickSections, recordsPage, summaryPage, turnsPage, type PageRecord } from "./session-views.ts";
+import { RAW_GATHER, TIMELINE_GATHER, recordsPage, summaryPage, turnsPage, type PageRecord } from "./session-views.ts";
 import { discoverSignalPrefixes, getIndexJson, hourStartMs } from "./store-json.ts";
 import { pickTotals } from "./totals.ts";
+import { insightParts, insightsAnswer } from "./insights-answer.ts";
 import { agentOutcomes } from "./outcomes-query.ts";
 import { SpendGroups, agentListPage, spendDays, type SpendWhere } from "./list-spend.ts";
 import type { ReadBackends } from "./backends.ts";
@@ -608,8 +603,19 @@ export class Queries {
 
   async insights(raw: AgentInsightsInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<AgentInsightsOutput> {
     const input = AgentInsightsInputSchema.parse(raw);
+    const b = this.deps.backends;
+    if (b === undefined) return this.indexInsights(input, capBytes);
+    return b.router.runParts(
+      insightParts(input.sections),
+      this.pinned(input),
+      (i) => this.indexInsights(i, capBytes),
+      (i, signal) => b.clickhouse.insights(i, capBytes, signal),
+    );
+  }
+
+  private async indexInsights(raw: AgentInsightsInput, capBytes: number): Promise<AgentInsightsOutput> {
+    const input = AgentInsightsInputSchema.parse(raw);
     const w = this.window(input);
-    const offset = decodeCursor(input.cursor);
     const located = (await this.summariesOverlapping(w, input.tool === undefined ? AGENT_TOOLS : [input.tool])).filter(
       ({ summary: s }) =>
         (input.worktree === undefined || s.worktree === input.worktree) &&
@@ -643,60 +649,11 @@ export class Queries {
         mergeInto(overall, agg);
       }
     }
-    const rows: InsightsRow[] = [...groups.entries()]
-      .map(([key, g]) => {
-        const totals = aggTotals(g.agg);
-        const cat = costByCategory(g.agg);
-        return {
-          key,
-          sessions: g.sessions.size,
-          prompts: g.agg.prompts,
-          tool_calls: g.agg.tool_calls,
-          error_count: errorTotal(g.agg.errors),
-          totals,
-          cost_main_usd: cat.main.cost_usd,
-          cost_subagent_usd: cat.subagent.cost_usd,
-          cost_side_usd: cat.side.cost_usd,
-          cache_hit_rate: cacheHitRate(totals),
-          ttft_p50_ms: histQuantile(g.agg.ttft_ms, 0.5),
-          ttft_p90_ms: histQuantile(g.agg.ttft_ms, 0.9),
-          tool_failure_rate: toolFailureRate(g.agg),
-          tool_rejections: g.agg.errors.tool_rejected,
-          compactions: g.agg.compactions.count,
-          ...(input.row_insights ? { insights: pickSections(toInsights(g.agg), input.sections) } : {}),
-        };
-      })
-      .toSorted((a, b) => b.totals.cost_usd - a.totals.cost_usd || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-    const sortedCosts = turnCosts.toSorted((a, b) => a - b);
-    const quantile = (q: number): number | null => (sortedCosts.length === 0 ? null : (sortedCosts[Math.max(0, Math.ceil(q * sortedCosts.length) - 1)] ?? null));
-    const base = {
-      group_by: input.group_by,
-      from: new Date(w.from).toISOString(),
-      to: new Date(w.to).toISOString(),
-      overall: {
-        sessions: sessions.size,
-        prompts: overall.prompts,
-        totals: aggTotals(overall),
-        turns: { count: sortedCosts.length, cost_p50_usd: quantile(0.5), cost_p90_usd: quantile(0.9), cost_max_usd: sortedCosts.at(-1) ?? null },
-        insights: pickSections(toInsights(overall), input.sections),
-      },
-    };
-    const start = Math.min(offset, rows.length);
-    const slice = rows.slice(start, start + input.limit);
-    const page = (b: typeof base, items: InsightsRow[] = slice) =>
-      fitHead(items, capBytes, (p, consumed) => ({
-        ...b,
-        rows: p,
-        next_cursor: start + consumed < rows.length ? encodeCursor(start + Math.max(consumed, 1)) : null,
-      }));
-    // The overall lists give way when they would crowd out the rows; then the rows' own lists.
-    const full = page(base);
-    if (full.rows.length === slice.length && jsonBytes(full) <= capBytes) return full;
-    const leanBase = { ...base, overall: { ...base.overall, insights: leanInsights(base.overall.insights) } };
-    const lean = page(leanBase);
-    const best = jsonBytes(full) <= capBytes && full.rows.length >= lean.rows.length ? full : lean;
-    if (!input.row_insights || (best.rows.length > 0 && jsonBytes(best) <= capBytes)) return best;
-    return page(leanBase, slice.map((r) => (r.insights === undefined ? r : { ...r, insights: leanInsights(r.insights) })));
+    return insightsAnswer(
+      { group_by: input.group_by, from: w.from, to: w.to, groups, overall, sessions: sessions.size, turnCosts },
+      { sections: input.sections, row_insights: input.row_insights, limit: input.limit, offset: decodeCursor(input.cursor) },
+      capBytes,
+    );
   }
 
   /** `agent_outcomes`: PRs linked from sessions, with attributed cost and GitHub's outcome (outcomes-query.ts). */

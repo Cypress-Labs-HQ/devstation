@@ -25,6 +25,15 @@ export const SETTING_PATHS = [
   "read_path.backend.token_spend",
   "read_path.backend.telemetry_get",
   "read_path.backend.telemetry_search",
+  "read_path.backend.agent_insights.core",
+  "read_path.backend.agent_insights.cost",
+  "read_path.backend.agent_insights.subagents",
+  "read_path.backend.agent_insights.cache",
+  "read_path.backend.agent_insights.latency",
+  "read_path.backend.agent_insights.quality",
+  "read_path.backend.agent_insights.tools",
+  "read_path.backend.agent_insights.skills",
+  "read_path.backend.agent_insights.bash_commands",
   "notifications.enabled",
   "ports.daemon",
   "ports.otlp_http",
@@ -68,6 +77,11 @@ const backend = (tool: string): SettingMeta => ({
   ...live("mcp", `${tool} backend`, "choice", null, "index, clickhouse, or shadow (index answers, ClickHouse compared; see doctor). Needs clickhouse.enabled in config.json."),
   options: READ_BACKENDS,
 });
+/** agent_insights parts: ClickHouse serves a call only when every part it needs is on clickhouse. */
+const insightsBackend = (part: string, what: string): SettingMeta => ({
+  ...live("mcp", `agent_insights ${part} backend`, "choice", null, `${what}: index, clickhouse, or shadow. A call is served by ClickHouse only when core and every section it asks for are on clickhouse.`),
+  options: READ_BACKENDS,
+});
 const restart = (label: string, kind: SettingKind, help: string): SettingMeta => ({ group: "ports", label, kind, apply: "restart", unit: null, help });
 
 export const SETTING_FIELDS: Record<SettingPath, SettingMeta> = {
@@ -90,6 +104,15 @@ export const SETTING_FIELDS: Record<SettingPath, SettingMeta> = {
   "read_path.backend.token_spend": backend("token_spend"),
   "read_path.backend.telemetry_get": backend("telemetry_get"),
   "read_path.backend.telemetry_search": backend("telemetry_search"),
+  "read_path.backend.agent_insights.core": insightsBackend("core", "rows, overall counts and totals, turn costs"),
+  "read_path.backend.agent_insights.cost": insightsBackend("cost", "cost_split, top_sources"),
+  "read_path.backend.agent_insights.subagents": insightsBackend("subagents", "the subagents section"),
+  "read_path.backend.agent_insights.cache": insightsBackend("cache", "the cache section"),
+  "read_path.backend.agent_insights.latency": insightsBackend("latency", "the latency section"),
+  "read_path.backend.agent_insights.quality": insightsBackend("quality", "the quality section"),
+  "read_path.backend.agent_insights.tools": insightsBackend("tools", "the tools section"),
+  "read_path.backend.agent_insights.skills": insightsBackend("skills", "the skills section"),
+  "read_path.backend.agent_insights.bash_commands": insightsBackend("bash_commands", "the bash_commands section"),
   "notifications.enabled": live("notifications", "Notifications", "boolean", null, "In-app toasts and macOS notification banners for new warnings."),
   "ports.daemon": restart("Daemon (web UI, API, MCP)", "port", "The UI moves to this port after the restart."),
   "ports.otlp_http": restart("OTLP/HTTP (collector)", "port", "Agents and apps send telemetry here; agent settings name this port."),

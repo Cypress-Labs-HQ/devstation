@@ -1,7 +1,9 @@
 /** The parity diff and verdicts (parity.ts), shared by shadow mode and the parity harness. */
 import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
-import { SETTLE_MS, TOLERANCES, diffOutputs, verdict } from "../src/parity.ts";
+import { INSIGHT_PARTS, INSIGHT_SECTIONS, INSIGHT_SECTION_KEYS } from "@devstation/contracts";
+import { SETTLE_MS, TOLERANCES, diffOutputs, insightsPart, verdict } from "../src/parity.ts";
+import { HIST_BOUNDS, bucketFromBounds, bucketOf } from "../src/agg.ts";
 
 describe("diffOutputs", () => {
   it("property: a value never differs from its JSON copy", async () => {
@@ -53,5 +55,67 @@ describe("verdict", () => {
     expect(verdict("telemetry_list", a, { items: [item("live", live, 5), item("old", old, 2)] }, now).verdict).toBe("differed");
     expect(verdict("telemetry_list", { items: [item("old", old)] }, { items: [] }, now).verdict).toBe("differed");
     expect(verdict("telemetry_list", { items: [item("a", old), item("b", old)] }, { items: [item("b", old), item("a", old)] }, now).verdict).toBe("differed");
+  });
+});
+
+describe("agent_insights parts (M8)", () => {
+  const now = Date.parse("2026-06-01T12:00:00Z");
+  const old = iso(now - 2 * SETTLE_MS);
+  const answer = (o: { cost?: number; p50?: number; requests?: number; turns?: number; rowCost?: number }) => ({
+    from: old,
+    to: old,
+    rows: [{ key: "k", records: o.requests ?? 1, insights: { cost_split: { cost_main_usd: o.rowCost ?? 1 }, latency: { p50: o.p50 ?? 5 } } }],
+    overall: { records: o.requests ?? 1, turns: { count: o.turns ?? 1 }, insights: { cost_split: { cost_main_usd: o.cost ?? 1 }, latency: { p50: o.p50 ?? 5 } } },
+    next_cursor: null,
+  });
+
+  it("each section compares its own keys, overall and per row; core compares everything but the insights", () => {
+    const a = answer({});
+    expect(insightsPart("cost", a)).toEqual({ overall: { cost_split: { cost_main_usd: 1 } }, rows: [{ key: "k", insights: { cost_split: { cost_main_usd: 1 } } }] });
+    expect(insightsPart("core", a)).toEqual({ from: old, to: old, rows: [{ key: "k", records: 1 }], overall: { records: 1, turns: { count: 1 } }, next_cursor: null });
+    expect(verdict("agent_insights.latency", a, answer({ p50: 6 }), now).verdict).toBe("differed");
+    expect(verdict("agent_insights.cost", a, answer({ p50: 6 }), now).verdict).toBe("equal");
+    expect(verdict("agent_insights.core", a, answer({ p50: 6 }), now).verdict).toBe("equal");
+    expect(verdict("agent_insights.core", a, answer({ requests: 2 }), now).verdict).toBe("differed");
+    expect(verdict("agent_insights.cost", a, answer({ rowCost: 2 }), now).verdict).toBe("differed");
+    // an error answer is compared whole
+    expect(verdict("agent_insights.cost", { error: "x" }, { error: "x" }, now).verdict).toBe("equal");
+  });
+
+  it("costs within 1e-6 relative; a window at the live edge, or core's turns alone, are unsettled", () => {
+    expect(verdict("agent_insights.cost", answer({ cost: 100 }), answer({ cost: 100 + 5e-5 }), now).verdict).toBe("equal");
+    expect(verdict("agent_insights.cost", answer({ cost: 100 }), answer({ cost: 100.001 }), now).verdict).toBe("differed");
+    expect(verdict("agent_insights.core", answer({}), answer({ turns: 2 }), now).verdict).toBe("unsettled");
+    const live = { ...answer({}), to: iso(now - 1000) };
+    expect(verdict("agent_insights.latency", live, { ...live, overall: { ...live.overall, insights: { latency: { p50: 9 } } } }, now).verdict).toBe("unsettled");
+  });
+
+  it("the parts are core, then the insights sections; every section key belongs to one section", () => {
+    expect(INSIGHT_PARTS).toEqual(["core", ...INSIGHT_SECTIONS]);
+    const keys = INSIGHT_SECTIONS.flatMap((s) => INSIGHT_SECTION_KEYS[s]);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+});
+
+describe("histogram bounds (ClickHouse buckets, agg.ts)", () => {
+  it("HIST_BOUNDS[k] is the largest integer of bucket k: increasing, in bucket k, the next integer beyond", () => {
+    HIST_BOUNDS.forEach((b, k) => {
+      expect(bucketOf(b), String(k)).toBeLessThanOrEqual(k);
+      // (the last is 2^53, where b + 1 is b)
+      if (k < HIST_BOUNDS.length - 1) expect(bucketOf(b + 1), String(k)).toBeGreaterThan(k);
+      if (k > 0) expect(b).toBeGreaterThanOrEqual(HIST_BOUNDS[k - 1] ?? 0);
+    });
+    expect(HIST_BOUNDS.at(-1)).toBeGreaterThanOrEqual(2 ** 53);
+  });
+
+  it("property: bucketFromBounds finds bucketOf from any estimate at most 2 off", async () => {
+    await fc.assert(
+      fc.property(fc.oneof(fc.integer({ min: 0, max: 5_000_000 }), fc.double({ min: 0, max: 2 ** 53, noNaN: true }).map(Math.floor), fc.constantFrom(...HIST_BOUNDS)), fc.integer({ min: -2, max: 2 }), fc.boolean(), (v0, off, above) => {
+        const v = above ? v0 + 1 : v0;
+        const k = bucketOf(v);
+        expect(bucketFromBounds(v, Math.max(0, k + off))).toBe(k);
+      }),
+      { numRuns: 2000 },
+    );
   });
 });

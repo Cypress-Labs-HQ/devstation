@@ -3,7 +3,7 @@
  * diff with per-field numeric tolerances, and per-tool verdicts. Shadow mode (`backends.ts`) and the
  * parity harness (read-path/test/parity) both use it, so "equal" means the same thing in both.
  */
-import type { BackendTool } from "@devstation/contracts";
+import { INSIGHT_PARTS, INSIGHT_SECTION_KEYS, insightPartOf, insightsBackendTool, type BackendTool, type InsightPart } from "@devstation/contracts";
 import { comparableGet } from "./parity-get.ts";
 
 /** A numeric field allowed to differ by `rel` (relative to the larger magnitude) or `abs`. */
@@ -29,20 +29,50 @@ export interface Diff {
  * telemetry_get also normalizes keys, summary stages, same-millisecond order, page cuts and raw
  * records before the diff (`parity-get.ts`); telemetry_search its matches (`normalizeSearch`).
  */
+/** agent_insights: every USD field (`cost_usd`, `cost_main_usd`, `cost_p50_usd`, …). */
+const INSIGHTS_COST: readonly Tolerance[] = [{ path: /(^|[._])cost(_[a-z0-9]+)?_usd$/, rel: 1e-6, abs: 1e-9 }];
+
 export const TOLERANCES: Readonly<Record<BackendTool, readonly Tolerance[]>> = {
   token_spend: [{ path: /(^|\.)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
   telemetry_list: [{ path: /(^|\.)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
   telemetry_get: [{ path: /(^|\.|_)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
   telemetry_search: [],
+  ...(Object.fromEntries(INSIGHT_PARTS.map((p) => [insightsBackendTool(p), INSIGHTS_COST])) as Record<`agent_insights.${InsightPart}`, readonly Tolerance[]>),
 };
 
 /** The differences between two answers of `tool`, after its documented normalization (shadow mode and the harness). */
 export function diffAnswers(tool: BackendTool, index: unknown, clickhouse: unknown, max = 50): Diff[] {
-  const [a, b] = tool === "telemetry_get" ? comparableGet(index, clickhouse) : tool === "telemetry_search" ? [normalizeSearch(index), normalizeSearch(clickhouse)] : [index, clickhouse];
+  const part = insightPartOf(tool);
+  const [a, b] =
+    part !== null ? [insightsPart(part, index), insightsPart(part, clickhouse)]
+    : tool === "telemetry_get" ? comparableGet(index, clickhouse)
+    : tool === "telemetry_search" ? [normalizeSearch(index), normalizeSearch(clickhouse)]
+    : [index, clickhouse];
   return diffOutputs(a, b, TOLERANCES[tool], max);
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// ---------------------------------------------------------------- agent_insights
+
+const withoutKey = (o: Record<string, unknown>, k: string): Record<string, unknown> => Object.fromEntries(Object.entries(o).filter(([x]) => x !== k));
+const pickKeys = (o: unknown, keys: readonly string[]): unknown => (isObj(o) ? Object.fromEntries(keys.filter((k) => k in o).map((k) => [k, o[k]])) : o);
+
+/**
+ * The slice of an agent_insights answer one part owns (shadow compares each part on its own): `core`
+ * is the answer without any insights (rows, overall counts, totals, turns, paging); a section is its
+ * insights keys, overall and per row (rows by key). An error answer is compared whole.
+ */
+export function insightsPart(part: InsightPart, o: unknown): unknown {
+  if (!isObj(o) || !isObj(o.overall) || !Array.isArray(o.rows)) return o;
+  const rows: unknown[] = o.rows;
+  if (part === "core") return { ...o, overall: withoutKey(o.overall, "insights"), rows: rows.map((r) => (isObj(r) ? withoutKey(r, "insights") : r)) };
+  const keys = INSIGHT_SECTION_KEYS[part];
+  return {
+    overall: pickKeys(o.overall.insights, keys),
+    rows: rows.map((r) => (isObj(r) ? { key: r.key, ...(isObj(r.insights) ? { insights: pickKeys(r.insights, keys) } : {}) } : r)),
+  };
+}
 const bare = (path: string): string => path.replaceAll(/\[\d+\]/g, "");
 
 function withinTolerance(path: string, a: number, b: number, tolerances: readonly Tolerance[]): boolean {
@@ -146,6 +176,8 @@ const recent = (i: ListItemLike | undefined, horizon: number): boolean => typeof
  *   `SETTLE_MS` on either side. A recent session also moves the order and can push a settled one off
  *   the page, so with one, order and presence differences are unsettled too.
  * - token_spend: the window ends within `SETTLE_MS` of now.
+ * - agent_insights (each part): the same; and for core, a difference only in `overall.turns` (a turn
+ *   that started in the window is costed whole, and may still be running).
  * - telemetry_get: the session's last record (`latestMs`, from the caller; the summary's own
  *   `last_seen_at` on either side) is within `SETTLE_MS` of now.
  * - telemetry_search: every match found on one side only (after normalizing) is newer than `SETTLE_MS`.
@@ -159,6 +191,12 @@ export function verdict(tool: BackendTool, index: unknown, clickhouse: unknown, 
     return { verdict: seen.some((x) => x >= horizon) ? "unsettled" : "differed", diffs };
   }
   if (tool === "telemetry_search") return { verdict: searchSettled(index, clickhouse, horizon) ? "differed" : "unsettled", diffs };
+  if (insightPartOf(tool) !== null) {
+    // Turn costs are whole turns: a turn that started in the window may still be running.
+    const to = isObj(index) && typeof index.to === "string" ? Date.parse(index.to) : Number.NaN;
+    const turnsOnly = insightPartOf(tool) === "core" && diffs.every((d) => d.path.startsWith("overall.turns."));
+    return { verdict: Number.isNaN(to) || to >= horizon || turnsOnly ? "unsettled" : "differed", diffs };
+  }
   if (tool === "token_spend") {
     const to = isObj(index) && typeof index.to === "string" ? Date.parse(index.to) : Number.NaN;
     return { verdict: Number.isNaN(to) || to >= horizon ? "unsettled" : "differed", diffs };
