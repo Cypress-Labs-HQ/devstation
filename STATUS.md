@@ -1169,3 +1169,9 @@ stored index object changed). Nothing was run against the real HOME or the live 
     file), runs no command, needs no store and writes nothing to the state dir or HOME.
   - **Still open:** other commands ignore unknown flags the same way. `devstation reap --help` runs a
     real reap, and `worktree rm <id> --help` removes the worktree. They were left unchanged here.
+
+## CLI: `--help` never runs a command (2027-01-01)
+
+- No command handled `--help`/`-h`: they were parsed as unknown flags and ignored, so `reap --help` reaped, `worktree rm <id> --help` removed and `outcomes backfill --help` ran a real backfill.
+- `runCli` now checks for `--help`/`-h` before anything else (before config load, daemon calls or exec) and prints the usage (the outcomes usage for `outcomes …`), exit 0.
+- Verified: `daemon.test.ts` runs every command with `--help` and `-h` and asserts usage on stdout, no daemon call, no exec, nothing written to the state dir or HOME. It failed before the fix (`reap --help` called the daemon).

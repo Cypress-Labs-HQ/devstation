@@ -125,7 +125,17 @@ function outcomesHelp(words: readonly string[], flags: Parsed["flags"]): boolean
   return false;
 }
 
+/** True when the arguments ask for help. Checked before anything else runs, so `--help` never
+ * reaches a command: without it, `reap --help` would reap and `worktree rm <id> --help` would remove. */
+export function wantsHelp(argv: readonly string[]): boolean {
+  return argv.some((a) => a === "--help" || a === "-h");
+}
+
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
+  if (wantsHelp(argv)) {
+    io.out(argv[0] === "outcomes" ? OUTCOMES_USAGE : USAGE);
+    return EXIT.ok;
+  }
   const { words, flags } = parseArgs(argv);
   const config = loadConfig(stateDir(io.env));
   const base = `http://127.0.0.1:${config.ports.daemon}`;

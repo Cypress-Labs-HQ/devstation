@@ -332,6 +332,35 @@ describe("cli", () => {
     }
   });
 
+  it("--help / -h on any command prints usage and exits 0 without doing anything (no reap, no worktree rm, no install)", async () => {
+    const commands = [
+      ["reap"], ["reap", "--dry-run"], ["worktree", "rm", "wt-1"], ["worktree", "create", "b"], ["worktree", "keep", "wt-1"],
+      ["db", "reset", "wt-1"], ["install"], ["up"], ["down"], ["agents", "setup"], ["repo", "add", "."], ["index", "rebuild"],
+      ["telemetry", "purge", "--older-than", "1", "--yes"], ["e2e"], ["open"], ["status"], [],
+    ];
+    for (const cmd of commands) {
+      for (const flag of ["--help", "-h"]) {
+        const argv = [...cmd, flag];
+        const state = tmp();
+        const home = tmp();
+        const calls: { url: string; body: unknown }[] = [];
+        const ran: string[][] = [];
+        const exec: Exec = (c, args) => {
+          ran.push([c, ...args]);
+          return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+        };
+        const io = { ...fakeIo(state, home, calls), exec, store: () => { throw new Error("no store for --help"); } };
+        expect(await runCli(argv, io), argv.join(" ")).toBe(0);
+        expect(io.outs.join("\n"), argv.join(" ")).toMatch(/^usage: devstation /);
+        expect(io.errs, argv.join(" ")).toEqual([]);
+        expect(calls, argv.join(" ")).toEqual([]);
+        expect(ran, argv.join(" ")).toEqual([]);
+        expect(fs.readdirSync(state), argv.join(" ")).toEqual([]);
+        expect(fs.readdirSync(home), argv.join(" ")).toEqual([]);
+      }
+    }
+  });
+
   it("outcomes: an unknown flag, a value on --dry-run or an unknown subcommand is a usage error (exit 2) and does nothing", async () => {
     for (const argv of [
       ["outcomes", "backfill", "--bogus"],
