@@ -240,9 +240,18 @@ function bool(rec: DecodedRecord, key: string): boolean | null {
   return null;
 }
 
+/**
+ * A `devstation.*` tag as ClickHouse reads it (ch-sql.ts): the record's value, else the resource's,
+ * each as text (ClickHouse stores every attribute as a string) and skipped when empty.
+ */
 function contextOf(rec: DecodedRecord, key: string): string | null {
-  const v = rec.attributes[key] ?? rec.resource[key];
-  return typeof v === "string" && v !== "" ? v : null;
+  return scalarText(rec.attributes[key]) ?? scalarText(rec.resource[key]);
+}
+
+function scalarText(v: unknown): string | null {
+  if (typeof v === "string") return v === "" ? null : v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  return null;
 }
 
 // ---------------------------------------------------------------- session id and event names

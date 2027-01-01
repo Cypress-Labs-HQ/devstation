@@ -113,6 +113,21 @@ describe("token normalization against the recorded fixtures", () => {
     expect(row?.cost_usd).toBe(0);
   });
 
+  it("the worktree and repo tags read as ClickHouse reads them: the record's value as text when not empty, else the resource's", () => {
+    const rec = recordsOf("claude-code").find(({ rec: r }) => tokenRow("claude-code", r, "k") !== null);
+    expect(rec).toBeDefined();
+    if (rec === undefined) return;
+    const withTags = (attrs: Record<string, unknown>, resource: Record<string, unknown>): DecodedRecord => ({
+      ...rec.rec,
+      attributes: { ...rec.rec.attributes, ...attrs },
+      resource: { ...rec.rec.resource, ...resource },
+    });
+    const numeric = tokenRow("claude-code", withTags({ "devstation.worktree": 0, "devstation.repo": true }, {}), "k");
+    expect([numeric?.worktree, numeric?.repo]).toEqual(["0", "true"]);
+    const empty = tokenRow("claude-code", withTags({ "devstation.worktree": "", "devstation.repo": "" }, { "devstation.worktree": "wt-r", "devstation.repo": "repo-r" }), "k");
+    expect([empty?.worktree, empty?.repo]).toEqual(["wt-r", "repo-r"]);
+  });
+
   it("only api_request / response.completed records yield rows (spans carrying tokens are not counted)", () => {
     for (const tool of ["claude-code", "codex"] as const) {
       for (const { key, rec } of recordsOf(tool)) {
