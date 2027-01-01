@@ -3,7 +3,8 @@
  * Go 1.21), ported line for line. It is not stable, but it is deterministic, and the ClickHouse
  * exporter sorts every attribute map with it (clickhouse-go `orderedmap.CollectN`): a map with a
  * repeated key holds the repeats in the order this sort leaves them, and the record hash sees that
- * order. A stable sort agrees up to 12 entries (insertion sort) and can differ above.
+ * order. A stable sort agrees up to 12 entries (insertion sort) and can differ above. Shared: the
+ * ingest mapping (ch-rows.ts) and read-path's parity projection (parity-get.ts) both model the exporter.
  */
 type Cmp<E> = (a: E, b: E) => number;
 

@@ -1,4 +1,4 @@
-/** The port of Go's `slices.SortFunc` the record mapping sorts attribute maps with. */
+/** The port of Go's `slices.SortFunc` the record mapping (ingest ch-rows.ts) sorts attribute maps with. */
 import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
 import { goSortFunc } from "../src/go-sort.ts";

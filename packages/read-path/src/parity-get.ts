@@ -19,12 +19,12 @@
  *   not compared (timeline, raw).
  * - Raw records: ClickHouse keeps what the exporter stores (`ch-records.ts`), so both records are
  *   compared as that projection: attribute values as text, the record time after the time fix, ids in
- *   lowercase hex without all-zero ids, a repeated attribute key once with its last value; `observedTimeUnixNano`, `eventName`, dropped counts and span
+ *   lowercase hex without all-zero ids, a repeated attribute key once with its last value in the exporter's (Go-sorted) order; `observedTimeUnixNano`, `eventName`, dropped counts and span
  *   flags left out. Resource attributes are compared as text too.
  * - Turns: exact (both backends run the same turn and prompt code over the same records, so the Codex
  *   prompt is found within `PROMPT_SLACK_MS` of the turn start on both); offsets are shared cursors.
  */
-import { AGENT_IDENTITY_ATTRS, anyValueToJs, eventTimestampNanos, EVENT_TIMESTAMP_ATTR, type PartialInsights } from "@devstation/contracts";
+import { AGENT_IDENTITY_ATTRS, anyValueToJs, eventTimestampNanos, EVENT_TIMESTAMP_ATTR, goSortFunc, type PartialInsights } from "@devstation/contracts";
 import { leanInsights } from "./session-views.ts";
 
 /** How far apart the hours of two keys of the same record may be (the collector's write hour is ±1 h off the record's hour). */
@@ -128,15 +128,20 @@ function jsonText(v: unknown): string {
 
 const IDENTITY = new Set(AGENT_IDENTITY_ATTRS);
 const sortPairs = (p: [string, string][]): [string, string][] => p.toSorted(([ka, va], [kb, vb]) => (ka === kb ? (va < vb ? -1 : va > vb ? 1 : 0) : ka < kb ? -1 : 1));
+/** UTF-8 byte order, as Go sorts map keys (ingest ch-rows.ts `byUtf8`). */
+const byUtf8 = (a: string, b: string): number => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+
 /**
  * An OTLP KeyValue list as sorted (key, text) pairs, identity keys left out. A key repeated in the list
- * (Codex sends `thread.id` and `outcome` twice on some spans) is one map entry in ClickHouse, holding
- * the last value, as the exporter reads it.
+ * (Codex sends `thread.id` and `outcome` twice on some spans) reads back from ClickHouse as one entry,
+ * the last in the order the exporter wrote the map: sorted by key with Go's unstable sort (after the
+ * identity keys are dropped), which keeps the wire order up to 12 entries and can reorder the repeats
+ * above (live: 3 Codex spans with more than 12 attributes).
  */
 function pairs(kvs: unknown): [string, string][] {
-  const last = new Map<string, string>();
-  for (const kv of arr(kvs)) if (isObj(kv) && typeof kv.key === "string" && !IDENTITY.has(kv.key)) last.set(kv.key, valueText(anyValueToJs(isObj(kv.value) ? kv.value : undefined)));
-  return sortPairs([...last]);
+  const list: [string, string][] = [];
+  for (const kv of arr(kvs)) if (isObj(kv) && typeof kv.key === "string" && !IDENTITY.has(kv.key)) list.push([kv.key, valueText(anyValueToJs(isObj(kv.value) ? kv.value : undefined))]);
+  return sortPairs([...new Map(goSortFunc(list, ([a], [b]) => byUtf8(a, b)))]);
 }
 const hexId = (v: unknown): string => (/^0*$/.test(str(v)) ? "" : str(v).toLowerCase());
 const num = (v: unknown, names: readonly string[] = []): number => {

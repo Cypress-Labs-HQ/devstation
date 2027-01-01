@@ -132,6 +132,17 @@ describe("raw records", () => {
     expect(projectRawRecord("traces", rec([["thread.id", "1"], ["thread.id", "2"]]))).not.toEqual(projectRawRecord("traces", rec([["thread.id", "1"]])));
   });
 
+  it("a repeated key keeps its last value in the exporter's order: Go's unstable sort by key, which can reorder the repeats above 12 entries (live: Codex thread.id)", () => {
+    // 14 entries, `d` three times: Go's pdqsort leaves "first" last among the d's.
+    const keys = ["d", "a", "b", "c", "d", "e", "d", "f", "g", "h", "i", "j", "k", "l"];
+    const values = ["first", "a", "b", "c", "middle", "e", "second", "f", "g", "h", "i", "j", "k", "l"];
+    const wire = rec(keys.map((k, i): [string, string] => [k, values[i] ?? ""]));
+    const exported = rec(keys.map((k, i): [string, string] => [k, values[i] ?? ""]).filter(([k]) => k !== "d").concat([["d", "first"]]));
+    expect(projectRawRecord("traces", wire)).toEqual(projectRawRecord("traces", exported));
+    // Up to 12 entries the sort keeps the wire order: the last on the wire.
+    expect(projectRawRecord("traces", rec([["d", "first"], ["a", "a"], ["d", "second"]]))).toEqual(projectRawRecord("traces", rec([["a", "a"], ["d", "second"]])));
+  });
+
   it("a log without its own time compares at its event.timestamp when valid (the time fix), else its observed time", () => {
     const base = { attributes: [{ key: "event.timestamp", value: { stringValue: "2026-11-02T10:00:00.123Z" } }], observedTimeUnixNano: "9" };
     expect(projectRawRecord("logs", base).time).toBe(`${Date.parse("2026-11-02T10:00:00.123Z")}000000`);

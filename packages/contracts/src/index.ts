@@ -18,3 +18,4 @@ export * from "./modules.ts";
 export * from "./errors.ts";
 export * from "./outcomes.ts";
 export * from "./backends.ts";
+export * from "./go-sort.ts";

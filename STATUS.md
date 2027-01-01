@@ -1577,7 +1577,7 @@ but with `\u2028`/`\u2029` escaped), observed time for logs without `timeUnixNan
 ""), Go enum names, unsigned `Duration`, `EventName`, `ScopeAttributes` last. Findings from the real exporter:
 - **Map keys are sorted.** The exporter builds attribute maps with clickhouse-go's `orderedmap.CollectN`, which
   sorts with Go's `slices.SortFunc`: byte order, and *not stable*, so a repeated key's values come out in pdqsort's
-  order. `packages/ingest/src/go-sort.ts` ports it line for line (cross-checked against Go 1.26's binary on 4,000
+  order. `packages/contracts/src/go-sort.ts` (in ingest until the live parity sweep) ports it line for line (cross-checked against Go 1.26's binary on 4,000
   inputs up to 1,904 elements, 0 mismatches; two Go-printed vectors pinned in `go-sort.test.ts`).
 - Identity keys (`AGENT_IDENTITY_ATTRS`, moved to contracts) are dropped from resource, scope, record and span-event
   attributes; `clickhouseRedactProcessor()` is the same redaction as a collector transform for M3.

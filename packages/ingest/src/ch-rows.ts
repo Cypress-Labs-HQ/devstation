@@ -22,8 +22,7 @@
  *   end minus start in unsigned 64-bit arithmetic;
  * - `SpanKind` and `StatusCode` are Go's enum names ("Internal", "Error").
  */
-import { AGENT_IDENTITY_ATTRS, EVENT_TIMESTAMP, EVENT_TIMESTAMP_ATTR, eventTimestampNanos } from "@devstation/contracts";
-import { goSortFunc } from "./go-sort.ts";
+import { AGENT_IDENTITY_ATTRS, EVENT_TIMESTAMP, EVENT_TIMESTAMP_ATTR, eventTimestampNanos, goSortFunc } from "@devstation/contracts";
 
 /** An attribute map as ordered key/value pairs: order and duplicates are part of the row. */
 export type Pairs = (readonly [string, string])[];
