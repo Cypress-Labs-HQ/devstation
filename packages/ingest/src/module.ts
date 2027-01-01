@@ -42,7 +42,7 @@ import {
   writeReplayMarker,
   type ChPurged,
 } from "./ch-sync.ts";
-import { CLICKHOUSE, httpChClient, loadClickHouseSecrets, readWriterPassword, type ChClient, type ClickHouseSecrets } from "./clickhouse.ts";
+import { CLICKHOUSE, clickhouseServerXml, clickhouseUsersXml, httpChClient, loadClickHouseSecrets, readWriterPassword, type ChClient, type ClickHouseSecrets } from "./clickhouse.ts";
 import { CONTAINER, renderCollectorConfig, usesLocalStore } from "./collector.ts";
 import { Compose, DEFAULT_COMPOSE_PROJECT_ENV, execFileRunner, isPortFree, publishedPorts, type Exec, type PortPublisher } from "./docker.ts";
 import { DEFAULT_PROJECT, SERVICES, VOLUMES, archiveServices, renderCompose, usesLocalQueue } from "./compose.ts";
@@ -475,6 +475,17 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
       if (r.code !== 0) problem = `docker compose up ${SERVICES.clickhouse} failed (${r.code}): ${r.stderr.trim()}`;
     }
     if (problem === null) {
+      // Compose recreates a container when its service definition changes, not when an inline
+      // `configs.content` does (its config hash covers the service only), so a running ClickHouse keeps
+      // the users and server files it was created with: recreate it, alone, when they are not the rendered ones.
+      const stale = await clickhouseStaleConfigs(secrets);
+      if (stale.length > 0) {
+        deps.log.info("clickhouse config changed; recreating the clickhouse container", { files: stale });
+        const r = await compose.run(["up", "-d", "--wait", "--wait-timeout", waitSecs, "--no-deps", "--force-recreate", SERVICES.clickhouse], upTimeoutMs);
+        if (r.code !== 0) problem = `docker compose up --force-recreate ${SERVICES.clickhouse} failed (${r.code}): ${r.stderr.trim()}`;
+      }
+    }
+    if (problem === null) {
       try {
         const client = clickhouse(secrets);
         const migrations = loadMigrations(MIGRATIONS_DIR);
@@ -501,6 +512,26 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     }
     clickhouseProblem = problem;
     if (problem !== null) deps.log.warn("clickhouse not ready; the archive path is unaffected", { error: problem });
+  }
+
+  /**
+   * The config files in the running ClickHouse container that differ from the rendered ones (paths
+   * only; the users file holds password hashes). A file that cannot be read says nothing: none stale.
+   */
+  async function clickhouseStaleConfigs(secrets: ClickHouseSecrets): Promise<string[]> {
+    const stale: string[] = [];
+    for (const [file, want] of [
+      [CLICKHOUSE.serverConfigPath, clickhouseServerXml()],
+      [CLICKHOUSE.usersConfigPath, clickhouseUsersXml(secrets)],
+    ] as const) {
+      const r = await compose.run(["exec", "-T", SERVICES.clickhouse, "cat", file], 30_000);
+      if (r.code !== 0) {
+        deps.log.warn("clickhouse config not readable in its container; not recreating it", { file, code: r.code });
+        return [];
+      }
+      if (r.stdout.trimEnd() !== want.trimEnd()) stale.push(file);
+    }
+    return stale;
   }
 
   /**

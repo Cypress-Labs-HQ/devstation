@@ -1809,3 +1809,40 @@ telemetry_sql reads only agent_ro's password (`readAgentRoPassword`), so a pre-M
 (applies 004 with no replay; as after any applied migration, up restarts the collector; the tool appears on the
 next MCP session). Rollback: `mcp.sql_enabled=false` (Settings, live) hides the tool; the views can
 stay.
+
+## Fix: `devstation up` recreates ClickHouse when its config changed (2027-01-01, branch `fix/clickhouse-recreate`)
+
+**Bug (live M3 upgrade).** `devstation up` rendered the compose file with the new `otel_writer` user, but the running
+ClickHouse container (from M1/M2) was left as it was: its `users.d/devstation.xml` had no `otel_writer`, and every
+export failed with `code: 516 … Authentication failed` (the exporter's disk queue held the data). Repaired live by
+hand with `up -d --no-deps --force-recreate --wait clickhouse`.
+
+**Cause: Compose does not recreate for a changed inline `configs.content`.** Its `ServiceHash`
+([compose v5.3.0 `pkg/compose/hash.go`](https://github.com/docker/compose/blob/v5.3.0/pkg/compose/hash.go)) hashes
+the service's own definition (image, environment, ports, the config *references*); the top-level `configs:`
+content is not part of it. Checked on this Mac's Compose 5.3.0 with a throwaway project: after changing only a
+config's content, `up -d` kept the same container and the same `com.docker.compose.config-hash`, and the file in
+the container still held the old content; `--force-recreate` applied it. The collector had the same gap and already
+had its fix (force-recreate when `collector.yaml` changed).
+
+**Fix** (`ingest/src/module.ts`, `clickhouseUp`): after `up -d --wait clickhouse`, the rendered server and users
+files are compared with the files in the running container (`compose exec -T clickhouse cat …`; paths are logged,
+never contents). If any differs: `up -d --wait --no-deps --force-recreate clickhouse`, ClickHouse only. A changed
+image or service definition is already recreated by Compose itself. A file that cannot be read means no recreate;
+all of it is best-effort and never throws (a failed recreate is kept for `doctor`). Reading the container rather
+than a stamp file also covers containers recreated by hand and stacks from before this fix.
+
+**Supervisor and daemon restart.** Neither applies a new ClickHouse config, by design: the supervisor repairs with
+`docker compose up -d --no-recreate` (start-only) on the existing compose file, names only the archive services,
+and runs the full bring-up only when no compose file exists; a daemon restart does not re-render. A new config
+(users, server XML, collector) reaches the containers only through `devstation up`. A colima restart restarts the
+containers as they were.
+
+**Tests.** Unit (`module.test.ts`; the fake Compose keeps a ClickHouse container's files as real Compose does):
+unchanged config → no recreate over two `up`s; an M2-era users file → one `--no-deps --force-recreate clickhouse`
+and the file then has `otel_writer`; a rotated password in `clickhouse.json` → one more, then none; no archive
+service is ever force-recreated; unreadable files → no recreate, no throw. Int (`clickhouse-recreate.int.test.ts`,
+throwaway stack): ClickHouse recreated with M2-era users rejects `otel_writer` (516); a plain `compose up` keeps the
+container and the rejection; the M3 `up` recreates ClickHouse alone (archive services and collector keep their
+container ids), `otel_writer` authenticates, and a live OTLP record is in ClickHouse in about 10 s. On main's
+`module.ts` the same test fails (ClickHouse container id unchanged).

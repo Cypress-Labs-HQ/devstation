@@ -13,6 +13,7 @@ import {
   type Notification,
 } from "@devstation/contracts";
 import { MemoryStore } from "@devstation/store";
+import { parse } from "yaml";
 import { agentsSetup } from "../src/agents.ts";
 import type { Exec } from "../src/docker.ts";
 import { createIngestModule, parsePrometheus, type IngestOptions } from "../src/module.ts";
@@ -20,7 +21,7 @@ import { renderCollectorConfig } from "../src/collector.ts";
 import { renderCompose } from "../src/compose.ts";
 import { lifecycleRules } from "../src/retention.ts";
 import { MIGRATIONS_DIR, latestVersion, loadMigrations } from "../src/ch-migrate.ts";
-import { loadClickHouseSecrets, type ChClient } from "../src/clickhouse.ts";
+import { CLICKHOUSE, loadClickHouseSecrets, type ChClient } from "../src/clickhouse.ts";
 import { RAW_TABLES } from "../src/ch-replay.ts";
 import { logLine, logRows } from "../src/ch-rows.ts";
 import { CATCH_UP_MARGIN_MS, readReplayMarker, writeReplayMarker } from "../src/ch-sync.ts";
@@ -41,6 +42,14 @@ interface Harness {
   nonDocker: Set<number>;
   /** Services whose `compose up` fails (their health wait times out). */
   failUp: Set<string>;
+  /**
+   * The config files inside the ClickHouse container, as real Compose sets them: from the compose file
+   * when the container is created or force-recreated, never when `up` finds it running (Compose does not
+   * recreate for a changed inline `configs.content`). `exec -T clickhouse cat <path>` reads them.
+   */
+  chFiles: Map<string, string>;
+  /** `exec` into ClickHouse fails (e.g. the container is gone). */
+  chExecFails: { value: boolean };
   opts: IngestOptions;
 }
 
@@ -65,6 +74,16 @@ function harness(configInput: DevstationConfigInput = {}, over: Partial<IngestOp
   const foreign: Harness["foreign"] = [];
   const nonDocker = new Set<number>();
   const failUp = new Set<string>();
+  const chFiles = new Map<string, string>();
+  const chExecFails = { value: false };
+  /** The ClickHouse config files the compose file on disk renders. */
+  const renderedChFiles = (): Map<string, string> => {
+    const doc = parse(fs.readFileSync(path.join(dir, STATE_FILES.compose), "utf8")) as { configs: Record<string, { content: string }> };
+    return new Map([
+      [CLICKHOUSE.serverConfigPath, doc.configs.clickhouse_server?.content ?? ""],
+      [CLICKHOUSE.usersConfigPath, doc.configs.clickhouse_users?.content ?? ""],
+    ]);
+  };
   const ownPorts = (svc: string): number[] =>
     ({
       collector: [config.ports.otlp_http, config.ports.otlp_grpc],
@@ -87,8 +106,16 @@ function harness(configInput: DevstationConfigInput = {}, over: Partial<IngestOp
       const rows = [...running].map((s) => JSON.stringify({ Service: s, State: "running", Health: "healthy" }));
       return Promise.resolve({ code: 0, stdout: rows.join("\n"), stderr: "" });
     }
+    if (cmd === "docker" && a.includes(` exec -T ${CLICKHOUSE.service} cat `)) {
+      const content = chFiles.get(args.at(-1) ?? "");
+      if (chExecFails.value || !running.has(CLICKHOUSE.service) || content === undefined) return Promise.resolve({ code: 1, stdout: "", stderr: "service not running" });
+      return Promise.resolve({ code: 0, stdout: content, stderr: "" });
+    }
     if (cmd === "docker" && a.includes(" up -d")) {
-      const named = args.slice(args.indexOf("--wait-timeout") + 2);
+      const named = args.slice(args.indexOf("--wait-timeout") + 2).filter((x) => !x.startsWith("--"));
+      if (named.includes(CLICKHOUSE.service) && !failUp.has(CLICKHOUSE.service) && (!running.has(CLICKHOUSE.service) || args.includes("--force-recreate"))) {
+        for (const [k, v] of renderedChFiles()) chFiles.set(k, v);
+      }
       const failing = named.find((s) => failUp.has(s));
       if (failing !== undefined) return Promise.resolve({ code: 1, stdout: "", stderr: `container ds-unit-${failing}-1 is unhealthy` });
       for (const s of named.length > 0 ? named : ["rustfs", "postgres", "elasticmq", ...(config.clickhouse.enabled ? ["clickhouse"] : []), "collector"]) running.add(s);
@@ -153,7 +180,7 @@ function harness(configInput: DevstationConfigInput = {}, over: Partial<IngestOp
     probeTimeoutMs: 500,
     ...over,
   };
-  return { deps, store, calls, notes, running, collectorUp, foreign, nonDocker, failUp, opts };
+  return { deps, store, calls, notes, running, collectorUp, foreign, nonDocker, failUp, chFiles, chExecFails, opts };
 }
 
 const composeCalls = (h: Harness): string[] => h.calls.filter((c) => c[1] === "compose").map((c) => c.slice(2).join(" "));
@@ -720,6 +747,47 @@ describe("ClickHouse M3: catch-up from the archive at up", () => {
     const before = composeCalls(h).length;
     await m.up();
     expect(composeCalls(h).slice(before).some((c) => c.includes("restart"))).toBe(false);
+  });
+
+  it("recreates ClickHouse, and only ClickHouse, when the config in its container is not the rendered one; not when it is", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: chFor(h) });
+    const recreates = (): string[] => composeCalls(h).filter((c) => c.includes("--force-recreate"));
+    const upAndSettle = async (): Promise<void> => {
+      await m.up();
+      await m.clickhouseCatchUp();
+    };
+    await upAndSettle();
+    await upAndSettle();
+    // Unchanged config: Compose leaves the running container, and so does up.
+    expect(recreates()).toEqual([]);
+
+    // A container from before M3: its users file has no otel_writer (the live deploy bug).
+    h.chFiles.set(CLICKHOUSE.usersConfigPath, "<clickhouse><users><devstation/></users></clickhouse>");
+    await upAndSettle();
+    expect(recreates()).toHaveLength(1);
+    expect(recreates()[0]).toMatch(/up -d --wait --wait-timeout \d+ --no-deps --force-recreate clickhouse$/);
+    expect(h.chFiles.get(CLICKHOUSE.usersConfigPath)).toContain(CLICKHOUSE.users.collector);
+
+    // A changed password in clickhouse.json changes the users file: recreated once, then left alone.
+    const secretsFile = path.join(dir, STATE_FILES.clickhouseSecrets);
+    fs.writeFileSync(secretsFile, JSON.stringify({ ...(JSON.parse(fs.readFileSync(secretsFile, "utf8")) as Record<string, string>), agent_ro_password: "rotated-example" }));
+    await upAndSettle();
+    await upAndSettle();
+    expect(recreates()).toHaveLength(2);
+    // Never an archive service.
+    expect(recreates().every((c) => c.endsWith(" clickhouse"))).toBe(true);
+  });
+
+  it("a ClickHouse whose files cannot be read: up goes on without recreating it and without throwing", async () => {
+    const h = harness({ clickhouse: { enabled: true } });
+    const m = createIngestModule(h.deps, { ...h.opts, clickhouseClient: chFor(h) });
+    await m.up();
+    await m.clickhouseCatchUp();
+    h.chFiles.set(CLICKHOUSE.usersConfigPath, "stale");
+    h.chExecFails.value = true;
+    expect((await m.up()).running).toBe(true);
+    expect(composeCalls(h).some((c) => c.includes("--force-recreate"))).toBe(false);
   });
 
   it("a down ClickHouse at up: the archive path is unaffected and no catch-up runs", async () => {
