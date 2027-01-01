@@ -13,8 +13,10 @@
  * (as an error) in shadow mode.
  *
  * `runOn` answers a call from the backend a cursor names, whatever the flag (telemetry_get's timeline
- * and raw cursors can be read only by the backend that issued them): no shadow run, counted as
- * `skipped_cursor` unless the flag already picks that backend.
+ * and raw cursors and telemetry_search's cursors can be read only by the backend that issued them): no
+ * shadow run, counted as `skipped_cursor` unless the flag already picks that backend. A shadow run
+ * skips a telemetry_search first page with more to follow (`skipped_paged`): the backends cut pages
+ * at different places, so only whole answers compare.
  *
  * `status()` is what `doctor` shows: per tool, the backend and the shadow counters and timings.
  */
@@ -22,7 +24,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { BACKEND_TOOLS, BadRequestError, NotFoundError, type BackendTool, type DevstationConfig, type Logger, type ParityStatus, type ReadBackend, type Timing, type ToolParity } from "@devstation/contracts";
 import { z } from "zod";
-import { verdict, type Diff, type Verdict } from "./parity.ts";
+import { pagedAnswer, verdict, type Diff, type Verdict } from "./parity.ts";
 
 /** A shadow query is abandoned after this long. */
 export const SHADOW_TIMEOUT_MS = 5_000;
@@ -73,6 +75,7 @@ interface Counters {
   skipped_busy: number;
   skipped_unhealthy: number;
   skipped_cursor: number;
+  skipped_paged: number;
   fallbacks: number;
   last_differed_at: string | null;
   last_differed_paths: string[];
@@ -92,6 +95,7 @@ const fresh = (): Counters => ({
   skipped_busy: 0,
   skipped_unhealthy: 0,
   skipped_cursor: 0,
+  skipped_paged: 0,
   fallbacks: 0,
   last_differed_at: null,
   last_differed_paths: [],
@@ -196,6 +200,11 @@ export class ReadBackends {
 
   /** Starts the background comparison; never throws, never awaited by the caller. */
   private shadow<I, O>(tool: BackendTool, c: Counters, input: I, answer: O, clickhouse: ChRun<I, O>, opts: RunOptions<I>): void {
+    // A first page with more to follow: the other backend cuts its pages elsewhere (telemetry_search).
+    if (pagedAnswer(tool, answer)) {
+      c.skipped_paged += 1;
+      return;
+    }
     if (c.busy) {
       c.skipped_busy += 1;
       return;
@@ -305,6 +314,7 @@ export class ReadBackends {
           skipped_busy: c.skipped_busy,
           skipped_unhealthy: c.skipped_unhealthy,
           skipped_cursor: c.skipped_cursor,
+          skipped_paged: c.skipped_paged,
           fallbacks: c.fallbacks,
           last_differed_at: c.last_differed_at,
           last_differed_paths: c.last_differed_paths,
@@ -331,6 +341,7 @@ const line = (t: ToolParity): string =>
   `${t.tool} ${t.backend}: ${t.compared} compared, ${t.equal} equal, ${t.unsettled} unsettled, ${t.differed} differed` +
   `${t.failed + t.timed_out > 0 ? `, ${t.failed} failed, ${t.timed_out} timed out` : ""}${t.fallbacks > 0 ? `, ${t.fallbacks} index fallbacks` : ""}` +
   (t.skipped_cursor > 0 ? `, ${t.skipped_cursor} cursor calls not compared` : "") +
+  (t.skipped_paged > 0 ? `, ${t.skipped_paged} paged (not compared)` : "") +
   `; p50 index ${ms(t.index)}, clickhouse ${ms(t.clickhouse)}${t.last_differed_paths.length > 0 ? `; last difference ${t.last_differed_at ?? ""} at ${t.last_differed_paths.join(", ")}` : ""}` +
   (t.last_error === null ? "" : `; last error: ${t.last_error}`);
 

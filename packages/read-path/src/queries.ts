@@ -16,6 +16,7 @@ import {
   NotFoundError,
   RESOURCE_ATTRS,
   repoMatches,
+  searchWindowDays,
   SessionSummarySchema,
   SpendRollupSchema,
   TelemetryGetInputSchema,
@@ -77,8 +78,9 @@ import { decodeObject, strAttr, type DecodedRecord } from "./decode.ts";
 import { daysBetween, sessionKeyOf } from "./index-core.ts";
 import { loadSessionMap, sessionKeyFromSummaryKey } from "./indexer.ts";
 import { redactIdentity } from "./redact.ts";
-import { ATTR_VALUE_MAX, matchAttributes, snippetOf, type SearchHit } from "./search-attrs.ts";
-import { eventNameOf, sessionIdOf } from "./normalize.ts";
+import { ATTR_VALUE_MAX } from "./search-attrs.ts";
+import { matchRecord, searchMatch, type MatchOrigin } from "./search-match.ts";
+import { chSearchUnavailable, decodeSearchCursor, encodeIndexCursor, foreignCursor, type IndexSearchPos } from "./search-cursor.ts";
 import { RecordCache, encodePosCursor, recordsAfter, windowHours } from "./session-read.ts";
 import { chCursorUnavailable, cursorOrigin, decodeIndexPosCursor } from "./get-cursors.ts";
 import { RAW_GATHER, TIMELINE_GATHER, leanInsights, pickSections, recordsPage, summaryPage, turnsPage, type PageRecord } from "./session-views.ts";
@@ -123,22 +125,6 @@ interface Located {
   key: string;
   summary: SessionSummary;
 }
-
-const SearchCursorBody = z.object({ s: z.object({ f: z.number(), t: z.number(), k: z.string(), i: z.number().int().nonnegative() }) }).strict();
-type SearchPos = z.infer<typeof SearchCursorBody>["s"];
-
-function encodeSearchCursor(p: SearchPos): string {
-  return Buffer.from(JSON.stringify({ s: p }), "utf8").toString("base64url");
-}
-
-const SearchCursorSchema = z.string().transform((s, ctx) => {
-  try {
-    return SearchCursorBody.parse(JSON.parse(Buffer.from(s, "base64url").toString("utf8")) as unknown).s;
-  } catch {
-    ctx.addIssue({ code: "custom", message: "invalid cursor" });
-    return z.NEVER;
-  }
-});
 
 /** Search iteration order: newest hour first, then key descending. */
 function compareSearchKeys(a: string, b: string): number {
@@ -408,7 +394,7 @@ export class Queries {
   /** Scans app logs and traces, newest hour first within the search window cap, for one trace id. */
   private async findTrace(traceId: string): Promise<Loaded[]> {
     const now = this.deps.clock.now().getTime();
-    const w = { from: now - this.deps.config.mcp.max_search_window_days * DAY, to: now };
+    const w = { from: now - searchWindowDays(this.deps.config, false) * DAY, to: now };
     const keys = await this.keysInWindow(await this.appSignalPrefixes(undefined, undefined, ["logs", "traces"]), w);
     const byHour = new Map<string, string[]>();
     for (const k of keys) {
@@ -438,7 +424,7 @@ export class Queries {
 
   private async getTrace(traceId: string, view: "summary" | "timeline" | "raw", offset: number, cap: number): Promise<TelemetryGetOutput> {
     const objs = await this.findTrace(traceId);
-    if (objs.length === 0) throw new NotFoundError(`no app trace ${traceId} in the last ${this.deps.config.mcp.max_search_window_days} days`);
+    if (objs.length === 0) throw new NotFoundError(`no app trace ${traceId} in the last ${searchWindowDays(this.deps.config, false)} days`);
     const recs = objs.flatMap((o) => o.records.filter((r) => r.traceId === traceId).map((r, i) => ({ obj: o, rec: r, at: recordTime(r, o.parsed), i })));
     recs.sort((a, b) => a.at - b.at || (a.obj.key < b.obj.key ? -1 : a.obj.key > b.obj.key ? 1 : 0) || a.i - b.i);
     const sourceKeys = objs.map((o) => o.key);
@@ -463,18 +449,59 @@ export class Queries {
 
   // ---------------------------------------------------------------- telemetry_search
 
+  /**
+   * `telemetry_search`. Kind app always scans the archive. Kind agent follows
+   * `read_path.backend.telemetry_search`, except that a cursor is served by the backend that issued it
+   * (search-cursor.ts). The window is capped by `searchWindowDays` for the backend in effect, and
+   * pinned before dispatch, so both backends of a shadow run search the same window.
+   */
   async search(raw: TelemetrySearchInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<TelemetrySearchOutput> {
     const input = TelemetrySearchInputSchema.parse(raw);
-    const resume = input.cursor === undefined ? null : SearchCursorSchema.parse(input.cursor);
-    let w = this.window(input);
-    let windowCapped = false;
-    const maxSpan = this.deps.config.mcp.max_search_window_days * DAY;
-    if (w.to - w.from > maxSpan) {
-      w = { from: w.to - maxSpan, to: w.to };
-      windowCapped = true;
+    const b = this.deps.backends;
+    const cursor = input.cursor === undefined ? null : decodeSearchCursor(input.cursor);
+    if (input.kind !== "agent" || b === undefined) {
+      if (cursor?.backend === "clickhouse") throw foreignCursor("clickhouse", "does not serve this search");
+      return this.indexSearch(input, capBytes, searchWindowDays(this.deps.config, false), false);
     }
+    const tool = "telemetry_search";
+    if (cursor !== null) {
+      // The cursor pins its window; neither backend can continue the other's.
+      return b.router.runOn(
+        tool,
+        cursor.backend,
+        input,
+        (i) => this.indexSearch(i, capBytes, searchWindowDays(this.deps.config, false), false),
+        (i, signal) => b.clickhouse.search(i, capBytes, signal),
+        chSearchUnavailable,
+      );
+    }
+    const days = searchWindowDays(this.deps.config, b.router.backendOf(tool) === "clickhouse");
+    const { w, capped } = this.searchWindow(input, days);
+    const pinned = { ...input, from: new Date(w.from).toISOString(), to: new Date(w.to).toISOString() };
+    return b.router.run(
+      tool,
+      pinned,
+      (i) => this.indexSearch(i, capBytes, days, capped),
+      (i, signal) => b.clickhouse.search(i, capBytes, signal, { capped }),
+    );
+  }
+
+  /** The input's window, cut to its last `days` days when longer. */
+  private searchWindow(input: { from?: string | undefined; to?: string | undefined }, days: number): { w: Window; capped: boolean } {
+    const w = this.window(input);
+    const maxSpan = days * DAY;
+    return w.to - w.from > maxSpan ? { w: { from: w.to - maxSpan, to: w.to }, capped: true } : { w, capped: false };
+  }
+
+  /** The index backend: raw objects newest hour first, at most SEARCH_MAX_OBJECTS a call. `cappedBefore`: the caller cut the window. */
+  private async indexSearch(input: z.output<typeof TelemetrySearchInputSchema>, capBytes: number, days: number, cappedBefore: boolean): Promise<TelemetrySearchOutput> {
+    const cursor = input.cursor === undefined ? null : decodeSearchCursor(input.cursor);
+    if (cursor?.backend === "clickhouse") throw foreignCursor("clickhouse", "is not answering now");
+    const resume = cursor?.pos ?? null;
+    const cut = this.searchWindow(input, days);
+    const windowCapped = cut.capped || cappedBefore;
     // A cursor pins the window it was issued for, so `to` defaulting to now cannot shift pages.
-    if (resume !== null) w = { from: resume.f, to: resume.t };
+    const w = resume === null ? cut.w : { from: resume.f, to: resume.t };
     const prefixes =
       input.kind === "agent"
         ? (input.tool === undefined ? AGENT_TOOLS : [input.tool]).flatMap((t) => [agentSignalPrefix(t, "logs"), agentSignalPrefix(t, "traces")])
@@ -482,9 +509,9 @@ export class Queries {
     const keys = await this.keysInWindow(prefixes, w);
     const startIdx = resume === null ? 0 : keys.findIndex((k) => compareSearchKeys(k, resume.k) >= 0);
     const needle = input.query?.toLowerCase();
-    const found: { match: SearchMatch; pos: SearchPos }[] = [];
+    const found: { match: SearchMatch; pos: IndexSearchPos }[] = [];
     let scanned = 0;
-    let stoppedAt: SearchPos | null = null;
+    let stoppedAt: IndexSearchPos | null = null;
     for (let ki = startIdx < 0 ? keys.length : startIdx; ki < keys.length; ki++) {
       const key = keys[ki] ?? "";
       if (found.length > input.limit) break;
@@ -495,6 +522,8 @@ export class Queries {
       const obj = await this.load(key);
       scanned += 1;
       if (obj === null) continue;
+      const k = obj.parsed;
+      const origin: MatchOrigin = k.kind === "agent" ? { kind: "agent", tool: k.tool, sourceKey: key } : { kind: "app", worktree: k.worktree, service: k.service, sourceKey: key };
       const first = resume !== null && key === resume.k ? resume.i : 0;
       for (let ri = first; ri < obj.records.length && found.length <= input.limit; ri++) {
         const rec = obj.records[ri];
@@ -503,15 +532,15 @@ export class Queries {
         if (at < w.from || at > w.to) continue;
         if (input.kind === "agent" && input.worktree !== undefined && strAttr(rec, RESOURCE_ATTRS.worktree) !== input.worktree) continue;
         if (input.kind === "agent" && input.service !== undefined && strAttr(rec, RESOURCE_ATTRS.serviceName) !== input.service) continue;
-        const m = this.matchRecord(rec, needle, input.attributes);
+        const m = matchRecord(rec, needle, input.attributes);
         if (m === null) continue;
-        found.push({ match: this.searchMatch(rec, obj, at, m, input), pos: { f: w.from, t: w.to, k: key, i: ri + 1 } });
+        found.push({ match: searchMatch(rec, at, m, origin, input), pos: { f: w.from, t: w.to, k: key, i: ri + 1 } });
       }
     }
     const head = found.slice(0, input.limit);
     return fitHead(head, capBytes, (page, consumed) => {
       const last = head[consumed - 1];
-      const next = consumed < found.length && last !== undefined ? encodeSearchCursor(last.pos) : stoppedAt === null ? null : encodeSearchCursor(stoppedAt);
+      const next = consumed < found.length && last !== undefined ? encodeIndexCursor(last.pos) : stoppedAt === null ? null : encodeIndexCursor(stoppedAt);
       return {
         matches: page.map((p) => p.match),
         scanned_objects: scanned,
@@ -523,52 +552,6 @@ export class Queries {
         truncated: next !== null || windowCapped,
       };
     });
-  }
-
-  /** The matched text (for the snippet) and the attribute it is in, or null when the record does not match. */
-  private matchRecord(rec: DecodedRecord, needle: string | undefined, attrs: Record<string, string | number | boolean> | undefined): SearchHit | null {
-    if (attrs !== undefined) {
-      for (const [k, v] of Object.entries(attrs)) {
-        const actual = rec.attributes[k] ?? rec.resource[k];
-        if (typeof actual !== "string" && typeof actual !== "number" && typeof actual !== "boolean") return null;
-        if (String(actual) !== String(v)) return null;
-      }
-    }
-    const candidates: { text: string | null; key: string | null }[] = [
-      { text: rec.body, key: null },
-      { text: rec.signal === "traces" ? rec.name : null, key: null },
-      ...Object.entries(rec.attributes).flatMap(([key, v]) => (typeof v === "string" ? [{ text: v, key }] : [])),
-    ];
-    if (needle === undefined) {
-      return { text: candidates.find((c) => c.text !== null)?.text ?? rec.name ?? "", index: 0, length: 0, key: null };
-    }
-    for (const c of candidates) {
-      if (c.text === null) continue;
-      const i = c.text.toLowerCase().indexOf(needle);
-      if (i >= 0) return { text: c.text, index: i, length: needle.length, key: c.key };
-    }
-    return null;
-  }
-
-  private searchMatch(rec: DecodedRecord, obj: Loaded, at: number, m: SearchHit, input: { fields?: string[] | undefined; verbose: boolean }): SearchMatch {
-    const k = obj.parsed;
-    const tool = k.kind === "agent" ? k.tool : null;
-    const attributes = matchAttributes(rec.attributes, { agent: k.kind === "agent", fields: input.fields, verbose: input.verbose, matchedKey: m.key });
-    return {
-      ...(input.verbose ? { source_key: obj.key } : {}),
-      signal: rec.signal,
-      at: new Date(at).toISOString(),
-      kind: k.kind,
-      worktree: strAttr(rec, RESOURCE_ATTRS.worktree) ?? (k.kind === "app" ? k.worktree : null),
-      service: strAttr({ attributes: {}, resource: rec.resource }, RESOURCE_ATTRS.serviceName) ?? (k.kind === "app" ? k.service : null),
-      tool,
-      trace_id: rec.traceId,
-      session_id: tool === null ? null : sessionIdOf(tool, rec),
-      name: tool === null ? (strAttr(rec, "event.name") ?? rec.name) : eventNameOf(tool, rec),
-      // verbose keeps the previous snippet too.
-      snippet: snippetOf(m, input.verbose ? {} : attributes),
-      attributes,
-    };
   }
 
   // ---------------------------------------------------------------- token_spend

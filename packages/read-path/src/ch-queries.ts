@@ -1,7 +1,7 @@
 /**
- * The ClickHouse backends of `telemetry_list` (kind agent) and `token_spend` (M5), and of
- * `telemetry_get` kind agent (M6, `ch-session.ts`). They gather
- * sessions and token sums with the SQL of `ch-sql.ts`, then page, group and cap with the index's own
+ * The ClickHouse backends of `telemetry_list` (kind agent) and `token_spend` (M5), of `telemetry_get`
+ * kind agent (M6, `ch-session.ts`) and of `telemetry_search` kind agent (M7, `ch-search.ts`). The first
+ * two gather sessions and token sums with the SQL of `ch-sql.ts`, then page, group and cap with the index's own
  * code (`list-spend.ts`), so their outputs are byte-compatible with the index's.
  *
  * `source_keys` name the index objects the index answer would have read (summary, detail and rollup
@@ -25,6 +25,8 @@ import {
   type TelemetryGetOutput,
   type TelemetryListInput,
   type TelemetryListOutput,
+  type TelemetrySearchInput,
+  type TelemetrySearchOutput,
   type TokenSpendInput,
   type TokenSpendOutput,
   type TokenTotals,
@@ -32,6 +34,7 @@ import {
 import { decodeCursor } from "./cap.ts";
 import type { ChReader } from "./ch-read.ts";
 import { ChSessions } from "./ch-session.ts";
+import { chSearch, type ChSearchOptions } from "./ch-search.ts";
 import { listSql, rollupDaysSql, spendSql } from "./ch-sql.ts";
 import { daysBetween } from "./index-core.ts";
 import { SpendGroups, agentListPage, spendDays, type ListedSession } from "./list-spend.ts";
@@ -155,6 +158,11 @@ export class ChQueries {
       return { tool, session_id: sessionId, worktree, repo, service_name: orNull(r.service) ?? tool, error_count: item.error_count, last_seen_at: lastSeenAt, item };
     });
     return agentListPage(found, (x) => x, input, offset, input.limit, capBytes, (x) => Promise.resolve(x.item));
+  }
+
+  /** `telemetry_search` kind agent (ch-search.ts). */
+  search(raw: TelemetrySearchInput, capBytes = this.d.config.mcp.response_cap_bytes, signal?: AbortSignal, opts: ChSearchOptions = {}): Promise<TelemetrySearchOutput> {
+    return chSearch({ reader: this.d.reader, now: () => this.d.clock.now().getTime(), config: this.d.config }, raw, capBytes, signal, opts);
   }
 
   async spend(raw: TokenSpendInput, capBytes = this.d.config.mcp.response_cap_bytes, signal?: AbortSignal): Promise<TokenSpendOutput> {

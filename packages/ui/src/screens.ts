@@ -212,8 +212,8 @@ export const EMPTY_DRAFT: SettingsDraft = { values: {}, errors: {}, set: {}, pre
 function typed(path: SettingPath, raw: string | boolean): SettingValue {
   if (typeof raw === "boolean") return raw;
   const text = raw.trim();
-  const { kind } = SETTING_FIELDS[path];
-  if (kind === "endpoint_or_aws") return text === "" ? null : text;
+  const { kind, emptyLabel } = SETTING_FIELDS[path];
+  if (kind === "endpoint_or_aws" || (emptyLabel !== undefined && text === "")) return text === "" ? null : text;
   if (kind === "endpoint" || kind === "boolean" || kind === "choice") return text;
   return text !== "" && Number.isFinite(Number(text)) ? Number(text) : text;
 }

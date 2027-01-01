@@ -56,6 +56,9 @@ describe("httpChReader", () => {
     const rows = ['{"a":"text.includes(\\"__exception__\\") Code: 62. DB::Exception: Syntax error"}', '{"a":"\\n__exception__\\nCode: 1."}'];
     const data = fake(() => new Response(`${rows.join("\n")}\n`));
     expect(await httpChReader(target, { fetch: data.fetch }).query("SELECT 1", {})).toEqual([{ a: 'text.includes("__exception__") Code: 62. DB::Exception: Syntax error' }, { a: "\n__exception__\nCode: 1." }]);
+    // ClickHouse 26.8's mid-stream exception: a tagged block after the rows sent so far (checked on a server).
+    const block = fake(() => new Response('{"a":1}\r\n\r\n__exception__\r\ntaydlrxn\r\nCode: 395. DB::Exception: boom. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)\r\n85 taydlrxn\r\n__exception__\r\n'));
+    await expect(httpChReader(target, { fetch: block.fetch }).query("SELECT 1", {})).rejects.toMatchObject({ code: 395, message: "ClickHouse: Code: 395. DB::Exception: boom. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)" });
     const bare = fake(() => new Response("", { status: 502 }));
     await expect(httpChReader(target, { fetch: bare.fetch }).query("SELECT 1", {})).rejects.toMatchObject({ code: null, message: "ClickHouse: HTTP 502" });
     const ok = fake(() => new Response(""));
@@ -82,6 +85,11 @@ const parse = (lit: string): string[] => {
   return out;
 };
 
+// The server reads a scalar String parameter in the escaped (TSV) format: a raw backslash escapes
+// the next character (a trailing one fails, code 25; "\\n" would become a newline) and a raw tab or
+// newline ends the value (code 457). Checked against ClickHouse 26.8 (STATUS.md M7).
+const unescape = (v: string): string => v.replaceAll(/\\(.)/gsu, (_, c: string) => ({ t: "\t", n: "\n", r: "\r", "0": "\0" })[c] ?? c);
+
 describe("paramValue", () => {
   it("property: a string array renders as a ClickHouse array literal that reads back as the same strings", async () => {
     await fc.assert(
@@ -92,5 +100,17 @@ describe("paramValue", () => {
     expect(paramValue("x")).toBe("x");
     expect(paramValue(1.5)).toBe("1.5");
     expect(paramValue([])).toBe("[]");
+  });
+
+  it("property: a string renders escaped, so the server reads back the same string", async () => {
+    await fc.assert(
+      fc.property(fc.string({ unit: fc.constantFrom("a", "\\", "\t", "\n", "\r", "\0", "'", "n", "t", "ü", "🚀") }), (x) => {
+        const v = paramValue(x);
+        expect(v).not.toMatch(/[\t\n\r\0]/u);
+        expect(unescape(v)).toBe(x);
+      }),
+    );
+    expect(paramValue("trail\\")).toBe("trail\\\\");
+    expect(paramValue("a\tb")).toBe("a\\tb");
   });
 });

@@ -16,8 +16,8 @@ const port = z.number().int().min(1).max(65535);
 export const READ_BACKENDS = ["index", "clickhouse", "shadow"] as const;
 export const ReadBackendSchema = z.enum(READ_BACKENDS);
 export type ReadBackend = z.infer<typeof ReadBackendSchema>;
-/** The tools with a ClickHouse implementation (M5, M6 `telemetry_get`); later milestones add theirs. */
-export const BACKEND_TOOLS = ["telemetry_list", "token_spend", "telemetry_get"] as const;
+/** The tools with a ClickHouse implementation (M5, M6 `telemetry_get`, M7 `telemetry_search`); later milestones add theirs. */
+export const BACKEND_TOOLS = ["telemetry_list", "token_spend", "telemetry_get", "telemetry_search"] as const;
 export type BackendTool = (typeof BACKEND_TOOLS)[number];
 
 function compileRegex(s: string): RegExp | null {
@@ -139,7 +139,12 @@ export const ConfigSchema = z
         /** At least 8 KB: a compact session summary with insights must fit, twice, in one MCP result. */
         response_cap_bytes: z.number().int().min(MIN_RESPONSE_CAP_BYTES).default(50 * 1024),
         default_window_hours: z.number().positive().default(24),
-        max_search_window_days: z.number().positive().default(7),
+        /**
+         * The widest window `telemetry_search` and the app trace lookup scan. Null (the default): 7 days,
+         * except an agent search whose backend in effect is `clickhouse`, which may span the agent
+         * retention (`retention.agent_days`). A number applies to every search (`searchWindowDays`).
+         */
+        max_search_window_days: z.number().positive().nullable().default(null),
         /**
          * The `telemetry_sql` tool (docs/plans/clickhouse.md section 4), served only while
          * `clickhouse.enabled` is on too. Off: the tool is not listed and the API route refuses.
@@ -166,7 +171,7 @@ export const ConfigSchema = z
      * `index` (the derived index, the default), `clickhouse` (ClickHouse; falls back to the index when
      * ClickHouse fails), or `shadow` (the index answers; ClickHouse runs alongside and differences go to
      * `parity.log`). ClickHouse needs `clickhouse.enabled` too; without it every tool reads the index.
-     * `telemetry_list` and `telemetry_get` cover kind `agent` only: app telemetry is not in ClickHouse.
+     * `telemetry_list`, `telemetry_get` and `telemetry_search` cover kind `agent` only: app telemetry is not in ClickHouse.
      */
     read_path: z
       .object({
@@ -175,6 +180,7 @@ export const ConfigSchema = z
             telemetry_list: ReadBackendSchema.default("index"),
             token_spend: ReadBackendSchema.default("index"),
             telemetry_get: ReadBackendSchema.default("index"),
+            telemetry_search: ReadBackendSchema.default("index"),
           })
           .strict()
           .prefault({}),
@@ -226,6 +232,18 @@ export type DevstationConfigInput = z.input<typeof ConfigSchema>;
 
 export function defaultConfig(): DevstationConfig {
   return ConfigSchema.parse({});
+}
+
+/** The search window while `mcp.max_search_window_days` is unset, except agent searches on ClickHouse. */
+export const DEFAULT_SEARCH_WINDOW_DAYS = 7;
+
+/**
+ * The widest search window in days: `mcp.max_search_window_days` when set; else the agent retention
+ * for an agent search answered by ClickHouse (docs/plans/clickhouse.md section 5, "Search window
+ * lifted"), else 7. The index scans raw objects, so it keeps the 7-day bound by default.
+ */
+export function searchWindowDays(c: Pick<DevstationConfig, "mcp" | "retention">, onClickHouse: boolean): number {
+  return c.mcp.max_search_window_days ?? (onClickHouse ? c.retention.agent_days : DEFAULT_SEARCH_WINDOW_DAYS);
 }
 
 /** Layout of the state directory, relative to `DEVSTATION_HOME` (default `~/.devstation`). */

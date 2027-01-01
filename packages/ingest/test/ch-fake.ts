@@ -121,7 +121,7 @@ export class FakeCh implements ChClient {
       this.tables.set(m[2] ?? "", a);
       return Promise.resolve();
     }
-    if (this.migrations && /^(CREATE (DATABASE|TABLE|OR REPLACE VIEW)|DROP TABLE|ALTER TABLE \S+ MODIFY COMMENT)/.test(sql)) {
+    if (this.migrations && /^(CREATE (DATABASE|TABLE|OR REPLACE VIEW)|DROP TABLE|ALTER TABLE \S+\s+(MODIFY COMMENT|ADD INDEX|MATERIALIZE INDEX))/.test(sql)) {
       const drop = /^DROP TABLE IF EXISTS (\S+) SYNC$/.exec(sql);
       if (drop !== null) this.tables.delete(drop[1] ?? "");
       return Promise.resolve();

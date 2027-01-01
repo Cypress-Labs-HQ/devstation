@@ -7501,7 +7501,7 @@
           ]
         },
         "query": {
-          "description": "Case-insensitive substring matched against bodies and string attribute values.",
+          "description": "Case-insensitive substring matched against bodies, span names and attribute values (numbers and booleans as text).",
           "type": "string",
           "minLength": 1
         },
@@ -12395,9 +12395,16 @@
                   "exclusiveMinimum": 0
                 },
                 "max_search_window_days": {
-                  "default": 7,
-                  "type": "number",
-                  "exclusiveMinimum": 0
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "sql_enabled": {
                   "default": true,
@@ -12462,12 +12469,22 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "telemetry_search": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
                     }
                   },
                   "required": [
                     "telemetry_list",
                     "token_spend",
-                    "telemetry_get"
+                    "telemetry_get",
+                    "telemetry_search"
                   ],
                   "additionalProperties": false
                 }
@@ -13184,9 +13201,16 @@
                   "exclusiveMinimum": 0
                 },
                 "max_search_window_days": {
-                  "default": 7,
-                  "type": "number",
-                  "exclusiveMinimum": 0
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "sql_enabled": {
                   "default": true,
@@ -13251,12 +13275,22 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "telemetry_search": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
                     }
                   },
                   "required": [
                     "telemetry_list",
                     "token_spend",
-                    "telemetry_get"
+                    "telemetry_get",
+                    "telemetry_search"
                   ],
                   "additionalProperties": false
                 }
@@ -13712,9 +13746,16 @@
                   "exclusiveMinimum": 0
                 },
                 "max_search_window_days": {
-                  "default": 7,
-                  "type": "number",
-                  "exclusiveMinimum": 0
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "sql_enabled": {
                   "default": true,
@@ -13779,12 +13820,22 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "telemetry_search": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
                     }
                   },
                   "required": [
                     "telemetry_list",
                     "token_spend",
-                    "telemetry_get"
+                    "telemetry_get",
+                    "telemetry_search"
                   ],
                   "additionalProperties": false
                 }
@@ -14240,9 +14291,16 @@
                   "exclusiveMinimum": 0
                 },
                 "max_search_window_days": {
-                  "default": 7,
-                  "type": "number",
-                  "exclusiveMinimum": 0
+                  "default": null,
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "sql_enabled": {
                   "default": true,
@@ -14307,12 +14365,22 @@
                         "clickhouse",
                         "shadow"
                       ]
+                    },
+                    "telemetry_search": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
                     }
                   },
                   "required": [
                     "telemetry_list",
                     "token_spend",
-                    "telemetry_get"
+                    "telemetry_get",
+                    "telemetry_search"
                   ],
                   "additionalProperties": false
                 }
@@ -14398,6 +14466,7 @@
                   "read_path.backend.telemetry_list",
                   "read_path.backend.token_spend",
                   "read_path.backend.telemetry_get",
+                  "read_path.backend.telemetry_search",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14489,6 +14558,7 @@
               "read_path.backend.telemetry_list",
               "read_path.backend.token_spend",
               "read_path.backend.telemetry_get",
+              "read_path.backend.telemetry_search",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -14547,6 +14617,7 @@
                   "read_path.backend.telemetry_list",
                   "read_path.backend.token_spend",
                   "read_path.backend.telemetry_get",
+                  "read_path.backend.telemetry_search",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14627,6 +14698,7 @@
                           "read_path.backend.telemetry_list",
                           "read_path.backend.token_spend",
                           "read_path.backend.telemetry_get",
+                          "read_path.backend.telemetry_search",
                           "notifications.enabled",
                           "ports.daemon",
                           "ports.otlp_http",
@@ -14770,6 +14842,7 @@
               "read_path.backend.telemetry_list",
               "read_path.backend.token_spend",
               "read_path.backend.telemetry_get",
+              "read_path.backend.telemetry_search",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -14828,6 +14901,7 @@
                   "read_path.backend.telemetry_list",
                   "read_path.backend.token_spend",
                   "read_path.backend.telemetry_get",
+                  "read_path.backend.telemetry_search",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -15311,9 +15385,16 @@
                       "exclusiveMinimum": 0
                     },
                     "max_search_window_days": {
-                      "default": 7,
-                      "type": "number",
-                      "exclusiveMinimum": 0
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "sql_enabled": {
                       "default": true,
@@ -15378,12 +15459,22 @@
                             "clickhouse",
                             "shadow"
                           ]
+                        },
+                        "telemetry_search": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
                         }
                       },
                       "required": [
                         "telemetry_list",
                         "token_spend",
-                        "telemetry_get"
+                        "telemetry_get",
+                        "telemetry_search"
                       ],
                       "additionalProperties": false
                     }
@@ -15839,9 +15930,16 @@
                       "exclusiveMinimum": 0
                     },
                     "max_search_window_days": {
-                      "default": 7,
-                      "type": "number",
-                      "exclusiveMinimum": 0
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "sql_enabled": {
                       "default": true,
@@ -15906,12 +16004,22 @@
                             "clickhouse",
                             "shadow"
                           ]
+                        },
+                        "telemetry_search": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
                         }
                       },
                       "required": [
                         "telemetry_list",
                         "token_spend",
-                        "telemetry_get"
+                        "telemetry_get",
+                        "telemetry_search"
                       ],
                       "additionalProperties": false
                     }
@@ -16367,9 +16475,16 @@
                       "exclusiveMinimum": 0
                     },
                     "max_search_window_days": {
-                      "default": 7,
-                      "type": "number",
-                      "exclusiveMinimum": 0
+                      "default": null,
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "exclusiveMinimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "sql_enabled": {
                       "default": true,
@@ -16434,12 +16549,22 @@
                             "clickhouse",
                             "shadow"
                           ]
+                        },
+                        "telemetry_search": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
                         }
                       },
                       "required": [
                         "telemetry_list",
                         "token_spend",
-                        "telemetry_get"
+                        "telemetry_get",
+                        "telemetry_search"
                       ],
                       "additionalProperties": false
                     }
@@ -16525,6 +16650,7 @@
                       "read_path.backend.telemetry_list",
                       "read_path.backend.token_spend",
                       "read_path.backend.telemetry_get",
+                      "read_path.backend.telemetry_search",
                       "notifications.enabled",
                       "ports.daemon",
                       "ports.otlp_http",

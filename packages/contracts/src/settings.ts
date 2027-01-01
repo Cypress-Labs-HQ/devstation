@@ -24,6 +24,7 @@ export const SETTING_PATHS = [
   "read_path.backend.telemetry_list",
   "read_path.backend.token_spend",
   "read_path.backend.telemetry_get",
+  "read_path.backend.telemetry_search",
   "notifications.enabled",
   "ports.daemon",
   "ports.otlp_http",
@@ -58,6 +59,8 @@ export interface SettingMeta {
   help: string;
   /** `choice` only: the allowed values, in display order. */
   options?: readonly string[];
+  /** A number setting that may be left empty (null in the config), shown with this label. */
+  emptyLabel?: string;
 }
 
 const live = (group: SettingGroup, label: string, kind: SettingKind, unit: string | null, help: string): SettingMeta => ({ group, label, kind, apply: "live", unit, help });
@@ -78,11 +81,15 @@ export const SETTING_FIELDS: Record<SettingPath, SettingMeta> = {
   "warnings.reaper_stale_hours": live("warnings", "Reaper last run", "number", "hours", "Warn when the reaper has not run for longer."),
   "warnings.silent_service_minutes": live("warnings", "Silent service", "number", "minutes", "Warn when a listening service sends no telemetry for longer."),
   "mcp.response_cap_bytes": live("mcp", "Response cap", "integer", "bytes", "Largest MCP or telemetry response without a cursor."),
-  "mcp.max_search_window_days": live("mcp", "Search window", "number", "days", "Widest time window a search or trace lookup scans."),
+  "mcp.max_search_window_days": {
+    ...live("mcp", "Search window", "number", "days", "Widest time window a search or trace lookup scans. Empty: 7 days, or the agent retention for agent searches on ClickHouse."),
+    emptyLabel: "auto",
+  },
   "mcp.sql_enabled": live("mcp", "SQL tool (telemetry_sql)", "boolean", null, "Read-only SQL over ClickHouse for agents; needs clickhouse.enabled in config.json."),
   "read_path.backend.telemetry_list": backend("telemetry_list"),
   "read_path.backend.token_spend": backend("token_spend"),
   "read_path.backend.telemetry_get": backend("telemetry_get"),
+  "read_path.backend.telemetry_search": backend("telemetry_search"),
   "notifications.enabled": live("notifications", "Notifications", "boolean", null, "In-app toasts and macOS notification banners for new warnings."),
   "ports.daemon": restart("Daemon (web UI, API, MCP)", "port", "The UI moves to this port after the restart."),
   "ports.otlp_http": restart("OTLP/HTTP (collector)", "port", "Agents and apps send telemetry here; agent settings name this port."),

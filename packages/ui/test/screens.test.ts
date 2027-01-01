@@ -444,6 +444,19 @@ describe("Settings screen", () => {
     });
   });
 
+  it("the search window may be left empty (auto, null); a number sets it", async () => {
+    const d = await settingsData();
+    const saved = { ...d.config.saved, mcp: { ...d.config.saved.mcp, max_search_window_days: 30 } };
+    expect(draftSet({ ...d.config, saved }, { "mcp.max_search_window_days": " " })).toEqual({ "mcp.max_search_window_days": null });
+    expect(draftSet(d.config, { "mcp.max_search_window_days": "30" })).toEqual({ "mcp.max_search_window_days": 30 });
+    expect(draftSet(d.config, { "mcp.max_search_window_days": "" })).toEqual({});
+    const out = renderScreen(d, NOW).value;
+    const row = out.slice(out.indexOf('data-setting="mcp.max_search_window_days"'), out.indexOf('data-setting="mcp.sql_enabled"'));
+    expect(row).toContain('placeholder="auto"');
+    expect(row).toContain("default auto");
+    expect(out).toContain('data-setting="read_path.backend.telemetry_search"');
+  });
+
   it("save: a shorter retention first returns the preview, then saves with confirmation", async () => {
     const mock = await createMock({ now: NOW });
     const api = inProcess(mock);

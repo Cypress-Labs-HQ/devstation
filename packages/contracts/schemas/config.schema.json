@@ -338,9 +338,16 @@
           "exclusiveMinimum": 0
         },
         "max_search_window_days": {
-          "default": 7,
-          "type": "number",
-          "exclusiveMinimum": 0
+          "default": null,
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "sql_enabled": {
           "default": true,
@@ -390,6 +397,15 @@
               ]
             },
             "telemetry_get": {
+              "default": "index",
+              "type": "string",
+              "enum": [
+                "index",
+                "clickhouse",
+                "shadow"
+              ]
+            },
+            "telemetry_search": {
               "default": "index",
               "type": "string",
               "enum": [

@@ -38,9 +38,17 @@ export class ChReadError extends Error {
 
 const quote = (s: string): string => `'${s.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
 
-/** A query parameter's text form: arrays as ClickHouse array literals (strings quoted). */
+/** A scalar string in the escaped (TSV) format the server reads a String parameter in. */
+const escaped = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll("\t", "\\t").replaceAll("\n", "\\n").replaceAll("\r", "\\r").replaceAll("\0", "\\0");
+
+/**
+ * A query parameter's text form: strings escaped (the server reads `\\` as an escape, and a raw tab or
+ * newline ends the value), arrays as ClickHouse array literals (strings quoted; the server reads those
+ * quoted, not escaped).
+ */
 export function paramValue(v: ChParamValue): string {
-  if (typeof v === "string" || typeof v === "number") return String(v);
+  if (typeof v === "number") return String(v);
+  if (typeof v === "string") return escaped(v);
   return `[${v.map((x: string | number) => (typeof x === "number" ? String(x) : quote(x))).join(",")}]`;
 }
 
@@ -73,7 +81,7 @@ export function httpChReader(target: () => ChReadTarget | null, opts: { fetch?: 
       if (!res.ok || header !== null || at >= 0) {
         const tail = lines.slice(Math.max(at, 0)).join("\n");
         const code = header !== null ? Number(header) : Number(/Code: (\d+)\./.exec(tail)?.[1] ?? Number.NaN);
-        const first = /Code: \d+\.[^\n]*/.exec(tail)?.[0] ?? `HTTP ${res.status}`;
+        const first = /Code: \d+\.[^\r\n]*/.exec(tail)?.[0] ?? `HTTP ${res.status}`;
         throw new ChReadError(`ClickHouse: ${first.slice(0, 300)}`, Number.isFinite(code) ? code : null);
       }
       return lines.filter((l) => l.trim() !== "").map((l) => JSON.parse(l) as Record<string, unknown>);

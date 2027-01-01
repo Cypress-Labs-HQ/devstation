@@ -27,10 +27,15 @@ export interface ToolParity {
   skipped_busy: number;
   skipped_unhealthy: number;
   /**
-   * Calls continuing a cursor only one backend can read (telemetry_get timeline and raw): answered by
-   * the backend that issued the cursor, whatever the flag, and not compared in shadow mode.
+   * Calls continuing a cursor only one backend can read (telemetry_get timeline and raw, telemetry_search):
+   * answered by the backend that issued the cursor, whatever the flag, and not compared in shadow mode.
    */
   skipped_cursor: number;
+  /**
+   * telemetry_search: first pages not compared because more pages follow (the two backends cut pages
+   * differently; the parity harness compares whole answers).
+   */
+  skipped_paged: number;
   /** Backend `clickhouse`: answers the index gave instead. */
   fallbacks: number;
   last_differed_at: string | null;

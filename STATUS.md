@@ -2081,3 +2081,177 @@ content):
 `index`. Set `read_path.backend.telemetry_get` to `shadow`, use it for a day, check `doctor` (`read_backends`:
 differed 0) and `parity.log`, then set it to `clickhouse`. Rollback: set it back to `index` (live). A client holding
 a ClickHouse cursor then gets a 400 telling it to start again.
+
+## ClickHouse M7: `telemetry_search` on ClickHouse, the window lifted (2027-01-01, branch `feat/clickhouse-m7`)
+
+Plan: `docs/plans/clickhouse.md` §3, §5 "Search window lifted" and milestone M7. Follows M6 (rebased on it); adds
+migration 006.
+
+**Backend flag** `read_path.backend.telemetry_search`: `index` (default) | `clickhouse` | `shadow`, live (Settings
+select), through M5's `ReadBackends`. Kind agent only; kind app always scans the archive. While
+`clickhouse.enabled` is off every search reads the index.
+
+**ClickHouse backend** (`read-path/src/ch-search.ts`), same contract and compact reply shaping as the index:
+- One SQL of both raw tables (`UNION ALL`), newest first in the total order (Timestamp ns, rec_hash, signal), no
+  `FINAL` (an unmerged duplicate has the same rec_hash and time, so it sits next to its twin and is skipped).
+  Filters: tool, the window (floored to the ms as the index reads times), worktree and service and exact attributes
+  on the record's value else the resource's, and the query, lowercased, with `LIKE '%…%'` on one expression: the
+  body or span name, the attribute values and the resource values joined by NUL, lowercased (migration 006's
+  index expression). Each exact value (attribute, worktree, service) gets the same `LIKE` as a prefilter.
+- The window is read in chunks of 1, 2, 4, … days from the newest, each `LIMIT` the matches still missing; a full
+  chunk continues after its last row. A common query stops in the first chunk; a rare one reads every chunk.
+- Every candidate row becomes a decoded record and goes through the index's own match and shaping code
+  (`search-match.ts`, shared by both backends), which has the last word (a match across the NUL joins, or a case
+  fold ClickHouse and JS disagree on, is refused there).
+- `scanned_objects` is 0 and `scan_capped` false; a verbose `source_key` is the hour prefix
+  `agent/<tool>/<signal>/YYYY/MM/DD/HH/` (no object key in ClickHouse).
+
+**Shared match rule** (`search-match.ts`; a change to the index's answers): ClickHouse keeps every attribute value
+as text (the exporter's `AsString`), and the agents send one key with different types (live survey of 195,688
+records: Claude `duration_ms` a number in 19,463 records and a string in 14,893; Codex `success` boolean 983 /
+string 9), so no type registry can restore them. Both backends now match and show numbers and booleans as text:
+the query matches a number's text, an exact attribute `{"duration_ms": 30}` matches `"30"` and `30`, attributes
+come in sorted key order and are matched in that order (the snippet names the first matching key), and an all-zero
+trace id is null. Edge cases not covered (no agent sends them today): a map-valued attribute's or a structured
+body's key order, `-0`, U+2028/U+2029 inside arrays, an attribute with no value (absent on the index, `""` in
+ClickHouse).
+
+**Migration 006** (`006_search_ngram.sql`, `-- apply: alter`, no replay, checksum pinned): `idx_search_text`,
+`ngrambf_v1(4, 131072, 2, 0) GRANULARITY 1` on the expression above for `otel_logs` and `otel_traces`, then
+`MATERIALIZE INDEX` (a background mutation; until it finishes a search reads those parts in full, same answer).
+Chosen by measurement on a throwaway ClickHouse under the stack's config, 90 days at live density (below; two
+rows on an earlier fixture with ≈ 700 bytes of attributes a record), 5 runs, a fresh needle each run (the query
+condition cache answers a repeated filter):
+
+| 90 days, one query, no chunks | rare or absent needle | common needle |
+|---|---|---|
+| no index, `positionCaseInsensitiveUTF8` per value | 1.25–1.35 s | — |
+| same, ASCII `positionCaseInsensitive` | 1.14–1.28 s | — |
+| one joined string, UTF-8 / ASCII search | 1.35–1.73 s / 1.22–1.37 s | — |
+| `FINAL` added (earlier, smaller fixture) | +0.1–0.2 s | +0.1–0.2 s |
+| `tokenbf_v1` on the joined text (earlier, smaller fixture) | 0.07–0.13 s | ≈ 1.0 s |
+| `ngrambf_v1(4, 128 KiB)` on the joined text (chosen) | 0.14–0.16 s | 1.6–1.9 s (so: chunks) |
+| attribute alone, no index / with the value's `LIKE` prefilter | 0.74–0.83 s / 0.12–0.15 s | — |
+
+A token index cannot answer a substring (`ush --for` in `git push --force`), so it was not used; M1's text
+indexes (exact attribute values, `splitByNonAlpha` body tokens) cannot either, and the span maps had none. A
+minmax index on Timestamp for top-K gave nothing measurable. Sizing: live granules of 8,192 records hold 149,462
+(logs) and 268,016 (spans) distinct 4-grams (read-only SELECT on the live tables), so a 128 KiB filter with 2
+hashes says "maybe" for an absent 4-gram 6 % (logs) and 16 % (spans) of the time, and a needle of n characters
+passes a granule by chance about 0.06^(n−3) / 0.16^(n−3); a 64 KiB filter would be 19 % / 41 %. The synthetic
+granules hold fewer (93,106), so live pruning is somewhat weaker than measured. Needles under 4 characters cannot
+use it and read every granule (they are usually common, so the first chunk fills the page). Cost: 20 MiB of
+filter per 1.3 M records.
+
+**Cursors** (`search-cursor.ts`): index `{s: {f, t, k, i}}` (as before), ClickHouse `{c: {f, t, w, n, h, s}}`: the
+last returned row's Timestamp ns, rec_hash and signal (as text), the window pinned. A cursor is answered by the
+backend that issued it whatever the flag says now, through M6's `ReadBackends.runOn` (counted in
+`skipped_cursor`): a flag flip mid-paging continues the pages it started, never a page of the other order. When
+ClickHouse cannot answer its cursor (off, failing, past the 15 s box), or a ClickHouse cursor comes with kind app,
+the call is a 400: "this telemetry_search cursor was issued by the clickhouse backend, which cannot answer now
+(…); repeat the search without cursor". A garbled cursor is "invalid cursor: repeat the search without cursor".
+Shadow mode compares whole answers only: a first page with more to follow is skipped and counted
+(`skipped_paged`, in `doctor`), since the backends cut pages at different places (the index stops at 2,000 objects
+a call). Tested: flips in both directions, a ClickHouse cursor with ClickHouse off, on kind app, failing, hanging.
+
+**Window lifted.** `mcp.max_search_window_days` is now nullable, default null: 7 days, or `retention.agent_days`
+(365) for an agent search when the backend in effect is `clickhouse`; a number set by the user wins everywhere
+(`contracts searchWindowDays`). `index` and `shadow` keep 7 days (shadow: both sides search the same pinned
+window); kind app and trace lookups keep 7. Settings shows the field empty with an "auto" placeholder; clearing it
+removes the override. The tool description is static and true for both backends: "at most 7 days by default;
+agent searches served by ClickHouse may span the agent retention; window_capped, from and to say what was
+searched". A description built from the flag at session start was rejected: the flag is live, so it could be
+wrong within the session, and the reply's `window_capped`/`from`/`to` already say what was searched.
+
+**Parity** (`daemon/test/parity/search.int.test.ts`, the M5 harness): generated archives now carry search text
+(prompts, commands inside JSON `tool_parameters`/`arguments`, error messages: words with case, accents, CJK,
+emoji, `%`, `_`, quotes, a backslash) and generated searches (queries from record text, pieces of words, other
+case, SQL/JSON specials; exact attributes typed as numbers, booleans and strings; tools, worktrees, services,
+windows up to 7 days and longer, limits 1–30, caps 2–50 KiB, verbose and fields). Property 1: every page
+followed on both sides, the same matches (`diffAnswers` with `normalizeSearch`). Property 2: ClickHouse pages
+in order, each match exactly once, equal to one page of 200. At 60 runs (after the rebase on M6): 247 searches
+compared, 551 matches, 32 searches over several ClickHouse pages, 1 late span dropped, 16 multi-page runs of
+property 2; clean. Tolerances: (1) a span that
+started in the window but reached the archive more than an hour after `to` is found by ClickHouse only: the
+index reads objects up to the hour after `to`, and the SDK sends a span when it ends (found once M6's archive put
+spans at their end hour; live 6 of 82k spans last over an hour, max 1.5 h; the harness drops exactly those spans,
+computed from the archive, from ClickHouse's side; shadow mode cannot tell them apart and would say `differed`).
+(2) Not hit by the generator: case folding where ClickHouse `lowerUTF8` and JS `toLowerCase` differ (final sigma,
+the Kelvin sign, dotted İ). Unit (`read-path/test/search-m7.test.ts`, 18): the text rule, the cursor round trip and
+refusals, `normalizeSearch` invariance, verdicts, the router's paged and cursor calls, and ch-search against an
+in-memory reader that evaluates the SQL's meaning: paging returns each match exactly once with ties and
+duplicates (property), chunk counts (2 for a common needle, 7 for none over 90 days), the pinned window.
+
+**Found by the harness and fixed:**
+- The server sends 64-bit integers as JSON numbers, which `JSON.parse` rounds: a rec_hash came back rounded and
+  a cursor repeated its own row (paging never ended). The search selects the position as text; the chunk loop
+  also stops with an error if a full chunk does not move the position.
+- `ch-read.ts` sent string parameters raw, but the server reads a `String` parameter escaped: a trailing
+  backslash failed (code 25), a tab or newline failed (457), and `\n` typed by a user became a newline. Strings
+  are now escaped; arrays stay quoted literals (checked against a server for both).
+- The harness's throwaway ClickHouse reached its 768 MiB cap (code 241) in long shrinks: each load truncates,
+  inserts and OPTIMIZEs, and outdated parts stay loaded for `old_parts_lifetime` (8 min). The harness sets it to
+  1 s on its own tables (RSS then levels at ≈ 240 MiB instead of climbing ≈ 5 MiB/s).
+- Live, a record quoting `__exception__` read as a server error; M6 fixed the same in `ch-read.ts` meanwhile
+  (its fix kept; a mid-stream exception's message no longer ends in `\r`).
+
+**Speed** (`daemon/test/parity/search-perf.int.test.ts`; `synthetic.ts` writes 90 days at the live rate straight
+into a throwaway ClickHouse: 792,000 logs and 522,000 spans, 6.4× the live tables of 2027-01-01 (123,679 logs and
+80,579 spans over 14 days), 883 and 923 bytes of attribute map text a record (live 892 and 948); pseudo-words, no
+real data). Through `ChQueries.search` over HTTP with `readonly=1`, median of 5, a fresh value each run: a planted
+needle on days 2, 45 and 89 (every chunk read) 395 ms, a query matching nothing 369 ms, a common word 61 ms, a rare
+exact attribute alone 392 ms; after the rebase on M6, on a busier machine (load average ≈ 3), 556, 523, 87 and
+554 ms (two runs alike; not chased). Without migration 006: planted ≈ 1.35 s (that run repeated one needle, so only its first run missed the
+condition cache), nothing 1,299 ms, common 59 ms, attribute 2,208 ms. Asserted under 1 s.
+
+**Live parity** (read-only: S3 reads for the index, SELECTs as the writer with `readonly=1`; counts and timings
+only; windows pinned as `Queries.search` pins them, ending 15 min before the run or at its start): 53 searches,
+every page followed on both sides: 39 words of agent work (commands, tools, event names, numbers, booleans, single
+letters) over 6 h, 13 of them with a tool filter; 7 exact attributes (string, boolean, event names) over 24 h; 5
+words over 7 days; 2 over the 24 h ending at the start. **53 equal, 0 unsettled, 0 differed**, 192,575 matches
+compared. Whole answers (all pages) median: index 2,594 ms, ClickHouse 431 ms (max 29.3 s and 22.0 s: 24,444
+matches in 123 pages of 200); first page (limit 50) median: index 286 ms, ClickHouse 74 ms. A live 90-day search on
+ClickHouse (the live tables hold 14 days, no migration 006 yet): a query matching nothing 567–579 ms, common words
+111–225 ms. (Run before rebasing on M6; the search code is unchanged by the rebase, the reader's exception check is
+M6's.) An earlier run with the last 7 windows left open (`to` = now, read ≈ 25 s apart by the two sides): 46
+equal, 1 unsettled, 6 differed, 5 of them in `from`/`to` only with equal matches, 1 (the 24 h ending now) also
+by 2 of 997 matches; shadow mode pins the window before both run, as the second run did.
+
+**Tests.** Unit: `search-m7.test.ts` (above), `ch-read.test.ts` (string escaping property; 26.8's mid-stream
+exception block), settings (`searchWindowDays`, the nullable window, the telemetry_search setting), UI (empty
+window is null, "auto"), `ch-migrate.test.ts` (006's checksum), `ch-sync.test.ts` (006 replays nothing; the
+migration fake accepts `ADD INDEX`/`MATERIALIZE INDEX`). Int: `search.int.test.ts`,
+`search-perf.int.test.ts`; the M5/M6 parity suite, M1/M2 ClickHouse tests, telemetry_sql (schema doc still under
+its cap: indexes are not in it) and ui-live still pass (gate output below).
+
+**Gates** (2027-01-01, on the rebased branch): `pnpm lint` (oxlint and eslint) clean; `pnpm typecheck` clean;
+`pnpm schemas --check` clean; `pnpm test` 84 files, 960 tests passed (one earlier run failed once in M6's
+`ch-records.test.ts` property, the worktree column, seed -1805402167; it passed in 4 reruns and the next full run;
+that code is unchanged here); int: the parity suite, telemetry_sql, ClickHouse M1/M2, ui-live, search and
+search-perf, 7 files, 43 tests passed (335 s).
+
+**Deviations from the plan.**
+- The match and the replies changed on the index too (numbers and booleans as text, sorted attributes, zero trace
+  id null), so that both backends give the same answer; the plan assumed the contract unchanged.
+- The text match is `LIKE` on one lowercased joined expression, not `positionCaseInsensitive` on Body and
+  `mapValues` (what migration 006 can index); the JS rule decides.
+- Migration 006 (ngram skip index): the plan said "consider"; without it a rare 90-day search took 1.3–2.2 s.
+- No `FINAL`; duplicates are skipped by adjacency in the order.
+- Shadow compares whole answers only (`skipped_paged`); cursor calls go to their issuer (M6's `runOn`).
+- ClickHouse also finds long spans the index misses when a window ends during them (tolerance 1 above).
+- `mcp.max_search_window_days` became nullable (null = by backend) instead of a default of 365 on ClickHouse, so
+  an explicit 7 stays 7 on ClickHouse; the UI got an "auto" placeholder (`SettingMeta.emptyLabel`).
+- The description is one static text for both backends.
+
+**Pending / not verified.**
+- Migration 006 has run only on throwaway servers: on the live tables (≈ 205k records) `MATERIALIZE INDEX` should
+  take seconds; not measured live (no DDL against live).
+- Live pruning with real text is estimated from the 4-gram counts above, not measured (the live 90-day time below
+  is without the index).
+
+**Deploy (owner).** Merge, restart devstationd, `devstation up` (applies 006: two `ADD INDEX`, two background
+`MATERIALIZE INDEX`; no replay). `telemetry_search` stays on `index`. Set `read_path.backend.telemetry_search` to
+`shadow`, use it for a day, check `doctor` (`read_backends`: differed 0; `skipped_paged` counts first pages not
+compared) and `parity.log`, then set it to `clickhouse`: agent searches may then span 365 days unless
+`mcp.max_search_window_days` is set. Rollback: set it back to `index` (live); the index stays on 7 days. A client
+holding a ClickHouse cursor then gets a 400 telling it to search again without the cursor.

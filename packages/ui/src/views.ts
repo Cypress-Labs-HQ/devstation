@@ -433,7 +433,7 @@ function shown(v: unknown): string {
 }
 
 function defaultLabel(path: SettingPath, v: unknown): string {
-  if (v === null) return "AWS S3";
+  if (v === null) return SETTING_FIELDS[path].emptyLabel ?? "AWS S3";
   if (typeof v === "boolean") return v ? "on" : "off";
   const unit = SETTING_FIELDS[path].unit;
   return unit === null ? shown(v) : `${shown(v)} ${unit}`;
@@ -454,7 +454,7 @@ function settingRow(path: SettingPath, config: ConfigView, draft: SettingsDraft)
       ? html`<select id="${id}" name="${path}" data-field="${path}">${(f.options ?? []).map((o) => html`<option value="${o}" ${o === chosen ? raw("selected") : ""}>${o}</option>`)}</select>`
       : f.kind === "boolean"
       ? html`<label class="switch"><input type="checkbox" id="${id}" name="${path}" data-field="${path}" ${(entered ?? saved) === true ? raw("checked") : ""}> ${(entered ?? saved) === true ? "On" : "Off"}</label>`
-      : html`<input type="${f.kind === "endpoint" || f.kind === "endpoint_or_aws" ? "text" : "number"}" ${f.kind === "endpoint" || f.kind === "endpoint_or_aws" ? "" : raw('step="any"')} id="${id}" name="${path}" data-field="${path}" value="${typeof entered === "string" ? entered : shown(saved)}" ${f.kind === "endpoint_or_aws" ? raw('placeholder="AWS S3"') : ""}>${f.unit === null ? null : html` <span class="unit">${f.unit}</span>`}`;
+      : html`<input type="${f.kind === "endpoint" || f.kind === "endpoint_or_aws" ? "text" : "number"}" ${f.kind === "endpoint" || f.kind === "endpoint_or_aws" ? "" : raw('step="any"')} id="${id}" name="${path}" data-field="${path}" value="${typeof entered === "string" ? entered : shown(saved)}" ${f.kind === "endpoint_or_aws" ? raw('placeholder="AWS S3"') : f.emptyLabel === undefined ? "" : html`placeholder="${f.emptyLabel}"`}>${f.unit === null ? null : html` <span class="unit">${f.unit}</span>`}`;
   return html`<div class="setting${changed ? " changed" : ""}${error === undefined ? "" : " invalid"}" data-setting="${path}" data-changed="${String(changed)}">
     <label class="name" for="${id}">${f.label}</label>
     <div class="control">

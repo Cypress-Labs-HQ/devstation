@@ -2719,7 +2719,7 @@
     }
   },
   "telemetry_search": {
-    "description": "Find records by text or attribute in a window of at most 7 days: the query matches bodies and every string attribute, so words of a prompt find its user_prompt record (Claude `prompt`, Codex `codex.user_prompt`). A bounded scan, not an index lookup; page with next_cursor. Attributes are compact (noise dropped, JSON parsed, a matched command kept up to 2 KB); `fields` picks attributes, `verbose` returns all.",
+    "description": "Find records by text or attribute in a time window (at most 7 days by default; agent searches served by ClickHouse may span the agent retention; window_capped, from and to say what was searched): the query matches bodies, span names and every attribute value, so words of a prompt find its user_prompt record (Claude `prompt`, Codex `codex.user_prompt`). Each call is bounded; page with next_cursor. Attributes are compact (noise dropped, JSON parsed, a matched command kept up to 2 KB); `fields` picks attributes, `verbose` returns all.",
     "inputSchema": {
       "title": "telemetry_search input",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2733,7 +2733,7 @@
           ]
         },
         "query": {
-          "description": "Case-insensitive substring matched against bodies and string attribute values.",
+          "description": "Case-insensitive substring matched against bodies, span names and attribute values (numbers and booleans as text).",
           "type": "string",
           "minLength": 1
         },

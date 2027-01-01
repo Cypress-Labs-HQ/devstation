@@ -8,6 +8,7 @@
  * transcript locations, Codex long-context requests and unpriced models, Claude costs off the 1e-9 grid.
  * For telemetry_get (M6): Claude turns (`prompt.id`, mid-turn prompts), prompt, tool input and output
  * text, and records sharing a millisecond (same-millisecond order differs between the backends).
+ * For telemetry_search (M7): search text: prompts, commands in JSON tool parameters and error messages.
  * No real data.
  */
 import zlib from "node:zlib";
@@ -103,6 +104,14 @@ const codexEvent = fc.oneof(
   { weight: 2, arbitrary: fc.record({ k: fc.constant("api" as const), success: fc.boolean() }) },
 );
 
+/**
+ * Words for search text: mixed case, digits, punctuation that means something to SQL LIKE or JSON
+ * (`%`, `_`, quotes, backslash), and non-ASCII letters, CJK and emoji whose case folding JS and
+ * ClickHouse agree on.
+ */
+export const SEARCH_WORDS = ["git", "Push", "--force", "make", "test", "src/main.ts", "ERROR", "Überprüfung", "café", "日本語", "🚀", "100%", "snake_case", 'say "hi"', "back\\slash", "42", "x1y2"] as const;
+export const textArb = fc.array(fc.constantFrom(...SEARCH_WORDS), { minLength: 1, maxLength: 6 }).map((w) => w.join(" "));
+
 const spanArb = fc.record({
   name: fc.constantFrom("session_task.turn", "run_turn", "claude_code.interaction", "claude_code.llm_request", "handle_responses"),
   /** Span length: usually short, sometimes across hours or days. */
@@ -130,6 +139,8 @@ const sessionArb = fc.record({
       tie: fc.boolean(),
       /** Codex and Claude records without a session id, on the session's trace. */
       orphan: fc.boolean(),
+      /** Prompt, command or error text on prompts, tool results and errors (search, M7). */
+      text: fc.option(textArb, { nil: null }),
       trace: fc.integer({ min: 0, max: 1 }),
     }),
     { minLength: 1, maxLength: 8 },
@@ -235,6 +246,15 @@ function spanRecord(tool: AgentTool, sid: string, s: SessionSpec["spans"][number
 
 /** When the SDK sends a record: a log at its time, a span when it ends (a turn span can run for hours). */
 const sentAt = (r: Rec): number => r.endMs ?? r.at;
+/** The event's text where the agent puts it: a prompt, a command inside JSON tool parameters, an error message. */
+function textAttrs(tool: AgentTool, e: SessionSpec["events"][number]): Attrs {
+  if (e.text === null) return {};
+  const k = tool === "claude-code" ? e.claude.k : e.codex.k;
+  if (k === "prompt") return { prompt: e.text };
+  if (k === "result") return tool === "claude-code" ? { tool_parameters: JSON.stringify({ bash_command: "bash", full_command: e.text }) } : { arguments: JSON.stringify({ cmd: e.text }) };
+  if (k === "error" || k === "failed") return { "error.message": e.text };
+  return {};
+}
 
 /** The trace of a session's `j`th event: the first is on trace 0, where it names the session. */
 const evTrace = (e: SessionSpec["events"][number], j: number): number => (j === 0 ? 0 : e.trace);
@@ -293,7 +313,7 @@ function render(specs: readonly SessionSpec[]): Archive {
       const sessionless = !Object.keys(body.attrs).some(names);
       // `event.sequence` (as Claude Code sends it) keeps two records of one instant apart: ClickHouse
       // counts a record repeated to the nanosecond once (the record-hash dedupe), the index each copy.
-      add("logs", { ...body, attrs: { ...body.attrs, ...recordTags, "event.sequence": j }, at: evAt(e), nanos: evNanos(e), trace: sessionless && long(t) ? null : trace(t) });
+      add("logs", { ...body, attrs: { ...body.attrs, ...recordTags, ...textAttrs(s.tool, e), "event.sequence": j }, at: evAt(e), nanos: evNanos(e), trace: sessionless && long(t) ? null : trace(t) });
     });
     for (const sp of s.spans) {
       const at = spAt(sp);

@@ -45,7 +45,7 @@ export interface Loaded {
   /** The writer, for views and ad hoc SELECTs. */
   writer: ChClient;
   reader: ChReader;
-  /** The differences between two answers of `tool` under its documented tolerances. */
+  /** The differences between two answers of `tool` after its normalization and under its documented tolerances (read-path parity.ts). */
   diff(tool: BackendTool, index: unknown, clickhouse: unknown): Diff[];
 }
 
@@ -67,6 +67,10 @@ export class ParityHarness {
   static async start(): Promise<ParityHarness> {
     const ch = await startClickHouse("parity");
     await syncCodexPrices(ch.writer, codexPriceRows(CODEX_PRICES, LONG_CONTEXT_THRESHOLD));
+    // Every load truncates, inserts and OPTIMIZEs: thousands of parts in a few minutes of shrinking. Outdated
+    // parts stay loaded for old_parts_lifetime (8 min by default), which took the server to its 768 MiB cap
+    // (M7's search suite, code 241). This throwaway drops them within seconds.
+    for (const t of [RAW_TABLES.logs, RAW_TABLES.traces, DIM_TABLES.sessionLocation]) await ch.writer.exec(`ALTER TABLE ${t} MODIFY SETTING old_parts_lifetime = 1`);
     return new ParityHarness(ch);
   }
 

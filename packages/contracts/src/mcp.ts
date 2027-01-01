@@ -475,7 +475,7 @@ export type TelemetryGetOutput = z.infer<typeof TelemetryGetOutputSchema>;
 export const TelemetrySearchInputSchema = z
   .object({
     kind: KindSchema,
-    query: z.string().min(1).optional().describe("Case-insensitive substring matched against bodies and string attribute values."),
+    query: z.string().min(1).optional().describe("Case-insensitive substring matched against bodies, span names and attribute values (numbers and booleans as text)."),
     attributes: z
       .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
       .optional()
@@ -505,7 +505,7 @@ export const SEARCH_FIELD_MAX = 4096;
 export const SEARCH_COMMAND_MAX = 2048;
 
 export const SearchMatchSchema = z.object({
-  /** With `verbose` only. */
+  /** With `verbose` only. From ClickHouse: the record's hour prefix `agent/<tool>/<signal>/YYYY/MM/DD/HH/` (D4). */
   source_key: z.string().optional(),
   signal: z.enum(["logs", "traces", "metrics"]),
   at: isoTime.nullable(),
@@ -522,6 +522,8 @@ export const SearchMatchSchema = z.object({
    * Default: without constant or id noise (provider, plan, terminal, sequence, request and tool-use
    * ids, the session id, duplicates of kept keys); JSON strings parsed; strings cut at 200 chars, except
    * commands (`full_command`, `command`, `cmd`) in the attribute the query matched, kept up to 2 KB.
+   * Keys in sorted order. From ClickHouse, numbers and booleans come as text (it stores every attribute
+   * value as a string).
    */
   attributes: z.record(z.string(), z.unknown()),
 });
@@ -529,13 +531,13 @@ export type SearchMatch = z.infer<typeof SearchMatchSchema>;
 
 export const TelemetrySearchOutputSchema = z.object({
   matches: z.array(SearchMatchSchema),
-  /** Objects read by this call. */
+  /** Objects read by this call (0 when ClickHouse answered). */
   scanned_objects: count,
   /** More matches may follow: call again with this cursor. */
   next_cursor: z.string().nullable(),
   /** This call stopped at the per-call object scan cap (the cursor continues the scan). */
   scan_capped: z.boolean(),
-  /** The window was longer than `max_search_window_days` and was cut to it. */
+  /** The window was longer than the search window (`searchWindowDays`) and was cut to it. */
   window_capped: z.boolean(),
   /** The window actually searched. */
   from: isoTime,
@@ -841,7 +843,7 @@ export const MCP_TOOLS = {
   },
   telemetry_search: {
     description:
-      "Find records by text or attribute in a window of at most 7 days: the query matches bodies and every string attribute, so words of a prompt find its user_prompt record (Claude `prompt`, Codex `codex.user_prompt`). A bounded scan, not an index lookup; page with next_cursor. Attributes are compact (noise dropped, JSON parsed, a matched command kept up to 2 KB); `fields` picks attributes, `verbose` returns all.",
+      "Find records by text or attribute in a time window (at most 7 days by default; agent searches served by ClickHouse may span the agent retention; window_capped, from and to say what was searched): the query matches bodies, span names and every attribute value, so words of a prompt find its user_prompt record (Claude `prompt`, Codex `codex.user_prompt`). Each call is bounded; page with next_cursor. Attributes are compact (noise dropped, JSON parsed, a matched command kept up to 2 KB); `fields` picks attributes, `verbose` returns all.",
     input: TelemetrySearchInputSchema,
     output: TelemetrySearchOutputSchema,
   },

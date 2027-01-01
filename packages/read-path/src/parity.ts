@@ -27,17 +27,18 @@ export interface Diff {
  * the measured difference is 0 (STATUS.md M5). The plan's bound, 1e-6 relative, covers the one case
  * where they can part: a row whose cost × 1e9 lands exactly on .5 (floor(x + 0.5) vs Math.round).
  * telemetry_get also normalizes keys, summary stages, same-millisecond order, page cuts and raw
- * records before the diff (`parity-get.ts`).
+ * records before the diff (`parity-get.ts`); telemetry_search its matches (`normalizeSearch`).
  */
 export const TOLERANCES: Readonly<Record<BackendTool, readonly Tolerance[]>> = {
   token_spend: [{ path: /(^|\.)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
   telemetry_list: [{ path: /(^|\.)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
   telemetry_get: [{ path: /(^|\.|_)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
+  telemetry_search: [],
 };
 
-/** The differences between two answers of `tool`, after its documented normalization. */
+/** The differences between two answers of `tool`, after its documented normalization (shadow mode and the harness). */
 export function diffAnswers(tool: BackendTool, index: unknown, clickhouse: unknown, max = 50): Diff[] {
-  const [a, b] = tool === "telemetry_get" ? comparableGet(index, clickhouse) : [index, clickhouse];
+  const [a, b] = tool === "telemetry_get" ? comparableGet(index, clickhouse) : tool === "telemetry_search" ? [normalizeSearch(index), normalizeSearch(clickhouse)] : [index, clickhouse];
   return diffOutputs(a, b, TOLERANCES[tool], max);
 }
 
@@ -81,6 +82,43 @@ export function diffOutputs(index: unknown, clickhouse: unknown, tolerances: rea
   return out;
 }
 
+// ---------------------------------------------------------------- telemetry_search
+
+/** A match's attribute value as text, the form ClickHouse stores (search-match.ts attrText), deep. */
+function asText(v: unknown): unknown {
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (Array.isArray(v)) return v.map(asText);
+  if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, asText(x)]));
+  return v;
+}
+
+/** `agent/<tool>/<signal>/`: the part of a `source_key` both backends know (ClickHouse gives the hour prefix, D4). */
+const sourceArea = (k: unknown): unknown => (typeof k === "string" ? k.split("/").slice(0, 3).join("/") + "/" : k);
+
+/**
+ * A telemetry_search answer in the form both backends agree on (the documented tolerances):
+ * - matches as a set: sorted by time, newest first, then by content (the index returns them in raw
+ *   object order, ClickHouse by Timestamp and rec_hash; same-nanosecond ties fall either way);
+ * - attribute values as text (ClickHouse keeps every attribute value as a string);
+ * - `source_key` (verbose) cut to its `agent/<tool>/<signal>/` area;
+ * - `scanned_objects` dropped (ClickHouse reads no objects).
+ */
+export function normalizeSearch(o: unknown): unknown {
+  if (!isObj(o) || !Array.isArray(o.matches)) return o;
+  const matches = o.matches.map((m: unknown) =>
+    isObj(m) ? { ...m, ...("source_key" in m ? { source_key: sourceArea(m.source_key) } : {}), ...("attributes" in m ? { attributes: asText(m.attributes) } : {}) } : m,
+  );
+  const keyed = matches.map((m) => ({ m, at: isObj(m) && typeof m.at === "string" ? m.at : "", json: JSON.stringify(m) }));
+  keyed.sort((a, b) => (a.at > b.at ? -1 : a.at < b.at ? 1 : a.json < b.json ? -1 : a.json > b.json ? 1 : 0));
+  const rest = Object.fromEntries(Object.entries(o).filter(([k]) => k !== "scanned_objects"));
+  return { ...rest, matches: keyed.map((k) => k.m) };
+}
+
+/** Answers that are one page of several: shadow mode does not compare them (see `ToolParity.skipped_paged`). */
+export function pagedAnswer(tool: BackendTool, answer: unknown): boolean {
+  return tool === "telemetry_search" && isObj(answer) && answer.next_cursor !== null && answer.next_cursor !== undefined;
+}
+
 export type Verdict = "equal" | "differed" | "unsettled";
 
 /**
@@ -110,6 +148,7 @@ const recent = (i: ListItemLike | undefined, horizon: number): boolean => typeof
  * - token_spend: the window ends within `SETTLE_MS` of now.
  * - telemetry_get: the session's last record (`latestMs`, from the caller; the summary's own
  *   `last_seen_at` on either side) is within `SETTLE_MS` of now.
+ * - telemetry_search: every match found on one side only (after normalizing) is newer than `SETTLE_MS`.
  */
 export function verdict(tool: BackendTool, index: unknown, clickhouse: unknown, nowMs: number, latestMs: number | null = null): { verdict: Verdict; diffs: Diff[] } {
   const diffs = diffAnswers(tool, index, clickhouse);
@@ -119,6 +158,7 @@ export function verdict(tool: BackendTool, index: unknown, clickhouse: unknown, 
     const seen = [latestMs, lastSeenOf(index), lastSeenOf(clickhouse)].filter((x): x is number => x !== null && Number.isFinite(x));
     return { verdict: seen.some((x) => x >= horizon) ? "unsettled" : "differed", diffs };
   }
+  if (tool === "telemetry_search") return { verdict: searchSettled(index, clickhouse, horizon) ? "differed" : "unsettled", diffs };
   if (tool === "token_spend") {
     const to = isObj(index) && typeof index.to === "string" ? Date.parse(index.to) : Number.NaN;
     return { verdict: Number.isNaN(to) || to >= horizon ? "unsettled" : "differed", diffs };
@@ -139,4 +179,21 @@ export function verdict(tool: BackendTool, index: unknown, clickhouse: unknown, 
   }
   if (onlyOneSide && !anyRecent) return { verdict: "differed", diffs };
   return { verdict: anyRecent ? "unsettled" : "differed", diffs };
+}
+
+/** A search answer's normalized matches by their JSON, with their time. */
+function matchSet(o: unknown): Map<string, string> {
+  const n = normalizeSearch(o);
+  const ms = isObj(n) && Array.isArray(n.matches) ? n.matches : [];
+  return new Map(ms.map((m: unknown) => [JSON.stringify(m), isObj(m) && typeof m.at === "string" ? m.at : ""]));
+}
+
+/** Whether the two search answers differ in a match older than the horizon (a settled difference). */
+function searchSettled(index: unknown, clickhouse: unknown, horizon: number): boolean {
+  const a = matchSet(index);
+  const b = matchSet(clickhouse);
+  const oneSided = [...[...a].filter(([k]) => !b.has(k)), ...[...b].filter(([k]) => !a.has(k))];
+  // Equal match sets that still differ (a flag, the window): settled.
+  if (oneSided.length === 0) return true;
+  return oneSided.some(([, at]) => !(Date.parse(at) >= horizon));
 }

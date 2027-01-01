@@ -15,6 +15,7 @@ import {
   redactConfig,
   retentionDecreases,
   restartPending,
+  searchWindowDays,
   type DevstationConfig,
   type SettingPath,
 } from "../src/index.ts";
@@ -34,18 +35,18 @@ const validSettings = fc
     days: fc.array(fc.integer({ min: 1, max: 3650 }), { minLength: 4, maxLength: 4 }),
     warn: fc.array(fc.double({ min: 0.01, max: 1e5, noNaN: true, noDefaultInfinity: true }), { minLength: 5, maxLength: 5 }),
     cap: fc.integer({ min: 8 * 1024, max: 10_000_000 }),
-    window: fc.double({ min: 0.01, max: 365, noNaN: true, noDefaultInfinity: true }),
+    window: fc.option(fc.double({ min: 0.01, max: 365, noNaN: true, noDefaultInfinity: true }), { nil: null }),
     notify: fc.boolean(),
     ports: portSet,
     aws: fc.boolean(),
     host: fc.constantFrom("localhost", "127.0.0.1"),
-    backends: fc.array(fc.constantFrom(...READ_BACKENDS), { minLength: 3, maxLength: 3 }),
+    backends: fc.array(fc.constantFrom(...READ_BACKENDS), { minLength: 4, maxLength: 4 }),
   })
   .map((r): Partial<Record<SettingPath, number | boolean | string | null>> => {
     const [p0, p1, p2, p3, p4, p5, p6, p7] = r.ports as [number, number, number, number, number, number, number, number];
     const [a, i, ap, t] = r.days as [number, number, number, number];
     const [b, f, l, s, q] = r.warn as [number, number, number, number, number];
-    const [bl, bs, bg] = r.backends as [string, string, string];
+    const [bl, bs, bg, bq] = r.backends as [string, string, string, string];
     return {
       "retention.agent_days": a,
       "retention.index_days": i,
@@ -62,6 +63,7 @@ const validSettings = fc
       "read_path.backend.telemetry_list": bl,
       "read_path.backend.token_spend": bs,
       "read_path.backend.telemetry_get": bg,
+      "read_path.backend.telemetry_search": bq,
       "ports.daemon": p0,
       "ports.otlp_http": p1,
       "ports.otlp_grpc": p2,
@@ -193,7 +195,9 @@ describe("applySettings", () => {
   it("property: an invalid value is always refused and reported on its field", async () => {
     const invalid = fc.oneof(
       fc.record({ path: fc.constantFrom<SettingPath>("retention.agent_days", "retention.index_days", "retention.app_days", "mcp.response_cap_bytes"), value: fc.oneof(fc.integer({ max: 0 }), fc.constant(1.5), fc.string(), fc.constant(null), fc.boolean()) }),
-      fc.record({ path: fc.constantFrom<SettingPath>("warnings.bucket_gb", "warnings.free_disk_gb", "mcp.max_search_window_days"), value: fc.oneof(fc.double({ max: 0, noNaN: true }), fc.string(), fc.constant(null)) }),
+      fc.record({ path: fc.constantFrom<SettingPath>("warnings.bucket_gb", "warnings.free_disk_gb"), value: fc.oneof(fc.double({ max: 0, noNaN: true }), fc.string(), fc.constant(null)) }),
+      // Null is valid here: the automatic search window.
+      fc.record({ path: fc.constant<SettingPath>("mcp.max_search_window_days"), value: fc.oneof(fc.double({ max: 0, noNaN: true }), fc.string(), fc.boolean()) }),
       fc.record({ path: fc.constantFrom<SettingPath>("ports.daemon", "ports.postgres", "ports.otlp_http"), value: fc.oneof(fc.integer({ min: 65_536 }), fc.integer({ max: 0 }), fc.constant(80.5), fc.string()) }),
       fc.record({ path: fc.constant<SettingPath>("notifications.enabled"), value: fc.oneof(fc.string(), fc.integer(), fc.constant(null)) }),
       fc.record({ path: fc.constant<SettingPath>("queue.endpoint"), value: fc.oneof(fc.constant("::nope"), fc.constant(null), fc.integer()) }),
@@ -256,5 +260,38 @@ describe("redactConfig", () => {
     expect(r.store.bucket).toBe(c.store.bucket);
     expect(r.ports).toEqual(c.ports);
     expect(JSON.stringify(r)).not.toContain(c.store.secret_access_key);
+  });
+});
+
+describe("the search window (M7, docs/plans/clickhouse.md section 5)", () => {
+  it("unset: 7 days, or the agent retention for an agent search on ClickHouse; a number always wins", () => {
+    const d = defaultConfig();
+    expect(d.mcp.max_search_window_days).toBeNull();
+    expect(searchWindowDays(d, false)).toBe(7);
+    expect(searchWindowDays(d, true)).toBe(365);
+    const short = ConfigSchema.parse({ retention: { agent_days: 30 } });
+    expect(searchWindowDays(short, true)).toBe(30);
+    const set = ConfigSchema.parse({ mcp: { max_search_window_days: 14 } });
+    expect([searchWindowDays(set, false), searchWindowDays(set, true)]).toEqual([14, 14]);
+  });
+
+  it("property: null is the default, so clearing the setting removes the override", async () => {
+    await fc.assert(
+      fc.property(fc.double({ min: 0.01, max: 400, noNaN: true, noDefaultInfinity: true }), (days) => {
+        const set = applySettings(defaultConfig(), { "mcp.max_search_window_days": days });
+        expect(set.ok).toBe(true);
+        if (!set.ok) return;
+        expect(overridesOf(set.config)).toEqual({ mcp: { max_search_window_days: days } });
+        const cleared = applySettings(set.config, { "mcp.max_search_window_days": null });
+        expect(cleared.ok && overridesOf(cleared.config)).toEqual({});
+      }),
+    );
+  });
+
+  it("read_path.backend.telemetry_search is a live choice defaulting to index", () => {
+    expect(BACKEND_TOOLS).toContain("telemetry_search");
+    expect(defaultConfig().read_path.backend.telemetry_search).toBe("index");
+    expect(SETTING_FIELDS["read_path.backend.telemetry_search"]).toMatchObject({ apply: "live", kind: "choice", options: READ_BACKENDS });
+    expect(SETTING_FIELDS["mcp.max_search_window_days"].emptyLabel).toBe("auto");
   });
 });
