@@ -710,6 +710,11 @@ Both fixes are confirmed by the passing lead run above.
 18. **Notifications off by default** (`notifications.enabled`, Settings; owner request): DESIGN says every
     warning raises a desktop notification. Warnings stay on the overview. See "Settings".
 19. **System screen renamed Settings, pinned versions not shown** (owner request); `/system` redirects.
+20. **ClickHouse added as the agent-telemetry query store** (docs/plans/clickhouse.md; M1 of its rollout, see
+    "ClickHouse M1"). DESIGN's non-goals exclude a metrics database and full-text indexing, and DESIGN says every
+    reader goes through the S3 API and search is a bounded scan. ClickHouse is derived: **the S3 archive stays the
+    source of truth**, nothing may exist only in ClickHouse, and it is rebuildable from the archive. Only `kind=agent`
+    goes there; app telemetry stays on the S3 scan path. Off by default (`clickhouse.enabled`). DESIGN.md unchanged.
 
 
 ## Owner decisions
@@ -727,6 +732,7 @@ Both fixes are confirmed by the passing lead run above.
 | `agents setup`, `shell-init`, LaunchAgent on the real HOME | LaunchAgent: **owner OK** (2026-12-18) to install at go-live. `agents setup` and the `~/.zshrc` line: **the owner runs them**; Claude does not edit `~/.claude/settings.json`, `~/.codex/config.toml` or rc files |
 | Freeing canonical ports | **Owner OK** (2026-12-18) to free 4317/4318/5432/9324. 4317/4318 freed themselves (Jaeger exited). 5432: stop `skill-connector-postgres-1` at go-live (undo: `docker start skill-connector-postgres-1`). 9324 is now held by `preview-photo-queue-1` (bookbuilder `preview` worktree, started 2026-12-18 07:58 PST), not the container the OK covered: asked the owner |
 | Electron install and `devstation://` registration | **Owner OK** (2026-12-18). Undo recipe in the Electron section |
+| ClickHouse query store (docs/plans/clickhouse.md §9, D1–D8) | **Plan defaults accepted** (2027-01-01): D1 ClickHouse as a derived query store for agent telemetry, the S3 archive remains the source of truth, DESIGN.md unchanged (Deviation 20); D2 app telemetry stays on S3; D3 no metrics in ClickHouse; D4 object keys in outputs become hour locators; D5 1 GiB memory cap; D6 retire the index after 14 clean shadow days; D7 `telemetry_sql` on by default behind `mcp.sql_enabled`; D8 colima outages handled by the supervisor, transcript recovery deferred. M1 is built off by default (branch `feat/clickhouse-m1`); turning it on is the owner's step |
 | Before going live | Free 4317/4318 (Jaeger), 5432 (skill-connector-postgres), 9324 (bookbuilder photo-queue) or point config at other ports/endpoints; `pnpm --filter @devstation/ui build`; `devstation agents setup` + `eval "$(devstation shell-init zsh)"` in `~/.zshrc`; write the plist with `installLaunchAgent({ home })` and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`; Electron download only if you want the desktop shell; one live `devstation e2e` |
 
 ## Electron (desktop shell, M6)
@@ -1411,4 +1417,86 @@ clock and notifications; nothing real is run, and files are written only in temp
   owner-approved rule, the supervisor now removes both stale files and recovers. This is tested against the fake
   only. `ps` output for a reused root-owned pid was not exercised live; a `ps` failure falls back to held.
 - The daemon runs the old code until it is restarted; nothing was deployed.
+
+## ClickHouse M1: in the stack, off by default (2027-01-01, branch `feat/clickhouse-m1`)
+
+Plan: `docs/plans/clickhouse.md` (milestone M1, "ClickHouse dark"). Nothing reads or writes telemetry to ClickHouse
+yet: the collector and the read path are untouched (M2 onwards).
+
+**Config.** `clickhouse.enabled` (default `false`, config.json only, not in Settings) and `ports.clickhouse_http`
+(default **8123**, ClickHouse's own default; in Settings under Ports, restart-applied, checked for clashes like the
+other ports). Before choosing it: `lsof -nP -iTCP:8123 -sTCP:LISTEN` found no listener, no container publishes it,
+and nothing in the repo or the live config used it.
+
+**Compose** (`packages/ingest/src/compose.ts`, only when enabled):
+- `IMAGES.clickhouse` = `clickhouse/clickhouse-server:26.8.82.12`, the newest patch of the current LTS line (26.8;
+  Docker Hub had no 27.x on 2027-01-01).
+- `127.0.0.1:<ports.clickhouse_http>:8123` only. The native port 9000 is never published (it would clash with RustFS
+  on the host); M3's collector dials it inside the Compose network.
+- `mem_limit: 1g`, `cpus: 2`, `restart: unless-stopped`, named volume `clickhouse-data`, health check
+  `wget -qO- http://127.0.0.1:8123/ping`. No service `depends_on` it, so a broken ClickHouse never stops the archive.
+- Server and users config go in as inline Compose `configs` (colima shares no state-dir path with the VM), at
+  `config.d/devstation.xml` and `users.d/devstation.xml`. Server: the prototype's low-memory config with
+  `max_server_memory_usage` 768 MiB, mark cache 128 MiB, background pool 4 with the three `merge_tree` pool
+  thresholds at 4 (the server refuses to start otherwise), system logs removed except `query_log` (1-day TTL), and
+  `select_from_system_db_requires_grant` / `select_from_information_schema_requires_grant` on.
+- With the flag off, the rendered Compose file is byte-identical to before (fixture
+  `packages/ingest/test/fixtures/compose-default.yaml`, collector config masked). The collector config is not changed.
+
+**Users and passwords.**
+- `devstation`, the writer: `GRANT ALL ON otel.*`, nothing else (it cannot create another database). The daemon
+  uses it for migrations and `doctor`; the collector will use it from M3.
+- `agent_ro`: the prototype's profile (`readonly=1`, 10 s, 256 MiB, 2 threads, 5e8 rows read, 5,000 result rows,
+  64 KiB query, `max_concurrent_queries_for_user=4`, no DDL, no introspection), a quota of 2,000 queries an hour,
+  `GRANT SELECT, SHOW COLUMNS ON otel.*`.
+- The default user is removed (`CLICKHOUSE_SKIP_USER_SETUP=1`, `<default remove="1"/>`).
+- Passwords: random (24 bytes, base64url), generated at the first `up` with ClickHouse on, into
+  `<state dir>/clickhouse.json` (0600), never config.json. The Compose file carries only their SHA-256. A corrupt
+  file is an error, never silently replaced.
+- Deviations from the plan's text: two users instead of four, defined in the users config instead of SQL RBAC in a
+  migration (the split waits for the milestone that needs it); runner and SQL live in `packages/ingest` instead of a
+  new `packages/chstore`.
+
+**Migrations** (`packages/ingest/src/ch-migrate.ts`, SQL in `packages/ingest/clickhouse/migrations/NNN_name.sql`):
+- `ingest.up` applies them as `devstation` after the infrastructure is healthy and before the collector starts.
+- Bootstrap creates `otel` and `otel.schema_migrations(version, name, checksum, applied_at)`; each migration is
+  recorded with its file's SHA-256 after all its statements succeed.
+- A re-run is a no-op. A database newer than the code is refused ("refusing to downgrade"), as are an applied
+  migration whose file changed, duplicate versions and unknown applied versions. Statements are `IF NOT EXISTS`, so a
+  migration that failed half-way re-runs cleanly.
+- `001_otel_schema`: the prototype's tuned `otel_logs` and `otel_traces` plus `engineer` and `team` (§7: "columns
+  exist from M1"). The record-hash `ReplacingMergeTree` is M2's. Its checksum is pinned in `ch-migrate.test.ts`.
+
+**doctor.** New check `clickhouse` after `queue`: skipped with "disabled (clickhouse.enabled is false in
+config.json)" when off; when on, `/ping` plus the schema version as `devstation`, ok only when it equals the code's
+("healthy at http://127.0.0.1:8123; schema version 1 (current)"), else fix `devstation up`. `data_location` lists
+`clickhouse-data` when on.
+
+**Tests.**
+- `ingest/test/clickhouse.test.ts`: off = byte-identical render, no ClickHouse anywhere; on = pinned image, loopback
+  HTTP only, no native port, 1 GiB, volume, health check, configs, hashes only; a property over ports; XML contents;
+  secrets file.
+- `ingest/test/ch-migrate.test.ts` (fake client): ordering, idempotence, downgrade refused, checksum, failure
+  mid-migration, and the fast-check property "applying any prefix twice equals applying it once" (and the rest then
+  equals applying all at once).
+- `ingest/test/module.test.ts`: up/doctor on and off.
+- `ingest/test/clickhouse.int.test.ts`: throwaway stack, free ports, torn down. ClickHouse starts, migrations apply
+  and re-apply as a no-op, only the HTTP port is published on 127.0.0.1, 1 GiB cap, no passwordless default user.
+  `agent_ro` can SELECT and SHOW COLUMNS on `otel`; INSERT, DROP, TRUNCATE, ALTER DELETE and CREATE are refused (164
+  or 497); SET and `SETTINGS` refused (164); CREATE USER refused (497); `system.query_log`, `users`, `processes`,
+  `parts`, `quotas`, `information_schema`, `url()` and `file()` refused (497); row, rows-read, memory and time limits
+  hit (396, 158, 241, 159). `doctor` healthy.
+- **Finding:** ClickHouse always serves its metadata tables (`system.tables`, `columns`, `databases`, `settings`,
+  `functions`, `one`) to every user, filtered to what the user may see: for `agent_ro`, `system.tables` lists only
+  `otel`. So "no `system.*`" holds for every data-bearing system table, not for these.
+
+**Enabling it on the live stack** (owner step; not done): set `"clickhouse": {"enabled": true}` in
+`~/.devstation/config.json`, restart devstationd, run `devstation up` (renders the service, generates
+`clickhouse.json`, applies migration 1), then `devstation doctor`. The restart alone does not add the service:
+the stack supervisor starts only what the existing compose file has, with its own service list; `devstation up`
+re-renders. Follow-up (not M1): the supervisor's `services` list in `daemon.ts` should come from
+`expectedServices(config)` once the supervisor re-renders the compose file, or an enabled ClickHouse after a
+config change would count as "not running" and back off forever. Undo: flag off and restart devstationd; `up` does not remove orphans, so remove the container
+(`docker compose -p devstation rm -s -f clickhouse`), then `docker volume rm devstation_clickhouse-data` and
+`~/.devstation/clickhouse.json`.
 

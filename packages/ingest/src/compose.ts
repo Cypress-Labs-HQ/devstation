@@ -7,13 +7,54 @@
  */
 import { stringify } from "yaml";
 import { IMAGES, endpointPort, isLocalEndpoint, type DevstationConfig } from "@devstation/contracts";
+import { CLICKHOUSE, clickhouseServerXml, clickhouseUsersXml, type ClickHouseSecrets } from "./clickhouse.ts";
 import { CONTAINER, renderCollectorConfig, usesLocalStore } from "./collector.ts";
 
 export const DEFAULT_PROJECT = "devstation";
 
-export const SERVICES = { collector: "collector", store: "rustfs", postgres: "postgres", queue: "elasticmq" } as const;
+export const SERVICES = { collector: "collector", store: "rustfs", postgres: "postgres", queue: "elasticmq", clickhouse: CLICKHOUSE.service } as const;
 
 export const VOLUMES = { store: "rustfs-data", postgres: "postgres-data", queue: "collector-queue", elasticmq: "elasticmq-data" } as const;
+
+/** The services the stack runs for this config, in start order (the collector last). */
+export function expectedServices(config: DevstationConfig): string[] {
+  return [
+    ...(usesLocalStore(config) ? [SERVICES.store] : []),
+    SERVICES.postgres,
+    ...(usesLocalQueue(config) ? [SERVICES.queue] : []),
+    ...(config.clickhouse.enabled ? [SERVICES.clickhouse] : []),
+    SERVICES.collector,
+  ];
+}
+
+/**
+ * The ClickHouse service (docs/plans/clickhouse.md): HTTP on 127.0.0.1 only (the native port stays
+ * inside the Compose network), 1 GiB, configs inlined like the collector's. No service depends on
+ * it, so a broken ClickHouse never stops the archive.
+ */
+function clickhouseService(config: DevstationConfig): Record<string, unknown> {
+  return {
+    image: IMAGES.clickhouse,
+    restart: "unless-stopped",
+    mem_limit: "1g",
+    cpus: 2,
+    // The image's entrypoint would otherwise write its own default-user file; users come from ours.
+    environment: { CLICKHOUSE_SKIP_USER_SETUP: "1" },
+    ulimits: { nofile: { soft: 262144, hard: 262144 } },
+    configs: [
+      { source: "clickhouse_server", target: CLICKHOUSE.serverConfigPath },
+      { source: "clickhouse_users", target: CLICKHOUSE.usersConfigPath },
+    ],
+    ports: [loopback(config.ports.clickhouse_http, CLICKHOUSE.http)],
+    volumes: [`${CLICKHOUSE.volume}:/var/lib/clickhouse`],
+    healthcheck: {
+      test: ["CMD", "wget", "-qO-", `http://127.0.0.1:${CLICKHOUSE.http}/ping`],
+      interval: "2s",
+      timeout: "3s",
+      retries: 60,
+    },
+  };
+}
 
 /** True when `queue.endpoint` names this machine, i.e. the stack's own shared ElasticMQ. */
 export function usesLocalQueue(config: DevstationConfig): boolean {
@@ -47,8 +88,11 @@ function escapeDollars(v: unknown): unknown {
 
 const loopback = (host: number, container: number): string => `127.0.0.1:${host}:${container}`;
 
-export function composeObject(config: DevstationConfig, project: string): Record<string, unknown> {
+/** `clickhouse`: the ClickHouse passwords, required when `clickhouse.enabled` (only their hashes are rendered). */
+export function composeObject(config: DevstationConfig, project: string, clickhouse?: ClickHouseSecrets): Record<string, unknown> {
   const { ports, store, postgres } = config;
+  const ch = config.clickhouse.enabled;
+  if (ch && clickhouse === undefined) throw new Error("clickhouse.enabled: the compose file needs the ClickHouse credentials (clickhouse.json)");
   const local = usesLocalStore(config);
   const services: Record<string, unknown> = {};
 
@@ -105,6 +149,8 @@ export function composeObject(config: DevstationConfig, project: string): Record
     };
   }
 
+  if (ch) services[SERVICES.clickhouse] = clickhouseService(config);
+
   const collector: Record<string, unknown> = {
     image: IMAGES.collector,
     restart: "unless-stopped",
@@ -127,11 +173,12 @@ export function composeObject(config: DevstationConfig, project: string): Record
     configs: {
       collector: { content: renderCollectorConfig(config) },
       ...(usesLocalQueue(config) ? { elasticmq: { content: renderElasticMqConfig(config) } } : {}),
+      ...(ch && clickhouse !== undefined ? { clickhouse_server: { content: clickhouseServerXml() }, clickhouse_users: { content: clickhouseUsersXml(clickhouse) } } : {}),
     },
-    volumes: { [VOLUMES.store]: {}, [VOLUMES.postgres]: {}, [VOLUMES.queue]: {}, [VOLUMES.elasticmq]: {} },
+    volumes: { [VOLUMES.store]: {}, [VOLUMES.postgres]: {}, [VOLUMES.queue]: {}, [VOLUMES.elasticmq]: {}, ...(ch ? { [CLICKHOUSE.volume]: {} } : {}) },
   }) as Record<string, unknown>;
 }
 
-export function renderCompose(config: DevstationConfig, project: string = DEFAULT_PROJECT): string {
-  return stringify(composeObject(config, project), { lineWidth: 0 });
+export function renderCompose(config: DevstationConfig, project: string = DEFAULT_PROJECT, clickhouse?: ClickHouseSecrets): string {
+  return stringify(composeObject(config, project, clickhouse), { lineWidth: 0 });
 }

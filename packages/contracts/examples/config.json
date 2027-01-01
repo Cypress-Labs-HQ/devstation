@@ -4,7 +4,8 @@
     "otlp_grpc": 4317,
     "daemon": 4700,
     "postgres": 5432,
-    "store_console": 9001
+    "store_console": 9001,
+    "clickhouse_http": 8123
   },
   "store": {
     "endpoint": "http://localhost:9000",
@@ -79,6 +80,9 @@
   "agents": {
     "log_user_prompts": true,
     "link_outcomes": true
+  },
+  "clickhouse": {
+    "enabled": false
   },
   "notifications": {
     "enabled": false

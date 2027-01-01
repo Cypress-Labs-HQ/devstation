@@ -11846,6 +11846,12 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 65535
+                },
+                "clickhouse_http": {
+                  "default": 8123,
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
                 }
               },
               "required": [
@@ -11853,7 +11859,8 @@
                 "otlp_grpc",
                 "daemon",
                 "postgres",
-                "store_console"
+                "store_console",
+                "clickhouse_http"
               ],
               "additionalProperties": false
             },
@@ -12234,6 +12241,19 @@
               ],
               "additionalProperties": false
             },
+            "clickhouse": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "enabled"
+              ],
+              "additionalProperties": false
+            },
             "notifications": {
               "type": "object",
               "properties": {
@@ -12261,6 +12281,7 @@
             "warnings",
             "mcp",
             "agents",
+            "clickhouse",
             "notifications"
           ],
           "additionalProperties": false
@@ -12561,6 +12582,12 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 65535
+                },
+                "clickhouse_http": {
+                  "default": 8123,
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
                 }
               },
               "required": [
@@ -12568,7 +12595,8 @@
                 "otlp_grpc",
                 "daemon",
                 "postgres",
-                "store_console"
+                "store_console",
+                "clickhouse_http"
               ],
               "additionalProperties": false
             },
@@ -12949,6 +12977,19 @@
               ],
               "additionalProperties": false
             },
+            "clickhouse": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "enabled"
+              ],
+              "additionalProperties": false
+            },
             "notifications": {
               "type": "object",
               "properties": {
@@ -12976,6 +13017,7 @@
             "warnings",
             "mcp",
             "agents",
+            "clickhouse",
             "notifications"
           ],
           "additionalProperties": false
@@ -13015,6 +13057,12 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 65535
+                },
+                "clickhouse_http": {
+                  "default": 8123,
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
                 }
               },
               "required": [
@@ -13022,7 +13070,8 @@
                 "otlp_grpc",
                 "daemon",
                 "postgres",
-                "store_console"
+                "store_console",
+                "clickhouse_http"
               ],
               "additionalProperties": false
             },
@@ -13403,6 +13452,19 @@
               ],
               "additionalProperties": false
             },
+            "clickhouse": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "enabled"
+              ],
+              "additionalProperties": false
+            },
             "notifications": {
               "type": "object",
               "properties": {
@@ -13430,6 +13492,7 @@
             "warnings",
             "mcp",
             "agents",
+            "clickhouse",
             "notifications"
           ],
           "additionalProperties": false
@@ -13469,6 +13532,12 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 65535
+                },
+                "clickhouse_http": {
+                  "default": 8123,
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
                 }
               },
               "required": [
@@ -13476,7 +13545,8 @@
                 "otlp_grpc",
                 "daemon",
                 "postgres",
-                "store_console"
+                "store_console",
+                "clickhouse_http"
               ],
               "additionalProperties": false
             },
@@ -13857,6 +13927,19 @@
               ],
               "additionalProperties": false
             },
+            "clickhouse": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "enabled"
+              ],
+              "additionalProperties": false
+            },
             "notifications": {
               "type": "object",
               "properties": {
@@ -13884,6 +13967,7 @@
             "warnings",
             "mcp",
             "agents",
+            "clickhouse",
             "notifications"
           ],
           "additionalProperties": false
@@ -13920,6 +14004,7 @@
                   "ports.otlp_grpc",
                   "ports.postgres",
                   "ports.store_console",
+                  "ports.clickhouse_http",
                   "store.endpoint",
                   "queue.endpoint"
                 ]
@@ -14006,6 +14091,7 @@
               "ports.otlp_grpc",
               "ports.postgres",
               "ports.store_console",
+              "ports.clickhouse_http",
               "store.endpoint",
               "queue.endpoint"
             ]
@@ -14059,6 +14145,7 @@
                   "ports.otlp_grpc",
                   "ports.postgres",
                   "ports.store_console",
+                  "ports.clickhouse_http",
                   "store.endpoint",
                   "queue.endpoint"
                 ]
@@ -14134,6 +14221,7 @@
                           "ports.otlp_grpc",
                           "ports.postgres",
                           "ports.store_console",
+                          "ports.clickhouse_http",
                           "store.endpoint",
                           "queue.endpoint"
                         ]
@@ -14272,6 +14360,7 @@
               "ports.otlp_grpc",
               "ports.postgres",
               "ports.store_console",
+              "ports.clickhouse_http",
               "store.endpoint",
               "queue.endpoint"
             ]
@@ -14325,6 +14414,7 @@
                   "ports.otlp_grpc",
                   "ports.postgres",
                   "ports.store_console",
+                  "ports.clickhouse_http",
                   "store.endpoint",
                   "queue.endpoint"
                 ]
@@ -14436,6 +14526,12 @@
                       "type": "integer",
                       "minimum": 1,
                       "maximum": 65535
+                    },
+                    "clickhouse_http": {
+                      "default": 8123,
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
                     }
                   },
                   "required": [
@@ -14443,7 +14539,8 @@
                     "otlp_grpc",
                     "daemon",
                     "postgres",
-                    "store_console"
+                    "store_console",
+                    "clickhouse_http"
                   ],
                   "additionalProperties": false
                 },
@@ -14824,6 +14921,19 @@
                   ],
                   "additionalProperties": false
                 },
+                "clickhouse": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "default": false,
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "enabled"
+                  ],
+                  "additionalProperties": false
+                },
                 "notifications": {
                   "type": "object",
                   "properties": {
@@ -14851,6 +14961,7 @@
                 "warnings",
                 "mcp",
                 "agents",
+                "clickhouse",
                 "notifications"
               ],
               "additionalProperties": false
@@ -14890,6 +15001,12 @@
                       "type": "integer",
                       "minimum": 1,
                       "maximum": 65535
+                    },
+                    "clickhouse_http": {
+                      "default": 8123,
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
                     }
                   },
                   "required": [
@@ -14897,7 +15014,8 @@
                     "otlp_grpc",
                     "daemon",
                     "postgres",
-                    "store_console"
+                    "store_console",
+                    "clickhouse_http"
                   ],
                   "additionalProperties": false
                 },
@@ -15278,6 +15396,19 @@
                   ],
                   "additionalProperties": false
                 },
+                "clickhouse": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "default": false,
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "enabled"
+                  ],
+                  "additionalProperties": false
+                },
                 "notifications": {
                   "type": "object",
                   "properties": {
@@ -15305,6 +15436,7 @@
                 "warnings",
                 "mcp",
                 "agents",
+                "clickhouse",
                 "notifications"
               ],
               "additionalProperties": false
@@ -15344,6 +15476,12 @@
                       "type": "integer",
                       "minimum": 1,
                       "maximum": 65535
+                    },
+                    "clickhouse_http": {
+                      "default": 8123,
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 65535
                     }
                   },
                   "required": [
@@ -15351,7 +15489,8 @@
                     "otlp_grpc",
                     "daemon",
                     "postgres",
-                    "store_console"
+                    "store_console",
+                    "clickhouse_http"
                   ],
                   "additionalProperties": false
                 },
@@ -15732,6 +15871,19 @@
                   ],
                   "additionalProperties": false
                 },
+                "clickhouse": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "default": false,
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "enabled"
+                  ],
+                  "additionalProperties": false
+                },
                 "notifications": {
                   "type": "object",
                   "properties": {
@@ -15759,6 +15911,7 @@
                 "warnings",
                 "mcp",
                 "agents",
+                "clickhouse",
                 "notifications"
               ],
               "additionalProperties": false
@@ -15795,6 +15948,7 @@
                       "ports.otlp_grpc",
                       "ports.postgres",
                       "ports.store_console",
+                      "ports.clickhouse_http",
                       "store.endpoint",
                       "queue.endpoint"
                     ]

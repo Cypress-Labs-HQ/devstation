@@ -1,0 +1,105 @@
+name: devstation
+services:
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: devstation
+      RUSTFS_SECRET_KEY: devstation-local-secret
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - 127.0.0.1:9000:9000
+      - 127.0.0.1:9001:9001
+    volumes:
+      - rustfs-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - -fsS
+        - http://127.0.0.1:9000/health
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  postgres:
+    image: postgres:18.7
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: devstation
+      POSTGRES_PASSWORD: devstation
+      POSTGRES_DB: postgres
+    ports:
+      - 127.0.0.1:5432:5432
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test:
+        - CMD
+        - pg_isready
+        - -h
+        - 127.0.0.1
+        - -U
+        - devstation
+        - -d
+        - postgres
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.6.15
+    restart: unless-stopped
+    user: 0:0
+    configs:
+      - source: elasticmq
+        target: /opt/elasticmq.conf
+    ports:
+      - 127.0.0.1:9324:9324
+    volumes:
+      - elasticmq-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -qO-
+        - http://127.0.0.1:9324/?Action=ListQueues
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    restart: unless-stopped
+    user: 0:0
+    command:
+      - --config
+      - /etc/otelcol-contrib/config.yaml
+    configs:
+      - source: collector
+        target: /etc/otelcol-contrib/config.yaml
+    ports:
+      - 127.0.0.1:4318:4318
+      - 127.0.0.1:4317:4317
+      - 127.0.0.1::8888
+    volumes:
+      - collector-queue:/var/lib/otelcol/queue
+    environment:
+      AWS_ACCESS_KEY_ID: devstation
+      AWS_SECRET_ACCESS_KEY: devstation-local-secret
+    depends_on:
+      rustfs:
+        condition: service_healthy
+configs:
+  collector:
+    content: <collector config>
+  elasticmq:
+    content: |
+      include classpath("application.conf")
+      node-address { protocol = http, host = "localhost", port = 9324, context-path = "" }
+      rest-sqs { enabled = true, bind-port = 9324, bind-hostname = "0.0.0.0", sqs-limits = strict }
+      rest-stats { enabled = false }
+      queues-storage { enabled = true, path = "/data/queues.conf" }
+      messages-storage.enabled = true
+volumes:
+  rustfs-data: {}
+  postgres-data: {}
+  collector-queue: {}
+  elasticmq-data: {}

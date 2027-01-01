@@ -29,6 +29,8 @@ export const ConfigSchema = z
         daemon: port.default(4700),
         postgres: port.default(5432),
         store_console: port.default(9001),
+        /** ClickHouse HTTP, published on 127.0.0.1 only when `clickhouse.enabled`; the native port never is. */
+        clickhouse_http: port.default(8123),
       })
       // Strict: the store and queue ports live in their endpoints; a leftover `ports.store` must not be ignored.
       .strict()
@@ -147,6 +149,17 @@ export const ConfigSchema = z
       .strict()
       .prefault({}),
     /**
+     * ClickHouse, the derived query store for agent telemetry (docs/plans/clickhouse.md). Off by
+     * default. On: the stack runs it and `devstation up` applies its migrations. The S3 archive stays
+     * the source of truth. Its passwords live in `clickhouse.json` in the state dir, never here.
+     */
+    clickhouse: z
+      .object({
+        enabled: z.boolean().default(false),
+      })
+      .strict()
+      .prefault({}),
+    /**
      * In-app toasts and macOS notification banners for new warnings. Off by default (owner
      * decision, a deviation from DESIGN.md): warnings always show on the overview.
      */
@@ -194,4 +207,6 @@ export const STATE_FILES = {
   rustfsData: "data/rustfs",
   postgresData: "data/postgres",
   collectorQueue: "data/collector-queue",
+  /** ClickHouse user passwords (0600), generated when ClickHouse is first enabled. */
+  clickhouseSecrets: "clickhouse.json",
 } as const;

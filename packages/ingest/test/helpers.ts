@@ -58,6 +58,7 @@ export async function testStack(extra: DevstationConfigInput = {}): Promise<Test
     postgres: await freePort(taken),
     store_console: await freePort(taken),
     daemon: await freePort(taken),
+    clickhouse_http: await freePort(taken),
   };
   const storePort = await freePort(taken);
   const queuePort = await freePort(taken);

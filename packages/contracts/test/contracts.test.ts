@@ -232,7 +232,8 @@ describe("registry and config", () => {
   it("an empty config is all defaults, matching examples/config.json", () => {
     const c = ConfigSchema.parse({});
     expect(c).toEqual(example("config.json"));
-    expect(c.ports).toEqual({ otlp_http: 4318, otlp_grpc: 4317, daemon: 4700, postgres: 5432, store_console: 9001 });
+    expect(c.ports).toEqual({ otlp_http: 4318, otlp_grpc: 4317, daemon: 4700, postgres: 5432, store_console: 9001, clickhouse_http: 8123 });
+    expect(c.clickhouse.enabled).toBe(false);
     expect([c.store.endpoint, c.queue.endpoint]).toEqual(["http://localhost:9000", "http://localhost:9324"]);
     expect(c.reaper.enabled).toBe(false);
   });

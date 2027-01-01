@@ -9,6 +9,8 @@ export const IMAGES = {
   postgres: "postgres:18.7",
   /** Local SQS for repos whose manifest says `queue: "sqs"`; same pin as bookbuilder's compose file. */
   elasticmq: "softwaremill/elasticmq-native:1.6.15",
+  /** The agent-telemetry query store (docs/plans/clickhouse.md); 26.8 is the current LTS line. */
+  clickhouse: "clickhouse/clickhouse-server:26.8.82.12",
 } as const;
 
 export const SCHEMA_VERSION = 1 as const;

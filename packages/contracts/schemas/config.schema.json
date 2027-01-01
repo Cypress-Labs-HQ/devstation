@@ -36,6 +36,12 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 65535
+        },
+        "clickhouse_http": {
+          "default": 8123,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
         }
       },
       "additionalProperties": false
@@ -348,6 +354,17 @@
         },
         "link_outcomes": {
           "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "clickhouse": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "default": false,
           "type": "boolean"
         }
       },

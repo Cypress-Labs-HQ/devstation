@@ -18,12 +18,12 @@ import {
 } from "../src/index.ts";
 
 /** The default ports: a partial patch keeps the defaults it does not set, so generated ports avoid them. */
-const DEFAULT_PORTS = new Set([4317, 4318, 4700, 5432, 9000, 9001, 9324]);
+const DEFAULT_PORTS = new Set([4317, 4318, 4700, 5432, 8123, 9000, 9001, 9324]);
 
-/** Seven distinct ports below the worktree range (41000–41999), one per port-like setting. */
+/** Eight distinct ports below the worktree range (41000–41999), one per port-like setting. */
 const portSet = fc.uniqueArray(
   fc.integer({ min: 1024, max: 40_999 }).filter((p) => !DEFAULT_PORTS.has(p)),
-  { minLength: 7, maxLength: 7 },
+  { minLength: 8, maxLength: 8 },
 );
 
 /** Any valid value for every editable setting. */
@@ -39,7 +39,7 @@ const validSettings = fc
     host: fc.constantFrom("localhost", "127.0.0.1"),
   })
   .map((r): Partial<Record<SettingPath, number | boolean | string | null>> => {
-    const [p0, p1, p2, p3, p4, p5, p6] = r.ports as [number, number, number, number, number, number, number];
+    const [p0, p1, p2, p3, p4, p5, p6, p7] = r.ports as [number, number, number, number, number, number, number, number];
     const [a, i, ap, t] = r.days as [number, number, number, number];
     const [b, f, l, s, q] = r.warn as [number, number, number, number, number];
     return {
@@ -60,6 +60,7 @@ const validSettings = fc
       "ports.otlp_grpc": p2,
       "ports.postgres": p3,
       "ports.store_console": p4,
+      "ports.clickhouse_http": p7,
       "store.endpoint": r.aws ? null : `http://${r.host}:${p5}`,
       "queue.endpoint": `http://${r.host}:${p6}`,
     };
@@ -198,6 +199,9 @@ describe("applySettings", () => {
     const range = applySettings(d, { "ports.daemon": 41_005 });
     expect(range.ok).toBe(false);
     if (!range.ok) expect(range.errors["ports.daemon"]).toMatch(/worktree port range/);
+    const ch = applySettings(d, { "ports.clickhouse_http": d.ports.postgres });
+    expect(ch.ok).toBe(false);
+    if (!ch.ok) expect(ch.errors["ports.clickhouse_http"]).toMatch(/also used by ports\.postgres/);
     // AWS S3 (no endpoint) has no local port to clash
     expect(applySettings(d, { "store.endpoint": null }).ok).toBe(true);
   });

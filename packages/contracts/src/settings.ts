@@ -26,6 +26,7 @@ export const SETTING_PATHS = [
   "ports.otlp_grpc",
   "ports.postgres",
   "ports.store_console",
+  "ports.clickhouse_http",
   "store.endpoint",
   "queue.endpoint",
 ] as const;
@@ -73,6 +74,7 @@ export const SETTING_FIELDS: Record<SettingPath, SettingMeta> = {
   "ports.otlp_grpc": restart("OTLP/gRPC (collector)", "port", "The collector's gRPC receiver."),
   "ports.postgres": restart("Postgres", "port", "Worktree env files name this port."),
   "ports.store_console": restart("RustFS console", "port", "The store's web console."),
+  "ports.clickhouse_http": restart("ClickHouse (HTTP)", "port", "Used only when clickhouse.enabled is true in config.json."),
   "store.endpoint": restart("Store endpoint (S3)", "endpoint_or_aws", "A local endpoint runs RustFS on its port. Empty means AWS S3."),
   "queue.endpoint": restart("Queue endpoint (SQS)", "endpoint", "A local endpoint runs ElasticMQ on its port."),
 };
@@ -249,6 +251,7 @@ function fixedPorts(c: DevstationConfig): [SettingPath, number][] {
     ["ports.otlp_grpc", c.ports.otlp_grpc],
     ["ports.postgres", c.ports.postgres],
     ["ports.store_console", c.ports.store_console],
+    ["ports.clickhouse_http", c.ports.clickhouse_http],
   ];
   if (c.store.endpoint !== null && isLocalEndpoint(c.store.endpoint)) out.push(["store.endpoint", endpointPort(c.store.endpoint)]);
   if (isLocalEndpoint(c.queue.endpoint)) out.push(["queue.endpoint", endpointPort(c.queue.endpoint)]);

@@ -1,0 +1,264 @@
+/**
+ * ClickHouse, the derived query store for agent telemetry (docs/plans/clickhouse.md, M1): its
+ * server and users config for the Compose stack, the generated passwords, and a minimal client over
+ * ClickHouse's HTTP interface (plain `fetch`, no driver dependency).
+ *
+ * Users: `devstation` (the writer: DDL and inserts on `otel` only; the daemon now, the collector
+ * from M3) and `agent_ro` (read-only SELECT on `otel`, the prototype's limits). The default user is
+ * removed. Passwords are random, kept in `<state dir>/clickhouse.json` (0600); rendered files carry
+ * only their SHA-256.
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { STATE_FILES, errorMessage } from "@devstation/contracts";
+
+export const CLICKHOUSE = {
+  service: "clickhouse",
+  volume: "clickhouse-data",
+  database: "otel",
+  users: { writer: "devstation", reader: "agent_ro" },
+  /** Container-side ports. Only HTTP is published (on 127.0.0.1); native 9000 stays in the Compose network. */
+  http: 8123,
+  serverConfigPath: "/etc/clickhouse-server/config.d/devstation.xml",
+  usersConfigPath: "/etc/clickhouse-server/users.d/devstation.xml",
+} as const;
+
+export interface ClickHouseSecrets {
+  writer_password: string;
+  agent_ro_password: string;
+}
+
+const newPassword = (): string => crypto.randomBytes(24).toString("base64url");
+
+/**
+ * The ClickHouse passwords, generated on first use into `clickhouse.json` (0600). An existing file
+ * that cannot be read is an error, never silently replaced.
+ */
+export function loadClickHouseSecrets(stateDir: string): ClickHouseSecrets {
+  const file = path.join(stateDir, STATE_FILES.clickhouseSecrets);
+  if (fs.existsSync(file)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<ClickHouseSecrets>;
+      if (typeof raw.writer_password === "string" && raw.writer_password !== "" && typeof raw.agent_ro_password === "string" && raw.agent_ro_password !== "") {
+        return { writer_password: raw.writer_password, agent_ro_password: raw.agent_ro_password };
+      }
+      throw new Error("missing writer_password or agent_ro_password");
+    } catch (err) {
+      throw new Error(`${file}: ${errorMessage(err)}; fix or remove it (removing it sets new ClickHouse passwords at the next devstation up)`, { cause: err });
+    }
+  }
+  const secrets: ClickHouseSecrets = { writer_password: newPassword(), agent_ro_password: newPassword() };
+  fs.mkdirSync(stateDir, { recursive: true });
+  const tmp = path.join(stateDir, `.${STATE_FILES.clickhouseSecrets}.${process.pid}.tmp`);
+  fs.writeFileSync(tmp, `${JSON.stringify(secrets, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  return secrets;
+}
+
+const sha256 = (s: string): string => crypto.createHash("sha256").update(s).digest("hex");
+
+/** System logs dropped: their merges reserve memory the 1 GiB container cannot spare. */
+const REMOVED_LOGS = [
+  "metric_log",
+  "asynchronous_metric_log",
+  "trace_log",
+  "text_log",
+  "query_thread_log",
+  "query_views_log",
+  "processors_profile_log",
+  "opentelemetry_span_log",
+  "part_log",
+  "latency_log",
+  "error_log",
+  "session_log",
+  "query_metric_log",
+  "asynchronous_insert_log",
+  "backup_log",
+  "blob_storage_log",
+  "s3queue_log",
+  "crash_log",
+] as const;
+
+/**
+ * Server config (config.d), the prototype's low-memory settings for a 1 GiB container.
+ * Sources: clickhouse.com/docs/operations/tips (low memory), server settings "background".
+ */
+export function clickhouseServerXml(): string {
+  return `<clickhouse>
+    <!-- Below the container's 1 GiB mem_limit, so the server refuses queries before the kernel kills it. -->
+    <max_server_memory_usage>805306368</max_server_memory_usage>
+    <mark_cache_size>134217728</mark_cache_size>
+    <index_mark_cache_size>67108864</index_mark_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+    <primary_index_cache_size>67108864</primary_index_cache_size>
+    <background_pool_size>4</background_pool_size>
+    <background_common_pool_size>2</background_common_pool_size>
+    <background_move_pool_size>1</background_move_pool_size>
+    <background_fetches_pool_size>1</background_fetches_pool_size>
+    <background_schedule_pool_size>8</background_schedule_pool_size>
+    <background_buffer_flush_schedule_pool_size>1</background_buffer_flush_schedule_pool_size>
+    <background_distributed_schedule_pool_size>1</background_distributed_schedule_pool_size>
+    <background_message_broker_schedule_pool_size>1</background_message_broker_schedule_pool_size>
+    <max_concurrent_queries>20</max_concurrent_queries>
+    <!-- A pool of 4 fails the server's start-up check with the default thresholds (20), so they scale with it. -->
+    <merge_tree>
+        <number_of_free_entries_in_pool_to_execute_mutation>4</number_of_free_entries_in_pool_to_execute_mutation>
+        <number_of_free_entries_in_pool_to_lower_max_size_of_merge>4</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>4</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+    </merge_tree>
+    <!-- system.* readable only with a grant; agent_ro has none. -->
+    <access_control_improvements>
+        <select_from_system_db_requires_grant>true</select_from_system_db_requires_grant>
+        <select_from_information_schema_requires_grant>true</select_from_information_schema_requires_grant>
+    </access_control_improvements>
+${REMOVED_LOGS.map((l) => `    <${l} remove="1"/>`).join("\n")}
+    <!-- Kept for per-query duration, bytes read and memory; one day. -->
+    <query_log replace="1">
+        <database>system</database>
+        <table>query_log</table>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 1 DAY DELETE</ttl>
+        <flush_interval_milliseconds>7500</flush_interval_milliseconds>
+    </query_log>
+    <logger>
+        <level>warning</level>
+        <console>1</console>
+    </logger>
+</clickhouse>
+`;
+}
+
+/**
+ * Users config (users.d): the writer, the read-only `agent_ro` with the prototype's limits (it
+ * passed 25 lockdown checks) and its quota, and no default user.
+ */
+export function clickhouseUsersXml(secrets: ClickHouseSecrets): string {
+  const { writer, reader } = CLICKHOUSE.users;
+  const db = CLICKHOUSE.database;
+  return `<clickhouse>
+    <profiles>
+        <default>
+            <max_threads>4</max_threads>
+            <max_memory_usage>536870912</max_memory_usage>
+        </default>
+        <${reader}>
+            <readonly>1</readonly>
+            <max_threads>2</max_threads>
+            <max_execution_time>10</max_execution_time>
+            <timeout_overflow_mode>throw</timeout_overflow_mode>
+            <max_memory_usage>268435456</max_memory_usage>
+            <max_result_rows>5000</max_result_rows>
+            <max_result_bytes>5242880</max_result_bytes>
+            <result_overflow_mode>throw</result_overflow_mode>
+            <max_rows_to_read>500000000</max_rows_to_read>
+            <read_overflow_mode>throw</read_overflow_mode>
+            <max_query_size>65536</max_query_size>
+            <max_concurrent_queries_for_user>4</max_concurrent_queries_for_user>
+            <allow_ddl>0</allow_ddl>
+            <allow_introspection_functions>0</allow_introspection_functions>
+        </${reader}>
+    </profiles>
+    <users>
+        <default remove="1"/>
+        <${writer}>
+            <password_sha256_hex>${sha256(secrets.writer_password)}</password_sha256_hex>
+            <networks><ip>::/0</ip></networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants><query>GRANT ALL ON ${db}.*</query></grants>
+        </${writer}>
+        <${reader}>
+            <password_sha256_hex>${sha256(secrets.agent_ro_password)}</password_sha256_hex>
+            <networks><ip>::/0</ip></networks>
+            <profile>${reader}</profile>
+            <quota>${reader}</quota>
+            <grants><query>GRANT SELECT, SHOW COLUMNS ON ${db}.*</query></grants>
+        </${reader}>
+    </users>
+    <quotas>
+        <${reader}>
+            <interval>
+                <duration>3600</duration>
+                <queries>2000</queries>
+                <errors>500</errors>
+                <execution_time>600</execution_time>
+            </interval>
+        </${reader}>
+    </quotas>
+</clickhouse>
+`;
+}
+
+/** What the migration runner and `doctor` need from ClickHouse. */
+export interface ChClient {
+  /** `/ping`: the server answers. */
+  ping(): Promise<void>;
+  /** A statement with no result (DDL, INSERT … VALUES). */
+  exec(sql: string): Promise<void>;
+  /** A SELECT (no FORMAT clause of its own); rows as JSON objects. */
+  query(sql: string): Promise<Record<string, unknown>[]>;
+  insert(table: string, rows: Record<string, unknown>[]): Promise<void>;
+}
+
+/** A refused request, with ClickHouse's error code when it sent one (e.g. 164 READONLY, 497 ACCESS_DENIED). */
+export class ChError extends Error {
+  readonly code: number | null;
+  constructor(message: string, code: number | null) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export interface HttpChOptions {
+  /** e.g. `http://127.0.0.1:8123`. */
+  url: string;
+  user: string;
+  password: string;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+}
+
+/** ClickHouse over HTTP: the SQL is the POST body, credentials go in headers, never in the URL. */
+export function httpChClient(o: HttpChOptions): ChClient {
+  const fetchImpl = o.fetch ?? fetch;
+  const timeoutMs = o.timeoutMs ?? 30_000;
+  const base = o.url.replace(/\/$/, "");
+
+  async function post(sql: string): Promise<string> {
+    const res = await fetchImpl(`${base}/`, {
+      method: "POST",
+      headers: { "X-ClickHouse-User": o.user, "X-ClickHouse-Key": o.password },
+      body: sql,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text();
+    const header = res.headers.get("X-ClickHouse-Exception-Code");
+    if (!res.ok || header !== null) {
+      const code = header !== null ? Number(header) : Number(/^Code: (\d+)\./.exec(text)?.[1] ?? Number.NaN);
+      throw new ChError(`ClickHouse ${o.user}: ${text.trim().split("\n")[0] ?? `HTTP ${res.status}`}`, Number.isFinite(code) ? code : null);
+    }
+    return text;
+  }
+
+  return {
+    async ping() {
+      const res = await fetchImpl(`${base}/ping`, { signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)) });
+      if (!res.ok) throw new ChError(`ClickHouse /ping answered HTTP ${res.status}`, null);
+    },
+    async exec(sql) {
+      await post(sql);
+    },
+    async query(sql) {
+      // FORMAT in the SQL, not `default_format` in the URL: a readonly user may not change settings.
+      const text = await post(`${sql}\nFORMAT JSONEachRow`);
+      return text
+        .split("\n")
+        .filter((l) => l.trim() !== "")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+    },
+    async insert(table, rows) {
+      await post(`INSERT INTO ${table} FORMAT JSONEachRow\n${rows.map((r) => JSON.stringify(r)).join("\n")}`);
+    },
+  };
+}

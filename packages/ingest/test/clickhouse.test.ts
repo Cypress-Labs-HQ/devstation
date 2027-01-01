@@ -1,0 +1,219 @@
+/**
+ * ClickHouse in the stack (docs/plans/clickhouse.md, M1): off by default, and when on, a pinned
+ * image on 127.0.0.1 only (HTTP, never the native port), a 1 GiB cap, the low-memory server config
+ * and the two users, with passwords only as SHA-256 in the rendered files.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import * as fc from "fast-check";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parse, stringify } from "yaml";
+import { ConfigSchema, IMAGES, STATE_FILES, defaultConfig, type DevstationConfig, type DevstationConfigInput } from "@devstation/contracts";
+import { CLICKHOUSE, clickhouseServerXml, clickhouseUsersXml, loadClickHouseSecrets, type ClickHouseSecrets } from "../src/clickhouse.ts";
+import { composeObject, expectedServices, renderCompose } from "../src/compose.ts";
+
+type Obj = Record<string, unknown>;
+const cfg = (input: DevstationConfigInput = {}): DevstationConfig => ConfigSchema.parse(input);
+const on = (input: DevstationConfigInput = {}): DevstationConfig => cfg({ ...input, clickhouse: { enabled: true } });
+const SECRETS: ClickHouseSecrets = { writer_password: "w-secret-for-tests-0123456789", agent_ro_password: "r-secret-for-tests-9876543210" };
+const sha = (s: string): string => crypto.createHash("sha256").update(s).digest("hex");
+
+function get(o: unknown, ...keys: string[]): unknown {
+  let cur = o;
+  for (const k of keys) {
+    if (typeof cur !== "object" || cur === null) return undefined;
+    cur = (cur as Obj)[k];
+  }
+  return cur;
+}
+
+/** The compose document with the collector config masked: the collector is not this feature's to change. */
+function masked(config: DevstationConfig, secrets?: ClickHouseSecrets): string {
+  const o = composeObject(config, "devstation", secrets);
+  const configs = o.configs as Record<string, { content: string }>;
+  if (configs.collector !== undefined) configs.collector.content = "<collector config>";
+  return stringify(o, { lineWidth: 0 });
+}
+
+describe("ClickHouse off (the default)", () => {
+  it("defaults: clickhouse.enabled false, ports.clickhouse_http 8123", () => {
+    const c = defaultConfig();
+    expect(c.clickhouse.enabled).toBe(false);
+    expect(c.ports.clickhouse_http).toBe(8123);
+  });
+
+  it("renders the compose file byte-identical to before ClickHouse existed", () => {
+    // Fixture written from `main` before this feature. A deliberate compose change regenerates it.
+    const before = fs.readFileSync(path.join(import.meta.dirname, "fixtures", "compose-default.yaml"), "utf8");
+    expect(masked(defaultConfig())).toBe(before);
+    expect(masked(defaultConfig(), SECRETS)).toBe(before);
+  });
+
+  it("has no ClickHouse service, config, volume or port", () => {
+    const text = renderCompose(cfg({ ports: { clickhouse_http: 18123 } }), "p", SECRETS);
+    expect(text.toLowerCase()).not.toContain("clickhouse");
+    expect(text).not.toContain("18123");
+    expect(expectedServices(defaultConfig())).not.toContain(CLICKHOUSE.service);
+  });
+});
+
+describe("ClickHouse on", () => {
+  const doc = parse(renderCompose(on({ ports: { clickhouse_http: 18123 } }), "p", SECRETS)) as Obj;
+  const svc = get(doc, "services", CLICKHOUSE.service) as Obj;
+
+  it("runs the pinned LTS image, never a floating tag", () => {
+    expect(svc.image).toBe(IMAGES.clickhouse);
+    expect(IMAGES.clickhouse).toMatch(/^clickhouse\/clickhouse-server:\d+\.\d+\.\d+\.\d+$/);
+  });
+
+  it("publishes only the HTTP port, on 127.0.0.1, and never the native port", () => {
+    expect(svc.ports).toEqual(["127.0.0.1:18123:8123"]);
+    expect(JSON.stringify(svc.ports)).not.toMatch(/:(9000|9009|9004|9005)\b/);
+    expect(svc.expose).toBeUndefined();
+    expect(svc.network_mode).toBeUndefined();
+  });
+
+  it("caps memory at 1 GiB and CPUs at 2, restarts unless stopped, keeps data in a named volume, has a health check", () => {
+    expect(svc.mem_limit).toBe("1g");
+    expect(svc.cpus).toBe(2);
+    expect(svc.restart).toBe("unless-stopped");
+    expect(svc.volumes).toEqual([`${CLICKHOUSE.volume}:/var/lib/clickhouse`]);
+    expect(get(doc, "volumes", CLICKHOUSE.volume)).toEqual({});
+    expect(get(svc, "healthcheck", "test")).toEqual(["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]);
+  });
+
+  it("gets its server and users config the way the other services do (inline Compose configs, no bind mounts)", () => {
+    expect(svc.configs).toEqual([
+      { source: "clickhouse_server", target: "/etc/clickhouse-server/config.d/devstation.xml" },
+      { source: "clickhouse_users", target: "/etc/clickhouse-server/users.d/devstation.xml" },
+    ]);
+    expect(get(doc, "configs", "clickhouse_server", "content")).toBe(clickhouseServerXml());
+    expect(get(doc, "configs", "clickhouse_users", "content")).toBe(clickhouseUsersXml(SECRETS));
+    expect(JSON.stringify(svc.volumes)).not.toContain("/etc/");
+  });
+
+  it("never renders a password in plain text", () => {
+    const text = renderCompose(on(), "p", SECRETS);
+    expect(text).not.toContain(SECRETS.writer_password);
+    expect(text).not.toContain(SECRETS.agent_ro_password);
+    expect(text).toContain(sha(SECRETS.writer_password));
+    expect(text).toContain(sha(SECRETS.agent_ro_password));
+  });
+
+  it("has no depends_on from the collector (a broken ClickHouse must never stop the archive)", () => {
+    expect(JSON.stringify(get(doc, "services", "collector", "depends_on") ?? {})).not.toContain(CLICKHOUSE.service);
+  });
+
+  it("is an expected service, started with the infrastructure before the collector", () => {
+    expect(expectedServices(on())).toEqual(["rustfs", "postgres", "elasticmq", CLICKHOUSE.service, "collector"]);
+  });
+
+  it("refuses to render without credentials", () => {
+    expect(() => renderCompose(on(), "p")).toThrow(/credentials/);
+  });
+
+  it("property: every published port is loopback, ClickHouse publishes exactly its HTTP port", async () => {
+    const port = fc.integer({ min: 1024, max: 65535 });
+    await fc.assert(
+      fc.property(port, (ch) => {
+        const d = parse(renderCompose(on({ ports: { clickhouse_http: ch } }), "p", SECRETS)) as Obj;
+        const published = Object.values(get(d, "services") as Obj).flatMap((s) => (get(s, "ports") ?? []) as string[]);
+        for (const p of published) expect(p.startsWith("127.0.0.1:")).toBe(true);
+        expect(get(d, "services", CLICKHOUSE.service, "ports")).toEqual([`127.0.0.1:${ch}:8123`]);
+      }),
+    );
+  });
+});
+
+describe("clickhouseServerXml (the prototype's low-memory config)", () => {
+  const xml = clickhouseServerXml();
+
+  it("caps the server below the container limit and keeps caches small", () => {
+    expect(xml).toContain("<max_server_memory_usage>805306368</max_server_memory_usage>");
+    expect(xml).toContain("<uncompressed_cache_size>0</uncompressed_cache_size>");
+  });
+
+  it("runs a small background pool, with the merge_tree thresholds the small pool needs to start", () => {
+    expect(xml).toContain("<background_pool_size>4</background_pool_size>");
+    for (const k of ["number_of_free_entries_in_pool_to_execute_mutation", "number_of_free_entries_in_pool_to_lower_max_size_of_merge", "number_of_free_entries_in_pool_to_execute_optimize_entire_partition"]) {
+      expect(xml).toContain(`<${k}>4</${k}>`);
+    }
+  });
+
+  it("turns system logs off except a query_log with a 1-day TTL", () => {
+    for (const log of ["metric_log", "asynchronous_metric_log", "trace_log", "text_log", "part_log", "session_log", "query_thread_log"]) {
+      expect(xml).toContain(`<${log} remove="1"/>`);
+    }
+    expect(xml).toMatch(/<query_log replace="1">[\s\S]*<ttl>event_date \+ INTERVAL 1 DAY DELETE<\/ttl>[\s\S]*<\/query_log>/);
+  });
+
+  it("makes system tables need a grant", () => {
+    expect(xml).toContain("<select_from_system_db_requires_grant>true</select_from_system_db_requires_grant>");
+    expect(xml).toContain("<select_from_information_schema_requires_grant>true</select_from_information_schema_requires_grant>");
+  });
+});
+
+describe("clickhouseUsersXml", () => {
+  const xml = clickhouseUsersXml(SECRETS);
+
+  it("removes the passwordless default user", () => {
+    expect(xml).toContain('<default remove="1"/>');
+  });
+
+  it("gives the writer all rights on the otel database only", () => {
+    expect(xml).toMatch(new RegExp(`<${CLICKHOUSE.users.writer}>[\\s\\S]*<password_sha256_hex>${sha(SECRETS.writer_password)}</password_sha256_hex>[\\s\\S]*GRANT ALL ON otel\\.\\*[\\s\\S]*</${CLICKHOUSE.users.writer}>`));
+  });
+
+  it("makes agent_ro read-only with the prototype's limits, SELECT on otel only, and a quota", () => {
+    expect(CLICKHOUSE.users.reader).toBe("agent_ro");
+    expect(xml).toMatch(/<agent_ro>[\s\S]*<password_sha256_hex>[0-9a-f]{64}<\/password_sha256_hex>[\s\S]*GRANT SELECT, SHOW COLUMNS ON otel\.\*[\s\S]*<\/agent_ro>/);
+    for (const [k, v] of [
+      ["readonly", "1"],
+      ["max_execution_time", "10"],
+      ["max_memory_usage", "268435456"],
+      ["max_threads", "2"],
+      ["max_rows_to_read", "500000000"],
+      ["max_query_size", "65536"],
+      ["max_result_rows", "5000"],
+      ["max_concurrent_queries_for_user", "4"],
+      ["allow_introspection_functions", "0"],
+      ["allow_ddl", "0"],
+    ]) {
+      expect(xml).toMatch(new RegExp(`<profiles>[\\s\\S]*<agent_ro>[\\s\\S]*<${k}>${v}</${k}>[\\s\\S]*</agent_ro>[\\s\\S]*</profiles>`));
+    }
+    expect(xml).toMatch(/<quotas>[\s\S]*<agent_ro>[\s\S]*<duration>3600<\/duration>[\s\S]*<queries>2000<\/queries>/);
+  });
+});
+
+describe("loadClickHouseSecrets", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ch-secrets-"));
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("generates two distinct random passwords once, in a 0600 file, and reuses them", () => {
+    const a = loadClickHouseSecrets(dir);
+    const file = path.join(dir, STATE_FILES.clickhouseSecrets);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(a.writer_password).toMatch(/^[A-Za-z0-9_-]{32,}$/);
+    expect(a.agent_ro_password).toMatch(/^[A-Za-z0-9_-]{32,}$/);
+    expect(a.writer_password).not.toBe(a.agent_ro_password);
+    expect(loadClickHouseSecrets(dir)).toEqual(a);
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "ch-secrets-"));
+    try {
+      expect(loadClickHouseSecrets(other).writer_password).not.toBe(a.writer_password);
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an unreadable secrets file instead of replacing it (the running server keeps the old hashes)", () => {
+    fs.writeFileSync(path.join(dir, STATE_FILES.clickhouseSecrets), "{not json");
+    expect(() => loadClickHouseSecrets(dir)).toThrow(/clickhouse\.json/);
+  });
+});

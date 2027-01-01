@@ -26,9 +26,11 @@ import {
   type StackStatus,
 } from "@devstation/contracts";
 import { checkClaude, checkCodex } from "./agents.ts";
+import { MIGRATIONS_DIR, latestVersion, loadMigrations, migrate, schemaVersion } from "./ch-migrate.ts";
+import { CLICKHOUSE, httpChClient, loadClickHouseSecrets, type ChClient, type ClickHouseSecrets } from "./clickhouse.ts";
 import { CONTAINER, renderCollectorConfig, usesLocalStore } from "./collector.ts";
 import { Compose, DEFAULT_COMPOSE_PROJECT_ENV, execFileRunner, isPortFree, publishedPorts, type Exec, type PortPublisher } from "./docker.ts";
-import { DEFAULT_PROJECT, SERVICES, VOLUMES, renderCompose, usesLocalQueue } from "./compose.ts";
+import { DEFAULT_PROJECT, SERVICES, VOLUMES, expectedServices, renderCompose, usesLocalQueue } from "./compose.ts";
 import { otlpLogs, postOtlp, readObjectText } from "./otlp-client.ts";
 import { lifecycleMatches, lifecycleRules, sweep } from "./retention.ts";
 import { hookInstalled, rcLine } from "./shell.ts";
@@ -46,6 +48,8 @@ export interface IngestOptions {
   /** `doctor` round-trip budget (DESIGN.md: 20 seconds). */
   probeTimeoutMs?: number;
   pollMs?: number;
+  /** ClickHouse as the writer user. Default: HTTP on `ports.clickhouse_http` with the generated password. Tests pass a fake. */
+  clickhouseClient?: ChClient;
 }
 
 type CheckName = ServiceCheck["name"];
@@ -125,7 +129,13 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
   const otlpBase = `http://127.0.0.1:${config.ports.otlp_http}`;
   /** Rendered on every use: retention settings change live (the daemon updates `config` in place). */
   const rules = (): ReturnType<typeof lifecycleRules> => lifecycleRules(config);
-  const expected: string[] = [...(local ? [SERVICES.store] : []), SERVICES.postgres, ...(localQueue ? [SERVICES.queue] : []), SERVICES.collector];
+  const expected: string[] = expectedServices(config);
+  const clickhouseOn = config.clickhouse.enabled;
+  const clickhouseUrl = `http://127.0.0.1:${config.ports.clickhouse_http}`;
+  /** The ClickHouse passwords, generated on first use; undefined when ClickHouse is off. */
+  const clickhouseSecrets = (): ClickHouseSecrets | undefined => (clickhouseOn ? loadClickHouseSecrets(deps.stateDir) : undefined);
+  const clickhouse = (secrets: ClickHouseSecrets): ChClient =>
+    opts.clickhouseClient ?? httpChClient({ url: clickhouseUrl, user: CLICKHOUSE.users.writer, password: secrets.writer_password, fetch: fetchImpl });
 
   /** Lifecycle rules read back and the store is AWS S3: no sweeper needed. Null until checked. */
   let lifecycleTrusted: boolean | null = null;
@@ -144,6 +154,7 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
         ]
       : []),
     ...(localQueue ? [{ port: endpointPort(config.queue.endpoint), key: "queue.endpoint", service: SERVICES.queue }] : []),
+    ...(clickhouseOn ? [{ port: config.ports.clickhouse_http, key: "ports.clickhouse_http", service: SERVICES.clickhouse }] : []),
   ];
 
   /**
@@ -341,7 +352,8 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     const collectorYaml = renderCollectorConfig(config);
     const previous = fs.existsSync(collectorFile) ? fs.readFileSync(collectorFile, "utf8") : null;
     fs.mkdirSync(path.dirname(composeFile), { recursive: true });
-    fs.writeFileSync(composeFile, renderCompose(config, project));
+    const secrets = clickhouseSecrets();
+    fs.writeFileSync(composeFile, renderCompose(config, project, secrets));
     fs.writeFileSync(collectorFile, collectorYaml);
 
     // Store and Postgres first, so the bucket exists before the collector's first upload.
@@ -349,6 +361,10 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     await compose.must(["up", "-d", "--wait", "--wait-timeout", waitSecs, ...infra], upTimeoutMs);
     await ensureBucket(deadline);
     await applyLifecycle();
+    if (secrets !== undefined) {
+      const r = await migrate(clickhouse(secrets), loadMigrations(MIGRATIONS_DIR), deps.clock.now());
+      deps.log.info("clickhouse migrations", { from: r.from, to: r.to, applied: r.applied });
+    }
     await compose.must(["up", "-d", "--wait", "--wait-timeout", waitSecs], upTimeoutMs);
     if (previous !== null && previous !== collectorYaml && running.has(SERVICES.collector)) {
       await compose.must(["up", "-d", "--wait", "--wait-timeout", waitSecs, "--force-recreate", SERVICES.collector], upTimeoutMs);
@@ -390,6 +406,24 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     return roundTripFailed(`test record did not land under ${prefix} within ${probeTimeoutMs / 1000} s`);
   }
 
+  /** ClickHouse answers, as the writer, and its schema is this code's version; "disabled" when off. */
+  async function checkClickHouse(): Promise<{ ok: boolean; skipped: boolean; detail: string }> {
+    const secrets = clickhouseSecrets();
+    if (secrets === undefined) return { ok: false, skipped: true, detail: "disabled (clickhouse.enabled is false in config.json)" };
+    const client = clickhouse(secrets);
+    let version: number;
+    try {
+      await client.ping();
+      version = await schemaVersion(client);
+    } catch (err) {
+      return { ok: false, skipped: false, detail: `ClickHouse at ${clickhouseUrl} not answering: ${errorMessage(err)}` };
+    }
+    const latest = latestVersion(loadMigrations(MIGRATIONS_DIR));
+    return version === latest
+      ? { ok: true, skipped: false, detail: `healthy at ${clickhouseUrl}; schema version ${version} (current)` }
+      : { ok: false, skipped: false, detail: `answers at ${clickhouseUrl}, but schema version ${version}, expected ${latest}` };
+  }
+
   async function onPath(bin: string): Promise<boolean> {
     return (await exec("sh", ["-c", `command -v ${bin}`])).code === 0;
   }
@@ -414,6 +448,9 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
       add(c.name, c.ok, c.detail ?? okDetail, run.fixes.get(c.name) ?? "devstation up");
     }
     if (!localQueue) add("queue", false, `queue endpoint ${config.queue.endpoint} is not local; not checked`, null, true);
+
+    const ch = await checkClickHouse();
+    add("clickhouse", ch.ok, ch.detail, "devstation up", ch.skipped);
 
     const lc = await lifecycleState();
     add(
@@ -446,7 +483,7 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     add(
       "data_location",
       true,
-      `data lives in Docker named volumes ${Object.values(VOLUMES)
+      `data lives in Docker named volumes ${[...Object.values(VOLUMES), ...(clickhouseOn ? [CLICKHOUSE.volume] : [])]
         .map((v) => `${project}_${v}`)
         .join(", ")} inside the Docker VM (colima); \`colima delete\` or \`docker volume rm\` wipes it`,
       null,
@@ -504,7 +541,7 @@ export function createIngestModule(deps: ModuleDeps, opts: IngestOptions = {}): 
     health,
     doctor,
     renderCollectorConfig: () => renderCollectorConfig(config),
-    renderCompose: () => renderCompose(config, project),
+    renderCompose: () => renderCompose(config, project, clickhouseSecrets()),
     collectorStats,
     sweepRetention,
     applyRetention: applyLifecycle,
