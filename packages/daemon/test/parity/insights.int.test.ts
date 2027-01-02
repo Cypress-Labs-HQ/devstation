@@ -118,6 +118,16 @@ async function compare(l: Loaded, input: AgentInsightsInput, cap: number, r: Rea
 }
 
 describe("parity: agent_insights on ClickHouse answers as the index does", () => {
+  /**
+   * What the generated data reached, over both properties. Random windows and filters alone miss a
+   * rare part now and then (skills or bash at 0 in 2 of 3 runs on 2027-01-01), so coverage is asserted
+   * once both have run: the second asks every section over everything, grouped each way.
+   */
+  const reached: Reached = { answers: 0, rows: 0, pages: 0, turns: 0, tools: 0, skills: 0, bash: 0, subagents: 0, ttft: 0, outcomes: 0, timeBlocked: 0, retries: 0, compactions: 0 };
+  const add = (r: Reached): void => {
+    for (const k of Object.keys(reached) as (keyof Reached)[]) reached[k] += r[k];
+  };
+
   it("property: every part, every page, for generated archives, windows, filters, groupings, sections and caps", async () => {
     const r: Reached = { answers: 0, rows: 0, pages: 0, turns: 0, tools: 0, skills: 0, bash: 0, subagents: 0, ttft: 0, outcomes: 0, timeBlocked: 0, retries: 0, compactions: 0 };
     await fc.assert(
@@ -127,8 +137,8 @@ describe("parity: agent_insights on ClickHouse answers as the index does", () =>
       }),
       { numRuns: RUNS },
     );
-    // The generated data reaches every part (not only empty windows).
-    for (const [k, v] of Object.entries(r)) expect(v, k).toBeGreaterThan(0);
+    add(r);
+    // Most answers page (not only one-page answers).
     expect(r.pages).toBeGreaterThan(r.answers / 2);
   }, 1_200_000);
 
@@ -140,10 +150,15 @@ describe("parity: agent_insights on ClickHouse answers as the index does", () =>
         for (const group_by of ["session", "tool", "day", "worktree", "repo"] as const) {
           await compare(l, { group_by, from: iso(T0 - DAY), to: iso(NOW), sections: [...INSIGHT_SECTIONS], row_insights: true, limit: 200 }, 512 * 1024, r);
         }
+        add(r);
       }),
       { numRuns: Math.max(5, Math.floor(RUNS / 2)) },
     );
   }, 1_200_000);
+
+  it("the generated data reaches every part (not only empty windows), over both properties", () => {
+    for (const [k, v] of Object.entries(reached)) expect(v, k).toBeGreaterThan(0);
+  });
 });
 
 const one = async (sql: string): Promise<Record<string, unknown>[]> => h.writer.query(sql);

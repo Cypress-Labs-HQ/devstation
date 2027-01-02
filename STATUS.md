@@ -2646,3 +2646,10 @@ system.metrics WHERE metric IN ('MemoryTracking', 'MergesMutationsMemoryTracking
 (idle tracked expected about 200-300 MiB, tokens at most 16 MiB), `SELECT count(), max(memory_usage) FROM
 system.merges`, and the read tools' peaks from `system.query_log` (`memory_usage` is the peak). Rerun `devstation
 clickhouse parity --tools telemetry_get` (branch `feat/live-parity`): expected 0 errored and 0 retried.
+
+**Lead's gate on the rebased branch (2027-01-01).** lint, typecheck, schemas exit 0; `pnpm test` 85 files, 998 passed;
+int 14 files, 92 of 93 passed. The one failure was `insights.int.test.ts`'s coverage check: the random windows and
+filters never reached a part, so its count was 0. It happened twice: `skills` at 0, then `bash` at 0. The check
+reads only the index's answers, and every comparison was equal. Fix (test only): coverage is now pooled over both
+properties and asserted in a last test. The second property asks for every section over everything, grouped each
+way. The file then passed 3 runs of 3 (7 of 7 tests each).
