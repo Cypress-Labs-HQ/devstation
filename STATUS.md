@@ -2808,3 +2808,36 @@ verdicts), `parity-sweep.test.ts` (outcome cases, plan order, runner paging and 
 `index`; set it to `shadow`, check `doctor` (`read_backends`: differed 0) and `parity.log` for a day, then
 `clickhouse`. The new sections and view=subagents work as soon as ClickHouse is enabled (it is, live). Rollback:
 `agent_outcomes` back to `index` (live); the new sections have no index answer.
+
+## Cutover: every read tool on ClickHouse (2027-01-02 UTC)
+
+Live `read_path.backend`: every flag is `clickhouse`. That covers `telemetry_list`, `token_spend`, `telemetry_get`,
+`telemetry_search`, `agent_outcomes` and all nine `agent_insights.<part>`. The evidence, in the order the switches
+were made:
+
+- **Memory fix deployed first.** The ClickHouse container went to 2 GiB with a 1.5 GiB server cap, and idle tracked
+  memory was 269 MiB. Recreating the container kept the data: 156,565 log rows and 98,483 spans, with continuous
+  days. `token_spend` for 12-30 to 12-31 still gave $334.79 over 5,759 requests.
+- **`telemetry_get` and `telemetry_search`.** The live sweep (`devstation clickhouse parity --tools
+  telemetry_get,telemetry_search`, seed 1) ran 195 cases with 0 differed, 0 errored and 0 retried. Get had 143
+  equal and 2 capped; search had 46 equal and 4 capped. Capped means the sweep's 400-page follow limit. The large
+  session folds that failed with code 241 before the fix passed.
+  - get p50/p95: index 9/341 ms, ClickHouse 132/2,630 ms.
+  - search p50/p95: index 42.9/121.3 s, ClickHouse 1.5/55.5 s.
+- **`agent_insights`.** Five settled calls in shadow after the fix compared every part: 4 or 5 equal per part,
+  0 differed. This adds to M8's live parity of 90 of 90. p50: index 117 ms, ClickHouse 1.3 s.
+- **`agent_outcomes`.** Shadow made 6 comparisons: 5 equal, 1 unsettled (a window ending now, with this session
+  active) and 0 differed. This adds to M9's sweep of 50 equal, 2 unsettled and 0 differed. p50: index 296 ms,
+  ClickHouse 622 ms.
+
+**M10 clock.** M10 retires the index after 14 clean days with every flag on ClickHouse. That makes 2027-01-16 the
+earliest date, if nothing regresses. The index keeps running until then, and a flag can go back to `index` or
+`shadow` live.
+
+**Follow-ups found on the way**
+- Paging a large session on ClickHouse re-reads the whole session for each page. The sweep's followed timeline and
+  raw cases took 140-193 s for 400 pages, against the index's 10-18 s. Keyset pages could read from the cursor's
+  position onward.
+- The shadow counters in `doctor` reset when the daemon restarts, as before.
+- `doctor`'s `gh_auth` check failed once right after the reboot, while `gh auth status` passed from a shell. This is
+  likely the keychain at boot; re-check it.
