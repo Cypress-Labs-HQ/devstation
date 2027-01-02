@@ -1,6 +1,6 @@
 /**
  * ClickHouse in the stack (docs/plans/clickhouse.md, M1): off by default, and when on, a pinned
- * image on 127.0.0.1 only (HTTP, never the native port), a 1 GiB cap, the low-memory server config
+ * image on 127.0.0.1 only (HTTP, never the native port), a 2 GiB cap, the low-memory server config
  * and the two users, with passwords only as SHA-256 in the rendered files.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -75,8 +75,8 @@ describe("ClickHouse on", () => {
     expect(svc.network_mode).toBeUndefined();
   });
 
-  it("caps memory at 1 GiB and CPUs at 2, restarts unless stopped, keeps data in a named volume, has a health check", () => {
-    expect(svc.mem_limit).toBe("1g");
+  it("caps memory at 2 GiB and CPUs at 2, restarts unless stopped, keeps data in a named volume, has a health check", () => {
+    expect(svc.mem_limit).toBe("2g");
     expect(svc.cpus).toBe(2);
     expect(svc.restart).toBe("unless-stopped");
     expect(svc.volumes).toEqual([`${CLICKHOUSE.volume}:/var/lib/clickhouse`]);
@@ -136,7 +136,7 @@ describe("clickhouseServerXml (the prototype's low-memory config)", () => {
   const xml = clickhouseServerXml();
 
   it("caps the server below the container limit and keeps caches small", () => {
-    expect(xml).toContain("<max_server_memory_usage>805306368</max_server_memory_usage>");
+    expect(xml).toContain("<max_server_memory_usage>1610612736</max_server_memory_usage>");
     expect(xml).toContain("<uncompressed_cache_size>0</uncompressed_cache_size>");
   });
 
@@ -145,6 +145,20 @@ describe("clickhouseServerXml (the prototype's low-memory config)", () => {
     for (const k of ["number_of_free_entries_in_pool_to_execute_mutation", "number_of_free_entries_in_pool_to_lower_max_size_of_merge", "number_of_free_entries_in_pool_to_execute_optimize_entire_partition"]) {
       expect(xml).toContain(`<${k}>4</${k}>`);
     }
+  });
+
+  it("caps the caches added since the low-memory guide (512 MiB and 100 MiB by default; the text index tokens held 123 MiB after one sweep)", () => {
+    for (const k of ["text_index_tokens_cache_size", "text_index_header_cache_size", "text_index_postings_cache_size", "query_condition_cache_size"]) {
+      expect(xml).toContain(`<${k}>16777216</${k}>`);
+    }
+  });
+
+  it("keeps merges small: 128 KiB compress blocks and vertical merges (one merge 257 MiB to under 40 MiB), none started past 256 MiB", () => {
+    expect(xml).toMatch(/<merge_tree>[\s\S]*<max_compress_block_size>131072<\/max_compress_block_size>[\s\S]*<\/merge_tree>/);
+    expect(xml).toMatch(/<merge_tree>[\s\S]*<vertical_merge_algorithm_min_rows_to_activate>1<\/vertical_merge_algorithm_min_rows_to_activate>[\s\S]*<\/merge_tree>/);
+    // The thresholds count free slots of 8 (pool 4 × the default ratio 2); a ratio of 1 would leave none free while merging.
+    expect(xml).not.toContain("background_merges_mutations_concurrency_ratio");
+    expect(xml).toContain("<merges_mutations_memory_usage_soft_limit>268435456</merges_mutations_memory_usage_soft_limit>");
   });
 
   it("turns system logs off except a query_log with a 1-day TTL", () => {
@@ -169,6 +183,20 @@ describe("clickhouseUsersXml", () => {
 
   it("gives the writer all rights on the otel database only", () => {
     expect(xml).toMatch(new RegExp(`<${CLICKHOUSE.users.writer}>[\\s\\S]*<password_sha256_hex>${sha(SECRETS.writer_password)}</password_sha256_hex>[\\s\\S]*GRANT ALL ON otel\\.\\*[\\s\\S]*</${CLICKHOUSE.users.writer}>`));
+  });
+
+  it("lets the writer read the system tables that show memory, merges and per-query peaks, and no others", () => {
+    const user = new RegExp(`<${CLICKHOUSE.users.writer}>([\\s\\S]*?)</${CLICKHOUSE.users.writer}>`).exec(xml)?.[1] ?? "";
+    expect([...user.matchAll(/<query>([^<]*)<\/query>/g)].map((m) => m[1])).toEqual([
+      "GRANT ALL ON otel.*",
+      "GRANT SELECT ON system.metrics",
+      "GRANT SELECT ON system.asynchronous_metrics",
+      "GRANT SELECT ON system.merges",
+      "GRANT SELECT ON system.parts",
+      "GRANT SELECT ON system.query_log",
+    ]);
+    const reader = new RegExp(`<users>[\\s\\S]*<${CLICKHOUSE.users.reader}>([\\s\\S]*?)</${CLICKHOUSE.users.reader}>`).exec(xml)?.[1] ?? "";
+    expect(reader).not.toContain("system.");
   });
 
   it("gives the collector's otel_writer INSERT (and the exporter's DESC TABLE) on the two raw tables only (M3)", () => {

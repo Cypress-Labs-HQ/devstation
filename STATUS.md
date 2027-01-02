@@ -2559,3 +2559,90 @@ in use", a free-port race with other sessions); alone it passed 10 of 10, and th
 Set the parts to `shadow` (all nine, or one section with `core`), use it for a day, check `doctor` (`read_backends`,
 one line per part: differed 0) and `parity.log`, then set `core` and the sections to `clickhouse`. A section set to
 `clickhouse` serves only together with `core` and the other asked sections. Rollback: back to `index` (live).
+
+## Fix: ClickHouse memory (2027-01-01, branch `fix/clickhouse-memory`)
+
+The live parity sweep (branch `feat/live-parity`) failed read calls with code 241 (the server's total memory cap,
+768 MiB in a 1 GiB container). The writer could not read `system.*`, so what held the memory was not measured.
+
+**How measured.** Live: SELECTs only, as the writer with `readonly=1`, and the container's cgroup files
+(`memory.stat`). Throwaway: the pinned image (26.8.82.12) under the rendered config in a 1 GiB container, the
+live-sized fixture (`synthetic.ts`, 14 days at the live rate) plus a Claude session of 112k-171k records on traces
+of its own (live's largest: 107,627), 352k-446k records in all (live 221k), read through `ChQueries` as the
+daemon does. Server state from `system.metrics`, `asynchronous_metrics`, `merges`, `jemalloc_bins` and
+`query_log` (as an extra user on the throwaway only). Note: `X-ClickHouse-Summary`'s `memory_usage` is the memory
+at the end of the query, not its peak (a page reported 27.5 MiB there and 148 MiB in `query_log`), so the sweep's
+36-119 MiB figures understate the peaks.
+
+**What held the memory** (measured):
+- **Merges and inserts.** Each column written keeps a buffer of one compress block (1 MiB by default), and a
+  horizontal merge writes all ~45 columns at once: one merge of small `otel_logs` parts took 223-257 MiB with or
+  without any index (after a restart, 191 live allocations of 1.25 MiB, 239 MiB, were merge buffers), and up to 8
+  ran at once (pool 4, ratio 2): the merges' tracker reached 520-670 MiB, and merges alone took the throwaway to
+  241. A 100-row insert (the collector's size) took 63 MiB. The daemon's view of this is the memory "between
+  queries".
+- **The text index tokens cache** (new in 26.x, 512 MiB by default, filled by `TraceId IN` lookups through
+  migration 001's text indexes): 123 MiB after one sweep, not evicted. Dropping it freed 98 MiB of tracked memory.
+- **jemalloc fragmentation.** At idle after a sweep: 311 MiB allocated, 616 MiB resident (8 per-CPU arenas),
+  cgroup anon 480 MiB. 26.x checks allocations against the cgroup's resident memory too (plus a reserve for
+  growth), and refused them at "current RSS 760 MiB" while the tracker said 528-604 MiB.
+- **The read queries' own peaks** (`query_log`): the fold of the large session (summary and each turns page)
+  446 MiB median with parallel output formatting (64 MiB chunks for its 95 MB result), 227-310 MiB without; a
+  timeline or raw page 140-160 MiB either way (each page reads ~2.4M rows: the session's CTEs are evaluated per
+  page, read-path SQL not changed here).
+- Not it: mark, index mark, primary index, uncompressed, query and page caches (< 1 MiB or 0), the query condition
+  cache (0.3-0.7 MiB). The binary's 387 MiB of code is file-backed; `docker stats` counts some of it (active
+  file pages), the server's checks do not. Live cgroup at idle: anon 322 MiB, kernel 42 MiB, active file 62 MiB
+  (`docker stats` 510 MiB), `memory.peak` 1013 MiB, no OOM kill.
+
+**The change** (config only, plus one read setting):
+- `clickhouse.ts` server config: the three text index caches and the query condition cache at 16 MiB each;
+  `merge_tree` `max_compress_block_size` 128 KiB and vertical merges at every size
+  (`vertical_merge_algorithm_min_rows_to_activate` 1): one merge 37-40 MiB, a 100-row insert 20-22 MiB, about 8 %
+  more compressed bytes (new parts only; old days keep their blocks); `merges_mutations_memory_usage_soft_limit`
+  256 MiB. A concurrency ratio of 1 (4 merges) was tried and dropped: the pool thresholds of 4 count free slots,
+  and with 4 slots a running merge holds back large merges and mutations.
+- `max_server_memory_usage` 768 MiB to 1.5 GiB and the container's `mem_limit` 1 GiB to 2 GiB (`compose.ts`):
+  with the caps alone, a second fold next to the paging still failed (below). The per-query cap stays 512 MiB.
+- `ch-read.ts`: `output_format_parallel_formatting=0` on every read. Idle server, caps at 768 MiB: the fold failed
+  3 of 3 with parallel formatting and passed 3 of 3 without (256-277 MiB); pages unchanged.
+- The writer may SELECT `system.metrics`, `asynchronous_metrics`, `merges`, `parts` and `query_log`, for diagnosis
+  (agent_ro still none; its lockdown tests unchanged). No `doctor` detail: the check lives in `ingest/src/module.ts`,
+  left alone as asked.
+
+**Before and after** (throwaway, restarted before each run, the same workload: summary with all sections, turns,
+timeline and raw pages of the large session, 2 search loops following pages over 14 days, a collector-sized insert
+every 2 s; tracked memory sampled every 250 ms; later runs on more data):
+
+| run | calls | 241 errors | fold p50 / max | page p50 / max | insert p50 | merges peak | tracked peak / median |
+|---|---|---|---|---|---|---|---|
+| before: 1 GiB / 768 MiB, old config and reader (126k session) | 5,065 | 45 (turns stopped at 10 pages, raw at 20) | 446 / 482 | 140 / 152 | 48 | 423 | 753 / 417 |
+| caps, 768 MiB (133k) | 12,489 | 0 | 227 / 340 | 143 / 158 | 22.5 | 47 | 552 / 309 |
+| caps, 768 MiB, one more fold loop (150k) | 6,007 | 33 | 269 / 364 | 144 / 162 | 23.7 | 93 | 767 / 425 |
+| caps, 2 GiB / 1.5 GiB, one more fold loop (158k) | 6,545 | 0 | 288 / 391 | 147 / 157 | 22.5 | 75 | 857 / 471 |
+
+(MiB; turns 30 pages, timeline and raw 100 pages (40 in the last two).) Headroom at the sampled peak: 15 MiB
+before, 216 MiB with the caps at 768 MiB (none with a second fold), 679 MiB at 1.5 GiB. Idle tracked memory
+after a sweep: 344 MiB before, 215 MiB after. A run following every page (turns 42, then timeline and raw) at
+1.5 GiB on the 171k-record session had no 241 but stopped on query time: 10 pages passed the 20 s limit while the
+int tests ran on the same VM (pages read the whole session each time; not memory).
+
+**Tests.** `ingest/test/clickhouse.test.ts` pins the caches, merge settings, caps and the writer's grants;
+`read-path/test/ch-read.test.ts` the formatting setting; `ingest/test/clickhouse.int.test.ts` the 2 GiB
+container. New `daemon/test/clickhouse-memory.int.test.ts` (throwaway, live-sized fixture, reads as the writer
+through the new grants): a 100-row insert under 40 MiB (19.5), merges of small parts under 96 MiB each (39.5) and
+under the soft limit plus one together, the large session's views and pages with searches running, no error, the
+tokens cache at most 16 MiB. Before the fix its setup failed with 241.
+
+**Gates** (2027-01-01, on the branch): `pnpm lint` (oxlint and eslint) clean; `pnpm typecheck` clean; `pnpm schemas
+--check` clean; `pnpm test` 84 files, 965 tests passed; int: `parity.int.test.ts`, `clickhouse-memory.int.test.ts`,
+ClickHouse M1, M2, M3 and recreate, `telemetry-sql.int.test.ts`, 7 files, 55 of 56 tests passed (700 s): the one
+failure was the token_spend property's input-coverage check (28 of 154 generated inputs hit data, it wants a
+fifth; it counts the index's answers, every comparison was equal); `parity.int.test.ts` rerun alone: 8 of 8 (151 s).
+
+**Deploy (owner).** Merge, restart devstationd, `devstation up` (the rendered config differs, so ClickHouse is
+recreated at 2 GiB; data stays in the volume). Then as the writer with `readonly=1`: `SELECT metric, value FROM
+system.metrics WHERE metric IN ('MemoryTracking', 'MergesMutationsMemoryTracking', 'TextIndexTokensCacheBytes')`
+(idle tracked expected about 200-300 MiB, tokens at most 16 MiB), `SELECT count(), max(memory_usage) FROM
+system.merges`, and the read tools' peaks from `system.query_log` (`memory_usage` is the peak). Rerun `devstation
+clickhouse parity --tools telemetry_get` (branch `feat/live-parity`): expected 0 errored and 0 retried.

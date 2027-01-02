@@ -54,14 +54,14 @@ describe("ClickHouse in the stack", () => {
     expect(tables).toEqual(["codex_prices", "otel_logs", "otel_traces", "pr_outcomes", "repo_alias", "schema_migrations", "session_links", "session_location", "v_codex_turns", "v_requests", "v_sessions", "v_tool_calls"]);
   }, 300_000);
 
-  it("publishes only its HTTP port, on 127.0.0.1, with the 1 GiB cap", async () => {
+  it("publishes only its HTTP port, on 127.0.0.1, with the 2 GiB cap", async () => {
     const ps = await execFileRunner("docker", ["compose", "-p", s.project, "ps", "--format", "{{.Service}}\t{{.Ports}}"]);
     const line = ps.stdout.split("\n").find((l) => l.startsWith(`${CLICKHOUSE.service}\t`)) ?? "";
     const published = line.split("\t")[1]?.split(", ").filter((p) => p.includes("->")) ?? [];
     expect(published).toEqual([`127.0.0.1:${s.config.ports.clickhouse_http}->8123/tcp`]);
     const id = (await execFileRunner("docker", ["compose", "-p", s.project, "ps", "-q", CLICKHOUSE.service])).stdout.trim();
     const mem = (await execFileRunner("docker", ["inspect", "-f", "{{.HostConfig.Memory}}", id])).stdout.trim();
-    expect(Number(mem)).toBe(1024 ** 3);
+    expect(Number(mem)).toBe(2 * 1024 ** 3);
   });
 
   it("a second `up` is a no-op for the schema", async () => {

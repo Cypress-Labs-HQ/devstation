@@ -3,7 +3,8 @@
  * server and users config for the Compose stack, the generated passwords, and a minimal client over
  * ClickHouse's HTTP interface (plain `fetch`, no driver dependency).
  *
- * Users: `devstation` (the daemon's writer: DDL, inserts and deletes on `otel` only), `otel_writer`
+ * Users: `devstation` (the daemon's writer: DDL, inserts and deletes on `otel`, and SELECT on the
+ * system tables that show memory and merges), `otel_writer`
  * (the collector, M3: INSERT into the two raw tables only, so only the collector writes live rows
  * and only the daemon deletes) and `agent_ro` (read-only SELECT on `otel`, the prototype's limits).
  * The default user is removed. Passwords are random, kept in `<state dir>/clickhouse.json` (0600);
@@ -99,7 +100,7 @@ export function loadClickHouseSecrets(stateDir: string): ClickHouseSecrets {
 
 const sha256 = (s: string): string => crypto.createHash("sha256").update(s).digest("hex");
 
-/** System logs dropped: their merges reserve memory the 1 GiB container cannot spare. */
+/** System logs dropped: their merges reserve memory the small container cannot spare. */
 const REMOVED_LOGS = [
   "metric_log",
   "asynchronous_metric_log",
@@ -122,17 +123,26 @@ const REMOVED_LOGS = [
 ] as const;
 
 /**
- * Server config (config.d), the prototype's low-memory settings for a 1 GiB container.
+ * Server config (config.d), the prototype's low-memory settings for a 2 GiB container, with the caps
+ * and merge settings STATUS.md "Fix: ClickHouse memory" measured (the server sat at its cap, code 241).
  * Sources: clickhouse.com/docs/operations/tips (low memory), server settings "background".
  */
 export function clickhouseServerXml(): string {
   return `<clickhouse>
-    <!-- Below the container's 1 GiB mem_limit, so the server refuses queries before the kernel kills it. -->
-    <max_server_memory_usage>805306368</max_server_memory_usage>
+    <!-- 1.5 GiB, below the container's 2 GiB mem_limit, so the server refuses queries before the kernel
+         kills it. At 768 MiB (1 GiB container) a second large telemetry_get fold next to the read tools'
+         paging failed with code 241 even with the caps below. -->
+    <max_server_memory_usage>1610612736</max_server_memory_usage>
     <mark_cache_size>134217728</mark_cache_size>
     <index_mark_cache_size>67108864</index_mark_cache_size>
     <uncompressed_cache_size>0</uncompressed_cache_size>
     <primary_index_cache_size>67108864</primary_index_cache_size>
+    <!-- Caches newer than the low-memory guide, 512 MiB (text index) and 100 MiB by default: the text
+         index tokens cache (TraceId lookups) held 123 MiB after one sweep of the read tools. -->
+    <text_index_tokens_cache_size>16777216</text_index_tokens_cache_size>
+    <text_index_header_cache_size>16777216</text_index_header_cache_size>
+    <text_index_postings_cache_size>16777216</text_index_postings_cache_size>
+    <query_condition_cache_size>16777216</query_condition_cache_size>
     <background_pool_size>4</background_pool_size>
     <background_common_pool_size>2</background_common_pool_size>
     <background_move_pool_size>1</background_move_pool_size>
@@ -142,8 +152,18 @@ export function clickhouseServerXml(): string {
     <background_distributed_schedule_pool_size>1</background_distributed_schedule_pool_size>
     <background_message_broker_schedule_pool_size>1</background_message_broker_schedule_pool_size>
     <max_concurrent_queries>20</max_concurrent_queries>
-    <!-- A pool of 4 fails the server's start-up check with the default thresholds (20), so they scale with it. -->
+    <!-- No merge or mutation starts while merges hold 256 MiB (the default, half the RAM, let 8 merges
+         take 520-670 MiB). The pool's 8 slots stay (pool 4, ratio 2): the thresholds below count free
+         slots, and at 4 slots any running merge would hold back large merges and mutations. -->
+    <merges_mutations_memory_usage_soft_limit>268435456</merges_mutations_memory_usage_soft_limit>
+    <!-- A pool of 4 fails the server's start-up check with the default thresholds (20), so they scale with it.
+         Each written column keeps a buffer of a compress block (1 MiB by default), and a horizontal merge
+         writes every column at once: one merge of small parts used 257 MiB and a 100-row insert 63 MiB.
+         128 KiB blocks and vertical merges (one column at a time) at every size: under 40 MiB and 22 MiB,
+         for about 8 % more compressed bytes. -->
     <merge_tree>
+        <max_compress_block_size>131072</max_compress_block_size>
+        <vertical_merge_algorithm_min_rows_to_activate>1</vertical_merge_algorithm_min_rows_to_activate>
         <number_of_free_entries_in_pool_to_execute_mutation>4</number_of_free_entries_in_pool_to_execute_mutation>
         <number_of_free_entries_in_pool_to_lower_max_size_of_merge>4</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
         <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>4</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
@@ -169,6 +189,9 @@ ${REMOVED_LOGS.map((l) => `    <${l} remove="1"/>`).join("\n")}
 </clickhouse>
 `;
 }
+
+/** The system tables the writer may read, for diagnosing memory (agent_ro reads none). */
+const WRITER_SYSTEM_TABLES = ["metrics", "asynchronous_metrics", "merges", "parts", "query_log"] as const;
 
 /**
  * Users config (users.d): the writer, the read-only `agent_ro` with the prototype's limits (it
@@ -207,7 +230,11 @@ export function clickhouseUsersXml(secrets: ClickHouseSecrets): string {
             <networks><ip>::/0</ip></networks>
             <profile>default</profile>
             <quota>default</quota>
-            <grants><query>GRANT ALL ON ${db}.*</query></grants>
+            <!-- And the system tables that show memory, merges and per-query peaks (system.* needs a grant). -->
+            <grants>
+                <query>GRANT ALL ON ${db}.*</query>
+${WRITER_SYSTEM_TABLES.map((t) => `                <query>GRANT SELECT ON system.${t}</query>`).join("\n")}
+            </grants>
         </${writer}>
         <${collector}>
             <password_sha256_hex>${sha256(secrets.collector_password)}</password_sha256_hex>

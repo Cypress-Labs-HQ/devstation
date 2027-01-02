@@ -37,14 +37,14 @@ export function archiveServices(config: DevstationConfig): string[] {
 
 /**
  * The ClickHouse service (docs/plans/clickhouse.md): HTTP on 127.0.0.1 only (the native port stays
- * inside the Compose network), 1 GiB, configs inlined like the collector's. No service depends on
+ * inside the Compose network), 2 GiB, configs inlined like the collector's. No service depends on
  * it, so a broken ClickHouse never stops the archive.
  */
 function clickhouseService(config: DevstationConfig): Record<string, unknown> {
   return {
     image: IMAGES.clickhouse,
     restart: "unless-stopped",
-    mem_limit: "1g",
+    mem_limit: "2g",
     cpus: 2,
     // The image's entrypoint would otherwise write its own default-user file; users come from ours.
     environment: { CLICKHOUSE_SKIP_USER_SETUP: "1" },

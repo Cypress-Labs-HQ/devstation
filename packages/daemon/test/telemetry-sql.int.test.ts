@@ -80,7 +80,7 @@ beforeAll(async () => {
   url = `http://127.0.0.1:${port}`;
   fs.writeFileSync(path.join(tmp, "server.xml"), clickhouseServerXml());
   fs.writeFileSync(path.join(tmp, "users.xml"), clickhouseUsersXml(secrets));
-  await docker(["create", "--name", name, "-p", `127.0.0.1:${port}:${CLICKHOUSE.http}`, "--memory", "1g", "--cpus", "2", "-e", "CLICKHOUSE_SKIP_USER_SETUP=1", IMAGES.clickhouse]);
+  await docker(["create", "--name", name, "-p", `127.0.0.1:${port}:${CLICKHOUSE.http}`, "--memory", "2g", "--cpus", "2", "-e", "CLICKHOUSE_SKIP_USER_SETUP=1", IMAGES.clickhouse]);
   await docker(["cp", path.join(tmp, "server.xml"), `${name}:${CLICKHOUSE.serverConfigPath}`]);
   await docker(["cp", path.join(tmp, "users.xml"), `${name}:${CLICKHOUSE.usersConfigPath}`]);
   await docker(["start", name]);

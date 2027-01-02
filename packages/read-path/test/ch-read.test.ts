@@ -40,6 +40,12 @@ describe("httpChReader", () => {
     expect(s?.body).toBe("SELECT {x:String}");
   });
 
+  it("formats the output in one thread: with parallel formatting the fold of a 111k-record session failed on the memory cap", async () => {
+    const f = fake(() => new Response(""));
+    await httpChReader(target, { fetch: f.fetch }).query("SELECT 1", {});
+    expect(f.sent[0]?.url.searchParams.get("output_format_parallel_formatting")).toBe("0");
+  });
+
   it("errors: not set up, HTTP errors, the exception header, a mid-stream exception; an aborted signal rejects", async () => {
     await expect(httpChReader(() => null).query("SELECT 1", {})).rejects.toThrow(/not set up/);
     const http = fake(() => new Response("Code: 164. DB::Exception: readonly. (READONLY)\nstack", { status: 500 }));

@@ -7,6 +7,10 @@
  * result cap are the agents' budget for `telemetry_sql`, which the UI's polling and shadow mode would
  * spend. The plan's separate `devstation_ro` user waits for the users split (STATUS.md, M1).
  *
+ * The output is formatted in one thread (`output_format_parallel_formatting=0`): parallel formatting
+ * takes 64 MiB chunks for a large result, and the fold of a 111k-record session then failed on the
+ * server's memory cap (code 241) where it passes without (STATUS.md "Fix: ClickHouse memory").
+ *
  * The time limit is on both sides: the request is aborted after `timeoutMs`, and the server stops the
  * query itself at the same limit (`max_execution_time`), so a query the client gave up on does not go
  * on using the server (an HTTP query is not cancelled when its client goes away).
@@ -63,7 +67,13 @@ export function httpChReader(target: () => ChReadTarget | null, opts: { fetch?: 
     async query(sql, params, signal) {
       const t = target();
       if (t === null) throw new ChReadError("ClickHouse is not set up (no clickhouse.json; run devstation up with clickhouse.enabled)", null);
-      const qs = new URLSearchParams({ database: CLICKHOUSE_DATABASE, readonly: "1", max_execution_time: String(Math.max(1, Math.ceil(timeoutMs / 1000))) });
+      const qs = new URLSearchParams({
+        database: CLICKHOUSE_DATABASE,
+        readonly: "1",
+        max_execution_time: String(Math.max(1, Math.ceil(timeoutMs / 1000))),
+        // Parallel formatting takes 64 MiB chunks for a large result (a session's fold); one thread streams it.
+        output_format_parallel_formatting: "0",
+      });
       for (const [k, v] of Object.entries(params)) qs.set(`param_${k}`, paramValue(v));
       const timeout = AbortSignal.timeout(timeoutMs);
       const res = await fetchImpl(`${t.url.replace(/\/$/, "")}/?${qs.toString()}`, {
