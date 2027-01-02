@@ -2731,8 +2731,9 @@ own code over ClickHouse's data:
 questions (`Cost totals → token_spend; …`). Measured before M9 (UTF-8 bytes of the seven descriptions): 3,001 (list
 224, get 403, search 537, spend 118, insights 651, outcomes 696, sql 372). The plan's ratchet, "today's total plus
 the telemetry_sql budget", was written before `telemetry_sql` existed; today's total already holds it, so
-`descriptions.test.ts` pins 3,001. After M9: 2,829 (list 312, get 413, search 414, spend 187, insights 544, outcomes
-529, sql 430): the longer descriptions were tightened to make room.
+the budget is at most 3,001. After M9: 2,829 (list 312, get 413, search 414, spend 187, insights 544, outcomes
+529, sql 430): the longer descriptions were tightened to make room. `descriptions.test.ts` pins 2,829, the reached
+total (lead's review: a ratchet holds the state reached, not the old ceiling).
 
 **Harness and fixtures.**
 - `outcomes.int.test.ts`: generated archives (M5's generator, now also returning its session refs) with
@@ -2792,7 +2793,7 @@ verdicts), `parity-sweep.test.ts` (outcome cases, plan order, runner paging and 
 - The turn subagent fields are ClickHouse-backend only (absent from the index's answers).
 - The SQL sketches' definitions changed where the data said so (above): prompt tokens from the first `agent:*`
   request, the hook join by agent and within 10 s, `sdk` main threads, Codex decisions counted.
-- The description ratchet is today's total (3,001), which already includes `telemetry_sql`.
+- The description ratchet pins the total M9 reached (2,829; before M9 3,001, which already included `telemetry_sql`).
 
 **Pending / not verified.**
 - A PR linked under two spellings whose check objects differ: the index takes the object of the first link's
