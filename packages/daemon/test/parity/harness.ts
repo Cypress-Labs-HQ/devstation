@@ -14,8 +14,8 @@
  * `TOLERANCES`, its normalization to `diffAnswers`); the archive generator (archive.ts) grows with the
  * records the tool reads. M6 (`telemetry_get`) needed neither a new class (`ChQueries.get`) nor new records.
  */
-import { ConfigSchema, type AgentTool, type BackendTool, type DevstationConfig, type Logger } from "@devstation/contracts";
-import { CLICKHOUSE, DIM_TABLES, RAW_TABLES, codexPriceRows, locateSessions, rebuildFromArchive, syncCodexPrices, type ChClient } from "@devstation/ingest";
+import { ConfigSchema, prOutcomeKey, sessionLinksKey, type AgentTool, type BackendTool, type DevstationConfig, type Logger, type PrOutcome, type SessionLinks } from "@devstation/contracts";
+import { CLICKHOUSE, DIM_TABLES, RAW_TABLES, codexPriceRows, locateSessions, rebuildFromArchive, refreshOutcomeDims, syncCodexPrices, type ChClient } from "@devstation/ingest";
 import { CODEX_PRICES, ChQueries, Indexer, LONG_CONTEXT_THRESHOLD, Queries, diffAnswers, httpChReader, type ChReader, type Diff, type SessionLocator } from "@devstation/read-path";
 import { MemoryStore } from "@devstation/store";
 import type { Archive } from "./archive.ts";
@@ -31,6 +31,15 @@ class FixedClock {
   now(): Date {
     return new Date(this.t);
   }
+}
+
+/**
+ * The outcome checker's objects (M9): session links and PR checks, each PR stored under the link
+ * spellings that name it (`prOutcomeKey(spelling, number)`), as the checker stores them.
+ */
+export interface OutcomeObjects {
+  sessions: readonly SessionLinks[];
+  prs: readonly { spelling: string; pr: PrOutcome }[];
 }
 
 export interface Loaded {
@@ -79,10 +88,12 @@ export class ParityHarness {
   }
 
   /** Replaces both stores' contents with `archive`, as of `now`. */
-  async load(archive: Archive, now: number, config: DevstationConfig = ConfigSchema.parse({ clickhouse: { enabled: true } })): Promise<Loaded> {
+  async load(archive: Archive, now: number, config: DevstationConfig = ConfigSchema.parse({ clickhouse: { enabled: true } }), outcomes: OutcomeObjects = { sessions: [], prs: [] }): Promise<Loaded> {
     const clock = new FixedClock(now);
     const store = new MemoryStore("devstation-telemetry", () => clock.now());
     for (const o of archive.objects) await store.put(o.key, o.body);
+    for (const d of outcomes.sessions) await store.put(sessionLinksKey(d.tool, d.session_id), JSON.stringify(d));
+    for (const { spelling, pr } of outcomes.prs) await store.put(prOutcomeKey(spelling, pr.number), JSON.stringify(pr));
     const locator = tableLocator(archive.locations);
     await new Indexer({ store, clock, log: quiet, locator }, { settleMs: 0 }).rebuild();
 
@@ -91,6 +102,8 @@ export class ParityHarness {
     const r = await rebuildFromArchive({ store, client: writer, dryRun: false, from: null, to: null, progressFile: null });
     if (r.unreadable > 0) throw new Error(`rebuild: ${r.unreadable} unreadable objects`);
     await locateSessions(writer, (tool, id) => locator.locate(tool, id), { since: null, limit: 100_000, now: clock.now() });
+    // M2's dimension writer, as the daemon runs it after each checker pass (a full replace).
+    await refreshOutcomeDims(writer, store, null);
 
     const target = { url: this.ch.url, user: CLICKHOUSE.users.writer, password: this.ch.secrets.writer_password };
     const reader = httpChReader(() => target, { timeoutMs: 10_000 });

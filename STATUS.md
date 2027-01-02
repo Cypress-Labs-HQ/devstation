@@ -2653,3 +2653,157 @@ filters never reached a part, so its count was 0. It happened twice: `skills` at
 reads only the index's answers, and every comparison was equal. Fix (test only): coverage is now pooled over both
 properties and asserted in a last test. The second property asks for every section over everything, grouped each
 way. The file then passed 3 runs of 3 (7 of 7 tests each).
+
+## ClickHouse M9: `agent_outcomes` on ClickHouse, subagent runs, rejections, context overhead, routing lines (2027-01-01, branch `feat/clickhouse-m9`)
+
+Plan: `docs/plans/clickhouse.md` §3 (the `agent_outcomes` row), §5 (the item-4 views) and milestone M9. Follows
+M8; no migration, no view.
+
+**agent_outcomes on ClickHouse** behind `read_path.backend.agent_outcomes` (`index` default | `clickhouse` |
+`shadow`, live, a Settings select; its own `doctor` `read_backends` line and counters). The answer is the index's
+own code over ClickHouse's data:
+- `outcomes-query.ts agentOutcomes` (PR identity across spellings, attribution, rows, totals, the window split,
+  paging) now reads an `OutcomeSources` (links, PR check, a session's attribution turns, the sessions in the
+  window). The index's (`indexOutcomeSources`) are the store objects, as before (the outcomes and attribution
+  tests unchanged and green). ClickHouse's (`ch-outcomes.ts`): `session_links` rows rebuilt into the checker's
+  session objects (times through `toUnixTimestamp64Milli`, exact: the checker writes `toISOString()`), the PR
+  check from `pr_outcomes FINAL` through the link row's `pr_repo_key`, and one SQL pass summing every session's
+  turns over its life from M8's fact columns (`pickFacts`: only what the turn fold reads: first record, token-row
+  nano-dollars and count, turn spans and their nano-dollars), with the session's repo (least tag, else location,
+  M8's rule). TypeScript rebuilds each session's `TurnStat`s and runs the index's `attributionTurns` (Codex turn
+  spans and the `(none)` unit split as `turnTokens` splits them) and `attribute`.
+- So the plan's "turns ASOF JOIN `session_links`" is the index's `attribute()` in TypeScript (its tie order by
+  target included; live: 219 links, ≈ 1,100 turns), and the PR is joined through `pr_repo_key` (the PR the checker
+  stored under that link's spelling) instead of `repo_alias`: exact per PR, where `repo_alias` is per repo.
+- Routing: `Queries.outcomes` pins the window (default 7 days) and calls `router.run("agent_outcomes", …)`;
+  ClickHouse failing falls back to the index (counted). Shadow: cost fields within 1e-6 relative, `hours_open`
+  within one 0.01 step (an open PR counts to now, which moves between the two calls), all else exact; a
+  difference is unsettled when the window ends within `SETTLE_MS` or a session behind the answer (linked, or
+  overlapping the window) was seen within it (`Queries.outcomesLatest`, read only when the answers differ: a PR's
+  cost is its linked sessions' whole lives, so an active linked session moves it in any window).
+- In `SWEEP_TOOLS` with its own cases (last in the plan, so the other tools' plans for a seed are unchanged):
+  every window; on 30 and 7 days each tool, each repo the links and checks name (as spelled, and bare names), a
+  list, one matching nothing, each state, a seeded field subset and all fields, limits 1 and 5, and tool with repo
+  and state (52 cases live); the runner follows every page (offsets, shared).
+- Live: the outcome turns pass reads ≈ 1.0M rows (logs, spans and the keys pass), 1.1–1.3 s, 108–117 MB peak.
+
+**Item 4: ClickHouse only** (`ch-subagents.ts`). The index has no per-run, per-decision or first-request data, so:
+- `agent_insights` sections `subagent_runs`, `rejections`, `context_overhead` (overall only) and
+  `telemetry_get view=subagents` are served by ClickHouse whenever it is enabled, whatever the flags
+  (`ReadBackends.runClickHouse`: timed and counted under the call's parts, core plus the index sections asked, or
+  `telemetry_get`; no shadow, no index fallback). The index sections asked in the same call come from ClickHouse
+  too (M8's parity covers them). No flags of their own: there is nothing to shadow against.
+- ClickHouse off, absent or failing: a 400 naming the sections (or the view) and what to do ("enable ClickHouse
+  (clickhouse.enabled in config.json, then devstation up) or ask without them"; for the view, or the summary's
+  `subagents` section). Chosen over an empty section, which would read as "no runs" or "no rejections".
+- Definitions, checked on the live data first (read-only SELECTs, counts only):
+  - `subagent_completed` carries the subagent's own `agent_id` (224 of 224 completions match a run with its own
+    `agent:*` requests), so no nearest-end join. A run is one `agent_id` of a Claude session; its type is the
+    completion's `agent_type`, else the last segment of its `agent:*` query source (equal in 216 of 224; the rest
+    are `agent:custom` with a named type).
+  - Side queries carry `agent_id` too (`agent_summary` 4,702 requests, `web_fetch_apply`, `web_search_tool`,
+    `compact`): a run's cost and requests count them; its prompt tokens are its first `agent:*` request's (input +
+    cache read + cache write), not its first request's. Main-thread requests (`repl_main_thread`, and `sdk`
+    twice) never carry `agent_id`.
+  - Rejections: `tool_decision` with decision reject, rejected, deny, denied or abort, both agents. A hook
+    rejection's rule is the nearest `hook_execution_complete` with `hook_event` `PreToolUse` and `num_blocking` > 0
+    of the same session and subagent at most 10 s before (ASOF LEFT JOIN); live all 42 matched one, 0–17 ms
+    before. The plan's sketch had neither the agent nor the bound. A Bash rule's command is the decision's own
+    `tool_parameters` (on 12,374 of 17,081 decisions), classified in TypeScript as `bash_commands` does; otherwise
+    `(not reported)`.
+  - Context overhead: a context is a run or a session's main thread; its overhead is its first request's cached
+    prefix (cache read + cache write), for contexts whose first request is in the window; by UTC day and kind
+    (`main`, `subagent:<type>`), oldest first, the newest 120 rows; plus `contexts`, `p50_tokens`, `p90_tokens`.
+  - Quantiles are nearest rank (as the turn-cost percentiles).
+- SQL: one pass over Claude's logs (`FINAL`, `PREWHERE tool`) grouped by session and agent gives every context
+  (runs and main threads) over the sessions' lives (live: 144k rows read, 0.42–0.49 s, 67 MB); one over the
+  window's decisions with the ASOF JOIN to blocking hooks (30 d: 288k rows, 0.47–0.55 s, 64 MB); worktree and repo
+  filters by M8's tags and location, joined after the aggregation. `view=subagents`: the session's runs in
+  (start, agent id) order, a keyset cursor `{t, a}`, at most 50 a page, cut to the cap; a run's `pr` is
+  agent_outcomes' target of its parent turn (the session's links and outcome turns, `attribute`).
+- Turn fields `subagent_cost_usd` and `subagent_runs` on `TurnRow` (summary top turns) and `TurnListItem` (turns
+  view), ClickHouse backend only: summed from the records M6's fold already reads (token rows with an `agent_id`,
+  nano-dollars; distinct agent ids), absent when the index serves. Shadow's `telemetry_get` comparison leaves them
+  out (`parity-get.ts`), and compares a turns page on the turns both returned when ClickHouse's (bigger by these
+  fields) is the shorter and says there is more.
+
+**Routing lines.** Each of the seven tool descriptions ends with one line naming the tool for the neighbouring
+questions (`Cost totals → token_spend; …`). Measured before M9 (UTF-8 bytes of the seven descriptions): 3,001 (list
+224, get 403, search 537, spend 118, insights 651, outcomes 696, sql 372). The plan's ratchet, "today's total plus
+the telemetry_sql budget", was written before `telemetry_sql` existed; today's total already holds it, so
+`descriptions.test.ts` pins 3,001. After M9: 2,829 (list 312, get 413, search 414, spend 187, insights 544, outcomes
+529, sql 430): the longer descriptions were tightened to make room.
+
+**Harness and fixtures.**
+- `outcomes.int.test.ts`: generated archives (M5's generator, now also returning its session refs) with
+  generated outcome objects (`outcome-arbs.ts`: links of some sessions before, at and days after their records,
+  two in one millisecond, with and without repo or branch, PR numbers 1–4 under `acme/alpha`, `Acme/Alpha`,
+  `old-org/alpha` and `acme/beta`, PRs the checker never reached, every state, CI unknown), loaded into the index
+  store and through M2's dimension writer into ClickHouse; generated windows, tool, repo filters (names, bare
+  names, other spellings, lists), states, fields, limits and caps; every page compared with the shadow
+  tolerances. The run asserts rows with cost, paging, and all three parts of the window split. 40 runs clean
+  (58 s); 5 runs once failed only the reach guard (no costed row in 5 small archives), not a parity check.
+- `subagents.int.test.ts`: a hand-written fixture (two Claude sessions, one Codex; runs completed, errored and
+  unfinished, a side query before a run's first request, the same agent id in two sessions, hook rejections
+  matched, too far and of another subagent, config rejections of Bash and Edit, a Codex denial, a PR link) against
+  hand-computed values for every field of the three sections (whole window, a window holding one run's start,
+  repo, worktree, session and tool filters, the hook found at the window's edge), view=subagents (every field of
+  three runs, the PR of the parent turn, none for Codex, unknown session, bad cursor), the turn fields (summary and
+  turns), shadow's comparison leaving them out, the 400s with ClickHouse off, and the minimum cap. Property:
+  view=subagents paging (0–70 runs, start ties, caps 2,000 B to 64 KiB) returns each run once, in order, every page
+  under the cap; 25 runs clean. All 8 fixture tests passed on their first run.
+
+**Live check** (read-only: SELECTs as the writer with `readonly=1`, the index over the live store; counts,
+verdicts and timings only; 2027-01-01 14:25–14:35):
+- `subagent_runs` since 2026-12-01: 208 runs in 10 types = 208 distinct (session, agent_id) = 208 distinct
+  agent ids; completed 199 = 199 distinct completions; failed 0; 18,918 requests and $952.37 = the SQL sums of
+  requests with an `agent_id`.
+- `rejections`: 257 in 16 rows = 257 rejected decisions (config 215, hook 42 = 42 hook-source decisions, all 42
+  with a hook rule).
+- `context_overhead`: 224 contexts = 16 main-thread sessions + 208 subagent contexts; p50 54,135, p90 74,567
+  tokens; 28 day × kind rows.
+- `view=subagents`, the three sessions with most runs: run_count 116, 34, 25 = their distinct agent ids; every
+  page at 8 KiB (6, 2, 2 pages) returned each run once; 106, 0 and 25 runs have a PR.
+- Turn fields over every turns page of the same sessions (570, 172, 179 turns): Σ `subagent_cost_usd` $446.9801,
+  $334.3223, $84.6153 = the SQL sums of their subagent requests' cost; Σ `subagent_runs` 745, 112, 216 against
+  735, 112, 215 (turn, agent) pairs among their requests (a turn also counts an agent whose only records there
+  are tool results or its completion).
+- agent_outcomes on 1, 7, 30 and 60 days (limit 200): 1 d equal; 7, 30, 60 d each differ in `window.cost_usd`
+  and `window.no_pr_cost_usd` only, by $0.1379, verdict unsettled: a linked session started 14 days ago was active
+  (seen under a minute before; its lifetime cost differs between the stores by $0.1355, the index's fold lagging),
+  and its costs go to a branch link. `devstation clickhouse parity --tools agent_outcomes` (seed 1, rerun from the start after a power loss, 16:03–16:07 local): 52 cases, **50 equal, 2 unsettled, 0 differed, 0 errored**, 0 retried, 107 pages a side; the two unsettled are the windows ending at the run's start (1 h and 24 h), differing in the window split only. p50 index 812 ms, ClickHouse 1,159 ms (p95 3,164 and 7,230) under the same load.
+- Medians of 5, interleaved, while other sessions loaded the machine (load average 28 rising to 112 over the run): agent_outcomes 7 d index 203 ms,
+  ClickHouse 1,218 ms; 30 d 237 and 1,292 ms. agent_insights 7 d (group by tool): `cost` alone 2,102 ms,
+  `subagent_runs` 2,443, `rejections` 2,229, `context_overhead` 2,499; all three over 30 d 2,995.
+  `telemetry_get` top session: view=subagents 1,486 ms, turns (ClickHouse, with the new fields) 3,453.
+
+**Tests.** Unit: `descriptions.test.ts` (the ratchet; each description ends with a routing line),
+`backends.test.ts` (`runClickHouse`: served whatever the flags, counted per part, refused when off or absent,
+failure and timeout refused and counted, input errors pass), `parity.test.ts` (agent_outcomes tolerances and
+verdicts), `parity-sweep.test.ts` (outcome cases, plan order, runner paging and the lazy settle time).
+
+**Gates** (2027-01-01, final tree, rerun after the power loss): `pnpm lint` (`oxlint && eslint .`) exit 0, no warnings; `pnpm typecheck` exit 0; `pnpm schemas --check` exit 0; `pnpm test`: 86 files, 1,008 tests passed (75 s); int (`parity/` with the two new files, `telemetry-sql`, `clickhouse`, `ui-live`, `settings-ui`, `ui`): 11 files, 68 tests passed, 638 s, exit 0. (The first unit run before the power loss had one timeout in `worktrees/test/sqs-module.test.ts` under load; alone it passed, and the gate above.)
+
+**Deviations from the plan.**
+- agent_outcomes: attribution in TypeScript (the index's `attribute`), not an SQL ASOF JOIN; PRs joined through
+  `session_links.pr_repo_key`, not `repo_alias`.
+- The item-4 answers are ClickHouse-only and refuse when it is off (no index answer, no flag); no
+  `v_subagent_runs` view or migration.
+- The turn subagent fields are ClickHouse-backend only (absent from the index's answers).
+- The SQL sketches' definitions changed where the data said so (above): prompt tokens from the first `agent:*`
+  request, the hook join by agent and within 10 s, `sdk` main threads, Codex decisions counted.
+- The description ratchet is today's total (3,001), which already includes `telemetry_sql`.
+
+**Pending / not verified.**
+- A PR linked under two spellings whose check objects differ: the index takes the object of the first link's
+  spelling, ClickHouse the newest check per PR (`pr_outcomes` is one row per PR). The checker writes one object to
+  every spelling, so they agree unless a write was partial; not generated by the harness.
+- Timings were taken under heavy load from other sessions; ClickHouse is slower than the warm index here too
+  (agent_outcomes 1.2–1.3 s against ≈ 0.2 s), as M5–M8 found at today's size.
+- The `none` turn's and long turns' costs grow while a session runs, so agent_outcomes parity on live data is
+  unsettled whenever a linked session is active (above).
+
+**Deploy (owner).** Merge, restart devstationd. Nothing to apply (no migration). `agent_outcomes` starts on
+`index`; set it to `shadow`, check `doctor` (`read_backends`: differed 0) and `parity.log` for a day, then
+`clickhouse`. The new sections and view=subagents work as soon as ClickHouse is enabled (it is, live). Rollback:
+`agent_outcomes` back to `index` (live); the new sections have no index answer.

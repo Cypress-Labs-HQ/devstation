@@ -23,6 +23,10 @@
  *   flags left out. Resource attributes are compared as text too.
  * - Turns: exact (both backends run the same turn and prompt code over the same records, so the Codex
  *   prompt is found within `PROMPT_SLACK_MS` of the turn start on both); offsets are shared cursors.
+ * - Subagent fields (M9): ClickHouse's turns carry `subagent_cost_usd` and `subagent_runs` (summary
+ *   top turns, turns view), the index's do not; they are left out, and since they take bytes, a turns
+ *   page is compared on the turns both sides returned when ClickHouse's is the shorter and says there
+ *   is more (the summary's stages already compare at the leaner one).
  */
 import { AGENT_IDENTITY_ATTRS, anyValueToJs, eventTimestampNanos, EVENT_TIMESTAMP_ATTR, goSortFunc, type PartialInsights } from "@devstation/contracts";
 import { leanInsights } from "./session-views.ts";
@@ -91,7 +95,19 @@ function keysMatch(a: readonly unknown[], b: readonly unknown[], truncated: bool
   return a.every((x) => b.some((y) => sameLocator(x, y))) && b.every((y) => a.some((x) => sameLocator(x, y)));
 }
 
-function comparableSummary(a: Obj, b: Obj): [Obj, Obj] {
+const SUBAGENT_FIELDS = new Set(["subagent_cost_usd", "subagent_runs"]);
+const withoutSubagents = (v: unknown): unknown => (isObj(v) ? Object.fromEntries(Object.entries(v).filter(([k]) => !SUBAGENT_FIELDS.has(k))) : v);
+
+/** A turns page without the subagent fields, the index's cut to ClickHouse's shorter page (see the module comment). */
+function comparableTurns(a: Obj, b: Obj): [Obj, Obj] {
+  const x = arr(a.turns);
+  const y = arr(b.turns).map(withoutSubagents);
+  if (y.length < x.length && b.next_cursor !== null) return [{ ...a, turns: x.slice(0, y.length), next_cursor: b.next_cursor }, { ...b, turns: y }];
+  return [a, { ...b, turns: y }];
+}
+
+function comparableSummary(a: Obj, b0: Obj): [Obj, Obj] {
+  const b = isObj(b0.session) && isObj(b0.session.turns) ? { ...b0, session: { ...b0.session, turns: { ...b0.session.turns, top: arr(b0.session.turns.top).map(withoutSubagents) } } } : b0;
   const sa = sessionLike(a.session);
   const sb = sessionLike(b.session);
   if (sa === null || sb === null) return [a, b];
@@ -261,5 +277,6 @@ export function comparableGet(index: unknown, clickhouse: unknown): [unknown, un
   if (index.view === "summary") return comparableSummary(index, clickhouse);
   if (index.view === "timeline") return comparablePage(index, clickhouse, "entries");
   if (index.view === "raw") return comparablePage(index, clickhouse, "records");
+  if (index.view === "turns") return comparableTurns(index, clickhouse);
   return [index, clickhouse];
 }

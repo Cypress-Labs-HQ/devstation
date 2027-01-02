@@ -414,6 +414,15 @@
                 "shadow"
               ]
             },
+            "agent_outcomes": {
+              "default": "index",
+              "type": "string",
+              "enum": [
+                "index",
+                "clickhouse",
+                "shadow"
+              ]
+            },
             "agent_insights": {
               "default": {},
               "type": "object",

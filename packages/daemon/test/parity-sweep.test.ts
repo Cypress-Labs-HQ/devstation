@@ -6,13 +6,17 @@
 import { describe, expect, it } from "vitest";
 import * as fc from "fast-check";
 import {
+  AgentOutcomesInputSchema,
   BadRequestError,
   NotFoundError,
+  OutcomeFieldSchema,
   SpendGroupBySchema,
   TelemetryGetInputSchema,
   TelemetryListInputSchema,
   TelemetrySearchInputSchema,
   TokenSpendInputSchema,
+  type AgentOutcomesInput,
+  type AgentOutcomesOutput,
   type BackendTool,
   type TelemetryGetInput,
   type TelemetryGetOutput,
@@ -44,6 +48,7 @@ const factsArb: fc.Arbitrary<SweepFacts> = fc.record({
   toolNames: fc.uniqueArray(fc.stringMatching(/^[A-Za-z_]{1,12}$/), { maxLength: 20 }),
   models: fc.uniqueArray(fc.stringMatching(/^[a-z0-9.-]{1,20}$/), { maxLength: 8 }),
   services: fc.uniqueArray(fc.constantFrom("claude-code", "codex_exec", "codex-app-server"), { maxLength: 3 }),
+  outcomeRepos: fc.uniqueArray(fc.constantFrom("acme/alpha", "Acme/Alpha", "old-org/alpha", "acme/beta"), { maxLength: 4 }),
 });
 
 /** Facts like the live ones: many Claude sessions, a few Codex, a few repos and worktrees. */
@@ -52,10 +57,16 @@ function liveLike(): SweepFacts {
   for (let i = 0; i < 120; i++) sessions.push({ tool: "claude-code", id: `c-${i}`, size: (i * 37) % 3_000, repo: ["alpha", "beta", null][i % 3] ?? null, worktree: ["alpha-1", "beta-fix", "main", null][i % 4] ?? null });
   for (let i = 0; i < 6; i++) sessions.push({ tool: "codex", id: `x-${i}`, size: 50 * i, repo: "alpha", worktree: null });
   sessions.push({ tool: "claude-code", id: "c-largest", size: 90_000, repo: "alpha", worktree: "main" });
-  return { now: NOW, sessions, toolNames: ["Bash", "Read", "Edit", "Agent", "Monitor", "exec"], models: ["m-1", "m-2"], services: ["claude-code", "codex_exec"] };
+  return { now: NOW, sessions, toolNames: ["Bash", "Read", "Edit", "Agent", "Monitor", "exec"], models: ["m-1", "m-2"], services: ["claude-code", "codex_exec"], outcomeRepos: ["acme/alpha", "Old-Org/alpha", "acme/beta"] };
 }
 
-const SCHEMAS = { token_spend: TokenSpendInputSchema, telemetry_list: TelemetryListInputSchema, telemetry_get: TelemetryGetInputSchema, telemetry_search: TelemetrySearchInputSchema } as const;
+const SCHEMAS = {
+  token_spend: TokenSpendInputSchema,
+  telemetry_list: TelemetryListInputSchema,
+  telemetry_get: TelemetryGetInputSchema,
+  telemetry_search: TelemetrySearchInputSchema,
+  agent_outcomes: AgentOutcomesInputSchema,
+} as const;
 const windowOf = (c: SweepCase): { from: number; to: number } | null => {
   const i = c.input as { from?: string; to?: string };
   return i.from === undefined || i.to === undefined ? null : { from: Date.parse(i.from), to: Date.parse(i.to) };
@@ -117,6 +128,21 @@ describe("planSweep", () => {
     const list = planSweep(liveLike(), 1).filter((c): c is Extract<SweepCase, { tool: "telemetry_list" }> => c.tool === "telemetry_list");
     expect(new Set(list.map((c) => c.input.limit))).toEqual(new Set([1, 5, 10, 20, 50, 200]));
     for (const k of ["tool", "repo", "worktree", "service", "status"] as const) expect(list.some((c) => c.input[k] !== undefined), k).toBe(true);
+  });
+
+  it("agent_outcomes: every window; tool, repo (each spelling, bare names, a list, none), state, fields and limits; last in the plan", () => {
+    const f = liveLike();
+    const plan = planSweep(f, 1);
+    const out = plan.filter((c): c is Extract<SweepCase, { tool: "agent_outcomes" }> => c.tool === "agent_outcomes");
+    expect(plan.slice(-out.length).every((c) => c.tool === "agent_outcomes")).toBe(true);
+    // The other tools' plans are those of a plan without agent_outcomes (it draws from the seed last).
+    expect(plan.filter((c) => c.tool !== "agent_outcomes")).toEqual(planSweep(f, 1, ["token_spend", "telemetry_list", "telemetry_get", "telemetry_search"]));
+    expect(out.filter((c) => Object.keys(c.input).length === 2).length).toBe(10);
+    expect(out.map((c) => c.input.repo)).toEqual(expect.arrayContaining(["acme/alpha", "Old-Org/alpha", "alpha", "beta", ["acme/alpha", "Old-Org/alpha"], "no-such-repo-or-worktree"]));
+    expect(new Set(out.map((c) => c.input.state).filter((x) => x !== undefined))).toEqual(new Set(["open", "closed", "merged"]));
+    expect(new Set(out.map((c) => c.input.tool).filter((x) => x !== undefined))).toEqual(new Set(["claude-code", "codex"]));
+    expect(new Set(out.map((c) => c.input.limit).filter((x) => x !== undefined))).toEqual(new Set([1, 5]));
+    expect(out.some((c) => c.input.fields?.length === OutcomeFieldSchema.options.length)).toBe(true);
   });
 
   it("telemetry_get: 30 sessions of both tools, the largest of each, every view, at least 10 followed to the end", () => {
@@ -240,6 +266,7 @@ function side(over: Partial<{ [K in keyof SweepSide]: (i: Obj) => Promise<Obj> }
     get: (i: TelemetryGetInput) => call("get", i) as Promise<TelemetryGetOutput>,
     search: (i: TelemetrySearchInput) => call("search", i) as Promise<TelemetrySearchOutput>,
     spend: (i: TokenSpendInput) => call("spend", i) as Promise<TokenSpendOutput>,
+    outcomes: (i: AgentOutcomesInput) => call("outcomes", i) as Promise<AgentOutcomesOutput>,
   };
   function call(k: keyof SweepSide, i: unknown): Promise<unknown> {
     s.calls += 1;
@@ -287,6 +314,27 @@ describe("runSweep", () => {
     expect(r).toMatchObject({ outcome: "equal", pages: { index: 3, clickhouse: 3 } });
     const [capped] = await runSweep([c], { index: a, clickhouse: b, lateSpans: noLate, now: Date.now, maxPages: 2 });
     expect(capped).toMatchObject({ outcome: "capped", pages: { index: 2, clickhouse: 2 } });
+  });
+
+  it("agent_outcomes: every page on the shared cursor; the settle time is read only for a page that differs", async () => {
+    const page = (cost: number) => (i: Obj): Promise<Obj> => {
+      const at = Number(i.cursor ?? "0");
+      return Promise.resolve({ to: OLD, rows: [{ repo: "acme/alpha", number: at + 1, cost_usd: at === 1 ? cost : 1 }], next_cursor: at < 2 ? String(at + 1) : null });
+    };
+    const c: SweepCase = { tool: "agent_outcomes", label: "o", input: { from: "2026-12-13T00:00:00.000Z", to: OLD, limit: 1 } };
+    let asked = 0;
+    const latest = (ms: number) => () => {
+      asked += 1;
+      return Promise.resolve(ms);
+    };
+    const same = await runSweep([c], { index: side({ outcomes: page(1) }), clickhouse: side({ outcomes: page(1) }), lateSpans: noLate, now: NEW_YEAR, outcomesLatest: latest(0) });
+    expect(same[0]).toMatchObject({ outcome: "equal", pages: { index: 3, clickhouse: 3 } });
+    expect(asked).toBe(0);
+    const old = await runSweep([c], { index: side({ outcomes: page(1) }), clickhouse: side({ outcomes: page(2) }), lateSpans: noLate, now: NEW_YEAR, outcomesLatest: latest(Date.parse(OLD)) });
+    expect(old[0]).toMatchObject({ outcome: "differed", paths: ["page 2: rows[0].cost_usd"] });
+    expect(asked).toBe(1);
+    const recent = await runSweep([c], { index: side({ outcomes: page(1) }), clickhouse: side({ outcomes: page(2) }), lateSpans: noLate, now: NEW_YEAR, outcomesLatest: latest(NEW_YEAR() - 60_000) });
+    expect(recent[0]).toMatchObject({ outcome: "unsettled" });
   });
 
   it("property: differing values never reach the result or the report, only their paths", async () => {

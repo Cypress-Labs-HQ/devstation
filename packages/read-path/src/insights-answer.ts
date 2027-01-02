@@ -4,10 +4,43 @@
  * over its hour aggregates, `queries.ts`; ClickHouse over aggregates summed in SQL, `ch-insights.ts`),
  * so everything after the aggregation is one definition.
  */
-import { DEFAULT_INSIGHT_SECTIONS, insightsBackendTool, type AgentInsightsOutput, type BackendTool, type InsightSection, type InsightsRow, type SessionAgg } from "@devstation/contracts";
+import {
+  DEFAULT_INSIGHT_SECTIONS,
+  insightsBackendTool,
+  isChInsightSection,
+  type AgentInsightSection,
+  type AgentInsightsOutput,
+  type BackendTool,
+  type ChInsightSection,
+  type InsightSection,
+  type InsightsRow,
+  type OverallInsights,
+  type SessionAgg,
+} from "@devstation/contracts";
 import { aggTotals, cacheHitRate, costByCategory, errorTotal, histQuantile, toInsights, toolFailureRate } from "./agg.ts";
 import { encodeCursor, fitHead, jsonBytes } from "./cap.ts";
 import { leanInsights, pickSections } from "./session-views.ts";
+
+/**
+ * A call's sections split into the index's (M8's, undefined for the default) and the ClickHouse-only
+ * ones (M9). Only ClickHouse-only sections asked: the index's are none (core alone), not the default.
+ */
+export function splitSections(sections: readonly AgentInsightSection[] | undefined): { index: InsightSection[] | undefined; ch: ChInsightSection[] } {
+  if (sections === undefined) return { index: undefined, ch: [] };
+  const ch = [...new Set(sections.filter(isChInsightSection))];
+  return { index: sections.filter((x): x is InsightSection => !isChInsightSection(x)), ch };
+}
+
+/** Overall insights with their lists emptied (the index's sections' and the ClickHouse-only ones'), for tight caps. */
+export function leanOverall(i: OverallInsights): OverallInsights {
+  return {
+    ...i,
+    ...leanInsights(i),
+    ...(i.subagent_runs === undefined ? {} : { subagent_runs: [] }),
+    ...(i.rejections === undefined ? {} : { rejections: [] }),
+    ...(i.context_overhead === undefined ? {} : { context_overhead: { ...i.context_overhead, by_day: [] } }),
+  };
+}
 
 /** The backend parts a call needs (`read_path.backend.agent_insights.<part>`): core and its sections. */
 export function insightParts(sections: readonly InsightSection[] | undefined): BackendTool[] {
@@ -31,6 +64,8 @@ export interface InsightsAggregates {
   sessions: number;
   /** Cost of each turn (whole turn) that started in the window, in any order. */
   turnCosts: readonly number[];
+  /** The ClickHouse-only sections asked for (M9), added to the overall insights. */
+  extra?: Pick<OverallInsights, ChInsightSection> | undefined;
 }
 
 export interface InsightsShape {
@@ -78,7 +113,7 @@ export function insightsAnswer(a: InsightsAggregates, shape: InsightsShape, capB
       prompts: a.overall.prompts,
       totals: aggTotals(a.overall),
       turns: { count: sortedCosts.length, cost_p50_usd: quantile(0.5), cost_p90_usd: quantile(0.9), cost_max_usd: sortedCosts.at(-1) ?? null },
-      insights: pickSections(toInsights(a.overall), shape.sections),
+      insights: { ...pickSections(toInsights(a.overall), shape.sections), ...a.extra },
     },
   };
   const start = Math.min(shape.offset, rows.length);
@@ -92,7 +127,7 @@ export function insightsAnswer(a: InsightsAggregates, shape: InsightsShape, capB
   // The overall lists give way when they would crowd out the rows; then the rows' own lists.
   const full = page(base);
   if (full.rows.length === slice.length && jsonBytes(full) <= capBytes) return full;
-  const leanBase = { ...base, overall: { ...base.overall, insights: leanInsights(base.overall.insights) } };
+  const leanBase = { ...base, overall: { ...base.overall, insights: leanOverall(base.overall.insights) } };
   const lean = page(leanBase);
   const best = jsonBytes(full) <= capBytes && full.rows.length >= lean.rows.length ? full : lean;
   if (!shape.row_insights || (best.rows.length > 0 && jsonBytes(best) <= capBytes)) return best;

@@ -47,6 +47,8 @@ export interface Archive {
   locations: Record<string, Location>;
   /** Counts for the test's own sanity checks. */
   sessions: number;
+  /** Each session's tool, id and first event time (for fixtures that refer to sessions: M9's outcome links). */
+  refs?: { tool: AgentTool; id: string; start: number }[];
 }
 
 interface Rec {
@@ -413,6 +415,7 @@ const evTrace = (e: SessionSpec["events"][number], j: number): number => (j === 
 function render(specs: readonly SessionSpec[]): Archive {
   const objects = new Map<string, { tool: AgentTool; signal: "logs" | "traces"; resource: Attrs; recs: Rec[] }>();
   const locations: Record<string, Location> = {};
+  const refs: Archive["refs"] = [];
   specs.forEach((s, i) => {
     const sid = s.tool === "claude-code" ? `c0ffee00-0000-4000-8000-${hex(i + 1, 12)}` : `019b0000-0000-7000-8000-${hex(i + 1, 12)}`;
     if (s.location !== null) locations[`${s.tool}/${sid}`] = s.location;
@@ -424,6 +427,7 @@ function render(specs: readonly SessionSpec[]): Archive {
     // Trace 0 and 1 are the session's; trace 2 never names a session.
     const trace = (t: number): string => hex((i + 1) * 16 + t, 32);
     const start = T0 + s.startMin * MIN;
+    refs.push({ tool: s.tool, id: sid, start });
     const add = (signal: "logs" | "traces", r: Rec): void => {
       const k = `${s.tool}/${signal}/${i}/${hourPartition(new Date(sentAt(r)))}`;
       const o = objects.get(k) ?? { tool: s.tool, signal, resource, recs: [] };
@@ -525,7 +529,7 @@ function render(specs: readonly SessionSpec[]): Archive {
     // Written a minute after its first record was sent, in that hour's partition.
     out.push({ key: `agent/${o.tool}/${o.signal}/${hourPartition(new Date(first + MIN))}/${file}.json.gz`, body: zlib.gzipSync(JSON.stringify(json)) });
   }
-  return { objects: out.toSorted((a, b) => a.key.localeCompare(b.key)), locations, sessions: specs.length };
+  return { objects: out.toSorted((a, b) => a.key.localeCompare(b.key)), locations, sessions: specs.length, refs };
 }
 
 /** An archive of 1 to `max` sessions. */

@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import * as fc from "fast-check";
-import { ConfigSchema, type BackendTool, type DevstationConfig, type ReadBackend } from "@devstation/contracts";
+import { BadRequestError, ConfigSchema, type BackendTool, type DevstationConfig, type ReadBackend } from "@devstation/contracts";
 import { ReadBackends, UNHEALTHY_MS, backendsCheck } from "../src/backends.ts";
 import { quietLog } from "./helpers.ts";
 
@@ -304,5 +304,30 @@ describe("doctor check", () => {
     const c = backendsCheck(r.status());
     expect(c).toMatchObject({ ok: true, skipped: false, fix: null });
     expect(c.detail).toMatch(/token_spend shadow: 1 compared, 1 equal, 0 unsettled, 0 differed; p50 index \d+ ms, clickhouse \d+ ms/);
+  });
+});
+
+const unavailable = (why: string): Error => new Error(`only ClickHouse: ${why}`);
+
+describe("runClickHouse (M9: answers only ClickHouse has)", () => {
+  it("served by ClickHouse whatever the flags, timed under every part named; off or missing: refused with why", async () => {
+    const r = parts({});
+    const ch = ins([2], 2, 2);
+    expect(await r.runClickHouse([CORE, COST], 1, () => Promise.resolve(ch), unavailable)).toBe(ch);
+    for (const t of [CORE, COST]) expect(stat2(r, t).clickhouse.n).toBe(1);
+    expect(stat2(r, LAT).clickhouse.n).toBe(0);
+    await expect(parts({}, false).runClickHouse([CORE], 1, () => Promise.resolve(ch), unavailable)).rejects.toThrow("only ClickHouse: clickhouse.enabled is false in config.json");
+    const none = new ReadBackends({ config: cfg("index"), log: quietLog, available: false, parityLog: null });
+    await expect(none.runClickHouse(["telemetry_get"], 1, () => Promise.resolve(ch), unavailable)).rejects.toThrow("only ClickHouse: no ClickHouse backend in this server");
+  });
+
+  it("a failure or timeout is refused (no index to fall back to) and counted; an input error passes through", async () => {
+    const r = parts({});
+    await expect(r.runClickHouse([CORE, COST], 1, () => Promise.reject(new Error("down")), unavailable)).rejects.toThrow("only ClickHouse: down");
+    for (const t of [CORE, COST]) expect(stat2(r, t)).toMatchObject({ failed: 1, fallbacks: 0 });
+    await expect(r.runClickHouse([CORE], 1, () => never<Ins>(), unavailable)).rejects.toThrow(/only ClickHouse/);
+    expect(stat2(r, CORE)).toMatchObject({ timed_out: 1 });
+    const bad = new BadRequestError("invalid cursor");
+    await expect(r.runClickHouse([CORE], 1, () => Promise.reject(bad), unavailable)).rejects.toBe(bad);
   });
 });

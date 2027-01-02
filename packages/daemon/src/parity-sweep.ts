@@ -15,8 +15,22 @@
  * - telemetry_search: about 45 searches over 1 and 7 days: common and rare words, tool and model names,
  *   exact attributes (strings, booleans), tool filters, strings that match nothing, `verbose` and
  *   `fields`; the runner follows every page.
+ * - agent_outcomes (M9): every window; over 30 and 7 days each tool, each linked repo spelling and its
+ *   bare name, a list, one matching nothing, each state, field subsets, limits 1 and 5; the runner
+ *   follows every page (offsets, shared).
  */
-import { INSIGHT_SECTIONS, SpendGroupBySchema, type AgentTool, type BackendTool, type TelemetryGetInput, type TelemetryListInput, type TelemetrySearchInput, type TokenSpendInput } from "@devstation/contracts";
+import {
+  INSIGHT_SECTIONS,
+  OutcomeFieldSchema,
+  SpendGroupBySchema,
+  type AgentOutcomesInput,
+  type AgentTool,
+  type BackendTool,
+  type TelemetryGetInput,
+  type TelemetryListInput,
+  type TelemetrySearchInput,
+  type TokenSpendInput,
+} from "@devstation/contracts";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -51,6 +65,8 @@ export interface SweepFacts {
   models: readonly string[];
   /** Agent `service.name`s seen. */
   services: readonly string[];
+  /** Repos the outcome links name (as the links spell them, and GitHub's names), most linked first (M9). */
+  outcomeRepos?: readonly string[];
 }
 
 export type SweepCase =
@@ -58,7 +74,8 @@ export type SweepCase =
   | { tool: "telemetry_list"; label: string; input: TelemetryListInput }
   /** `follow`: timeline and raw are read to the last page on both sides (turns always are). */
   | { tool: "telemetry_get"; label: string; input: TelemetryGetInput; follow: boolean }
-  | { tool: "telemetry_search"; label: string; input: TelemetrySearchInput };
+  | { tool: "telemetry_search"; label: string; input: TelemetrySearchInput }
+  | { tool: "agent_outcomes"; label: string; input: AgentOutcomesInput };
 
 export interface SweepWindow {
   name: string;
@@ -257,11 +274,37 @@ function searchCases(f: SweepFacts, ws: readonly SweepWindow[], rand: () => numb
   return out;
 }
 
+function outcomesCases(f: SweepFacts, ws: readonly SweepWindow[], rand: () => number): SweepCase[] {
+  const out: SweepCase[] = [];
+  const outcomes = (label: string, w: SweepWindow, extra: Omit<AgentOutcomesInput, "from" | "to">): void => {
+    out.push({ tool: "agent_outcomes", label, input: { ...extra, ...span(w) } });
+  };
+  for (const w of ws) outcomes(w.name, w, {});
+  const repos = (f.outcomeRepos ?? []).slice(0, 6);
+  const bare = distinct(repos.map((r) => r.slice(r.indexOf("/") + 1)));
+  const fields = OutcomeFieldSchema.options;
+  for (const name of ["30d", "7d"]) {
+    const w = windowOf(ws, name);
+    for (const tool of ["claude-code", "codex"] as const) outcomes(`${name} tool`, w, { tool });
+    for (const repo of [...repos, NOPE]) outcomes(`${name} repo`, w, { repo });
+    for (const repo of bare.slice(0, 3)) outcomes(`${name} bare repo`, w, { repo });
+    if (repos.length >= 2) outcomes(`${name} repo list`, w, { repo: repos.slice(0, 2) });
+    for (const state of ["open", "closed", "merged"] as const) outcomes(`${name} state`, w, { state });
+    outcomes(`${name} fields`, w, { fields: shuffled(rand, fields).slice(0, 1 + Math.floor(rand() * 5)) });
+    outcomes(`${name} all fields`, w, { fields: [...fields] });
+    outcomes(`${name} limit 1`, w, { limit: 1 });
+    outcomes(`${name} limit 5`, w, { limit: 5 });
+    const r = repos[0];
+    if (r !== undefined) outcomes(`${name} tool, repo, state`, w, { tool: "claude-code", repo: r, state: "merged" });
+  }
+  return out;
+}
+
 /**
- * The tools the sweep compares (M5-M7). agent_insights' parts (M8) are backend tools too but not swept:
- * their parity is the harness's insights.int.test.ts and M8's live check.
+ * The tools the sweep compares (M5-M7, M9's agent_outcomes). agent_insights' parts (M8) are backend
+ * tools too but not swept: their parity is the harness's insights.int.test.ts and M8's live check.
  */
-export const SWEEP_TOOLS = ["token_spend", "telemetry_list", "telemetry_get", "telemetry_search"] as const satisfies readonly BackendTool[];
+export const SWEEP_TOOLS = ["token_spend", "telemetry_list", "telemetry_get", "telemetry_search", "agent_outcomes"] as const satisfies readonly BackendTool[];
 export type SweepTool = (typeof SWEEP_TOOLS)[number];
 
 /** The sweep's calls for `tools` (see the module comment); the same facts, seed and tools give the same plan. */
@@ -273,6 +316,8 @@ export function planSweep(f: SweepFacts, seed: number, tools: readonly SweepTool
     telemetry_list: listCases(f, ws),
     telemetry_get: getCases(f, rand),
     telemetry_search: searchCases(f, ws, rand),
+    // Last: the other tools' plans (the same seed) are what they were before it.
+    agent_outcomes: outcomesCases(f, ws, rand),
   };
   return SWEEP_TOOLS.filter((t) => tools.includes(t)).flatMap((t) => all[t]);
 }

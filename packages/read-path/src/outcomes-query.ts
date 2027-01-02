@@ -1,6 +1,9 @@
 /**
  * `agent_outcomes` (STATUS.md "Outcomes"): PR rows with the cost attributed to them, from the outcome
- * checker's index objects and the session details. Read-only.
+ * checker's links and PR checks and the sessions' turns. Read-only. Both backends run this code over
+ * their own sources (`OutcomeSources`): the index over the checker's objects and the session details
+ * (`indexOutcomeSources`), ClickHouse over `session_links`, `pr_outcomes` and turns summed in SQL
+ * (`ch-outcomes.ts`, M9).
  *
  * - Rows: PRs linked from a session (of the `tool` filter) whose links, opening, merge or close fall in
  *   the window. A row's cost is every turn attributed to the PR, over its whole life.
@@ -28,7 +31,7 @@ import {
   type SessionLinks,
   type StoreClient,
 } from "@devstation/contracts";
-import { attribute, attributionTurns, type AttrLink } from "./attribution.ts";
+import { attribute, attributionTurns, type AttrLink, type AttrTurn } from "./attribution.ts";
 import { decodeCursor, encodeCursor, fitHead } from "./cap.ts";
 import { getJson } from "./store-json.ts";
 import { roundCost } from "./totals.ts";
@@ -37,12 +40,45 @@ const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
 export interface OutcomeSources {
+  now: () => number;
+  /** The sessions of `tools` with at least one link, their links in time order. */
+  links: (tools: readonly AgentTool[]) => Promise<SessionLinks[]>;
+  /** The PR check the checker stored under a link's spelling (`prOutcomeKey(repo, number)`); null when there is none. */
+  pr: (repo: string, number: number) => Promise<PrOutcome | null>;
+  /** The session's turns as attribution units (`attributionTurns`); null when the session is unknown. */
+  turns: (tool: AgentTool, sessionId: string) => Promise<AttrTurn[] | null>;
+  /**
+   * Sessions whose time span overlaps the window, with their repo. Only those with a turn that started
+   * in the window count for the window split, so a backend may leave out the others.
+   */
+  sessionsOverlapping: (from: number, to: number, tools: readonly AgentTool[]) => Promise<{ tool: AgentTool; session_id: string; repo: string | null }[]>;
+}
+
+/** The index's sources: the outcome checker's objects and the session details. */
+export function indexOutcomeSources(d: {
   store: StoreClient;
   now: () => number;
   /** The session's index detail; null when it is not indexed (or was purged). */
   detail: (tool: AgentTool, sessionId: string) => Promise<SessionDetail | null>;
-  /** Sessions whose time span overlaps the window, with their folder repo. */
-  sessionsOverlapping: (from: number, to: number, tools: readonly AgentTool[]) => Promise<{ tool: AgentTool; session_id: string; repo: string | null }[]>;
+  sessionsOverlapping: OutcomeSources["sessionsOverlapping"];
+}): OutcomeSources {
+  return {
+    now: d.now,
+    async links(tools) {
+      const out: SessionLinks[] = [];
+      for (const o of await d.store.list(OUTCOME_SESSIONS_PREFIX)) {
+        const doc = await getJson(d.store, o.key, SessionLinksSchema).catch(() => null);
+        if (doc !== null && tools.includes(doc.tool) && doc.links.length > 0) out.push(doc);
+      }
+      return out;
+    },
+    pr: (repo, n) => getJson(d.store, prOutcomeKey(repo, n), PrOutcomeSchema).catch(() => null),
+    async turns(tool, id) {
+      const detail = await d.detail(tool, id);
+      return detail === null ? null : attributionTurns(detail);
+    },
+    sessionsOverlapping: d.sessionsOverlapping,
+  };
 }
 
 interface PrAgg {
@@ -78,10 +114,7 @@ export async function agentOutcomes(raw: AgentOutcomesInput, src: OutcomeSources
 
   // ---- every session's links (names only)
   const linkDocs = new Map<string, SessionLinks>();
-  for (const o of await src.store.list(OUTCOME_SESSIONS_PREFIX)) {
-    const d = await getJson(src.store, o.key, SessionLinksSchema).catch(() => null);
-    if (d !== null && tools.includes(d.tool) && d.links.length > 0) linkDocs.set(`${d.tool}/${d.session_id}`, d);
-  }
+  for (const d of await src.links(tools)) if (tools.includes(d.tool) && d.links.length > 0) linkDocs.set(`${d.tool}/${d.session_id}`, d);
 
   // ---- one PR, one identity. A link's repo is the checkout's remote, which after a rename (or in another
   // case) differs from the PR URL's owner: `old/x#5` and `new/x#5` are one PR. The checker stores the
@@ -89,7 +122,7 @@ export async function agentOutcomes(raw: AgentOutcomesInput, src: OutcomeSources
   const prByLink = new Map<string, PrOutcome | null>();
   const prOf = async (repo: string, n: number): Promise<PrOutcome | null> => {
     const k = prOutcomeKey(repo, n);
-    if (!prByLink.has(k)) prByLink.set(k, await getJson(src.store, k, PrOutcomeSchema).catch(() => null));
+    if (!prByLink.has(k)) prByLink.set(k, await src.pr(repo, n));
     return prByLink.get(k) ?? null;
   };
   const canonical = new Map<string, string>();
@@ -134,9 +167,8 @@ export async function agentOutcomes(raw: AgentOutcomesInput, src: OutcomeSources
       agg.linkTimes.push(Date.parse(l.at));
       prs.set(t, agg);
     }
-    const detail = await src.detail(tool, id);
-    if (detail === null) continue;
-    const turns = attributionTurns(detail);
+    const turns = await src.turns(tool, id);
+    if (turns === null) continue;
     const a = attribute(turns, links);
     const countInWindow = sessionRepoOk.get(sk) === true;
     for (const t of turns) {

@@ -42,8 +42,10 @@ import { foldKey, hourLocator, locatorMs, locatorOf, rowToDecodedRecord, session
 import type { DecodedRecord } from "./decode.ts";
 import { decodeChCursor, encodeChCursor, type ChPos } from "./get-cursors.ts";
 import { applyDelta, buildDelta, canonicalDetail, partition, summarize } from "./index-core.ts";
-import { FOLD_ATTRIBUTE_KEYS, sessionIdOf } from "./normalize.ts";
-import { RAW_GATHER, TIMELINE_GATHER, recordsPage, summaryPage, turnsPage, type PageRecord } from "./session-views.ts";
+import { FOLD_ATTRIBUTE_KEYS, agentIdOf, factsOf, sessionIdOf, tokenRow } from "./normalize.ts";
+import { NONE } from "./agg.ts";
+import { subagentsPage, type SubagentsPage } from "./ch-subagents.ts";
+import { RAW_GATHER, TIMELINE_GATHER, recordsPage, summaryPage, turnsPage, type PageRecord, type TurnSubagents } from "./session-views.ts";
 import { hourStartMs } from "./store-json.ts";
 
 const LOGS = `${CLICKHOUSE_DATABASE}.otel_logs`;
@@ -239,6 +241,24 @@ export function foldDetail(tool: AgentTool, records: readonly Located[], locatio
   return detail === null ? null : canonicalDetail({ ...detail, location });
 }
 
+/**
+ * Per turn: the cost of its subagent records (token rows with an `agent_id`, in nano-dollars as the
+ * index rounds a row's cost) and its distinct subagents (M9, `TurnRow`/`TurnListItem` fields).
+ */
+export function turnSubagents(tool: AgentTool, records: readonly Located[]): TurnSubagents {
+  const by = new Map<string, { nanos: number; agents: Set<string> }>();
+  for (const { key, rec } of records) {
+    const agent = agentIdOf(tool, rec);
+    if (agent === null) continue;
+    const turn = factsOf(tool, rec).turnId ?? NONE;
+    const t = by.get(turn) ?? { nanos: 0, agents: new Set<string>() };
+    t.agents.add(agent);
+    t.nanos += Math.round((tokenRow(tool, rec, key)?.cost_usd ?? 0) * 1e9);
+    by.set(turn, t);
+  }
+  return new Map([...by].map(([k, v]) => [k, { cost_usd: v.nanos / 1e9, runs: v.agents.size }]));
+}
+
 export class ChSessions {
   private readonly d: ChSessionDeps;
 
@@ -261,6 +281,7 @@ export class ChSessions {
     const after = view === "timeline" || view === "raw" ? decodeChCursor(input.cursor) : null;
     const ids = [...new Set([id, id.toLowerCase()])];
     const tool = await this.toolOf(ids, id, signal);
+    if (view === "subagents") return this.subagents(tool, ids, id, input.cursor, cap, signal);
     const paged = view === "timeline" || view === "raw";
     const locate = (r: SessionRow): Located => {
       const rec = rowToDecodedRecord(r, view === "raw");
@@ -287,9 +308,20 @@ export class ChSessions {
     if (view === "summary") {
       const keys = [sessionSummaryKey(new Date(summary.started_at), tool, summary.session_id), sessionDetailKey(tool, summary.session_id)];
       // Raw keys: the hour locators of the fold keys.
-      return summaryPage(summary, { ...detail, entries: detail.entries.map((e) => ({ ...e, k: locatorOf(e.k) })) }, input.sections, keys, cap);
+      return summaryPage(summary, { ...detail, entries: detail.entries.map((e) => ({ ...e, k: locatorOf(e.k) })) }, input.sections, keys, cap, turnSubagents(tool, records));
     }
     const byKey = groupByKey(records);
-    return turnsPage(id, detail, input.cursor, cap, (k) => Promise.resolve(byKey.get(k) ?? null));
+    return turnsPage(id, detail, input.cursor, cap, (k) => Promise.resolve(byKey.get(k) ?? null), turnSubagents(tool, records));
+  }
+
+  /** view=subagents (ch-subagents.ts), for the id as given or in lower case, whichever has runs. */
+  private async subagents(tool: AgentTool, ids: readonly string[], id: string, cursor: string | undefined, cap: number, signal?: AbortSignal): Promise<TelemetryGetOutput> {
+    let page: SubagentsPage | null = null;
+    for (const sid of ids) {
+      page = await subagentsPage(this.d.reader, tool, sid, cursor, cap, signal);
+      if (page.run_count > 0) return { ...page, id };
+    }
+    if (page === null) throw new NotFoundError(`no agent session ${id}`);
+    return { ...page, id };
   }
 }

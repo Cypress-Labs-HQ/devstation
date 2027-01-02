@@ -49,7 +49,8 @@ import { JS_SPACE, bashCommandClass } from "./bash-class.ts";
 import { decodeCursor } from "./cap.ts";
 import type { ChParams, ChReader } from "./ch-read.ts";
 import { CLICKHOUSE_DATABASE, sidOf, sqlString as lit } from "./ch-sql.ts";
-import { insightsAnswer, type InsightsGroup } from "./insights-answer.ts";
+import { insightsAnswer, splitSections, type InsightsGroup } from "./insights-answer.ts";
+import { chOnlySections } from "./ch-subagents.ts";
 import { CODEX_PRICES, LONG_CONTEXT_THRESHOLD } from "./normalize.ts";
 import { addTotals, combineCostSource, type CostSource } from "./totals.ts";
 
@@ -152,20 +153,20 @@ const str = (k: string): string => ident("a", k);
 /** normalize.ts `count` of a stage-1 number: at least 0, rounded half up; else null. */
 const cnt = (k: string): string => `if(${ident("n", k)} >= 0, ${jsRound(ident("n", k))}, NULL)`;
 
-const LOG_TEXT = [
+export const LOG_TEXT = [
   "conversation.id", "thread_id", "event.kind", "command_name", "success", "decision", "call_id",
   "agent_id", "query_source", "tool_name", "mcp_server", "tool_parameters", "cache_outcome", "cache_miss_cause", "trigger", "agent_type", "prompt.id",
   "turn.id", "turn_id", "model",
 ] as const;
-const LOG_NUMBERS = [
+export const LOG_NUMBERS = [
   "duration_ms", "ttft_ms", "cache_creation_5m_tokens", "cache_creation_1h_tokens", "total_attempts", "total_retry_duration_ms", "pre_tokens", "post_tokens",
   "total_tokens", "total_tool_uses", "tool_input_size_bytes", "tool_result_size_bytes", "input_tokens", "output_tokens", "cache_read_tokens",
   "cache_creation_tokens", "cost_usd", "input_token_count", "cached_token_count", "output_token_count", "cache_write_token_count", "reasoning_token_count",
   "tool_token_count",
 ] as const;
-const SPAN_TEXT = ["conversation.id", "thread_id", "prompt.id", "turn.id", "turn_id", "model", "stop_reason"] as const;
+export const SPAN_TEXT = ["conversation.id", "thread_id", "prompt.id", "turn.id", "turn_id", "model", "stop_reason"] as const;
 const USAGE = "codex.turn.token_usage.";
-const SPAN_NUMBERS = [
+export const SPAN_NUMBERS = [
   "codex.response.receive_wait_ms",
   `${USAGE}input_tokens`,
   `${USAGE}cached_input_tokens`,
@@ -175,7 +176,7 @@ const SPAN_NUMBERS = [
 ] as const;
 
 /** Stage 1 of a table: its own columns, and each attribute the facts read, as text (`a_…`) and numbers (`n_…`). */
-function rawColumns(attrs: "LogAttributes" | "SpanAttributes", text: readonly string[], numbers: readonly string[], own: readonly string[]): string {
+export function rawColumns(attrs: "LogAttributes" | "SpanAttributes", text: readonly string[], numbers: readonly string[], own: readonly string[]): string {
   return [
     ...own,
     ...text.map((k) => `${attrs}[${lit(k)}] AS ${str(k)}`),
@@ -183,7 +184,7 @@ function rawColumns(attrs: "LogAttributes" | "SpanAttributes", text: readonly st
   ].join(",\n      ");
 }
 
-interface FactColumn {
+export interface FactColumn {
   name: string;
   logs: string;
   spans: string;
@@ -201,7 +202,7 @@ const PARAM_KEYS = ["mcp_server_name", "mcp_tool_name", "skill_name", "full_comm
  * Stage 2: the facts of one record by name (both tables give every column, in this order). The tool
  * label, skill and Bash class (JSON and regular expressions) are computed for records in the window only.
  */
-function factColumns(bash: boolean): FactColumn[] {
+export function factColumns(bash: boolean): FactColumn[] {
   const claude = "tool = 'claude-code'";
   const ev = `if(${claude}, if(event_name = '', substring(Body, 13), if(startsWith(event_name, 'claude_code.'), substring(event_name, 13), event_name)), if(event_name = '', Body, event_name))`;
   const logKind = `multiIf(
@@ -425,14 +426,14 @@ function cellsFor(sections: ReadonlySet<InsightSection>): string[] {
   return out;
 }
 
-const LOG_OWN = ["tool", "session_id", "TraceId AS trace", "toUnixTimestamp64Milli(Timestamp) AS at", "event_name", "toString(Body) AS Body"];
-const SPAN_OWN = ["tool", "session_id", "TraceId AS trace", "toUnixTimestamp64Milli(Timestamp) AS at", "toUnixTimestamp64Nano(Timestamp) AS start_ns", "Duration", "toString(SpanName) AS SpanName"];
+export const LOG_OWN = ["tool", "session_id", "TraceId AS trace", "toUnixTimestamp64Milli(Timestamp) AS at", "event_name", "toString(Body) AS Body"];
+export const SPAN_OWN = ["tool", "session_id", "TraceId AS trace", "toUnixTimestamp64Milli(Timestamp) AS at", "toUnixTimestamp64Nano(Timestamp) AS start_ns", "Duration", "toString(SpanName) AS SpanName"];
 
-interface Side {
+export interface Side {
   table: string;
   attrs: "LogAttributes" | "SpanAttributes";
 }
-const SIDES: Readonly<Record<"logs" | "spans", Side>> = {
+export const SIDES: Readonly<Record<"logs" | "spans", Side>> = {
   logs: { table: `${CLICKHOUSE_DATABASE}.otel_logs`, attrs: "LogAttributes" },
   spans: { table: `${CLICKHOUSE_DATABASE}.otel_traces`, attrs: "SpanAttributes" },
 };
@@ -451,7 +452,7 @@ const rows = (tool: AgentTool, side: Side, cols: string): string => `SELECT ${co
 const tag = (side: Side, k: "worktree" | "repo"): string =>
   `if(${side.attrs}['devstation.${k}'] != '', ${side.attrs}['devstation.${k}'], ResourceAttributes['devstation.${k}']) AS ${k === "worktree" ? "wt" : "rp"}`;
 
-function keysSql(tools: readonly AgentTool[], tags: boolean): string {
+export function keysSql(tools: readonly AgentTool[], tags: boolean): string {
   return tools
     .flatMap((tool) =>
       [SIDES.logs, SIDES.spans].map((side) =>
@@ -470,6 +471,24 @@ export interface InsightsSqlOptions {
   session: boolean;
 }
 
+/** An expression's text outside its string literals (what names it reads). */
+const codeOf = (expr: string): string => expr.replaceAll(/'(?:[^'\\]|\\.)*'/g, "''");
+const reads = (expr: string, name: string): boolean => new RegExp(String.raw`\b${name}\b`).test(codeOf(expr));
+
+/** The fact columns named, and every fact they read on either side, in `cols` order (a narrower pass, M9). */
+export function pickFacts(cols: readonly FactColumn[], names: readonly string[]): FactColumn[] {
+  const want = new Set<string>();
+  const visit = (name: string): void => {
+    if (want.has(name)) return;
+    const c = cols.find((x) => x.name === name);
+    if (c === undefined) throw new Error(`insights facts: no fact ${name}`);
+    want.add(name);
+    for (const d of cols) if (d !== c && (reads(c.logs, d.name) || reads(c.spans, d.name))) visit(d.name);
+  };
+  for (const n of names) visit(n);
+  return cols.filter((c) => want.has(c.name));
+}
+
 /**
  * A side's facts over its stage-1 `raw` query, every fact column once, in `cols` order (both sides
  * alike, for the UNION ALL). A fact that reads other facts (`kind` reads `ev`; most read `kind`) is
@@ -477,7 +496,7 @@ export interface InsightsSqlOptions {
  * aliases of one SELECT, the analyzer resolved a copy of an alias's expression at each use, which
  * took 0.9-1.5 s a query whatever the data.
  */
-function factsSelect(cols: readonly FactColumn[], side: "logs" | "spans", raw: string): string {
+export function factsSelect(cols: readonly FactColumn[], side: "logs" | "spans", raw: string): string {
   const own = new Set(cols.filter((c) => c[side] === c.name).map((c) => c.name));
   const computed = cols.filter((c) => !own.has(c.name));
   // Names in the expression outside its string literals.
@@ -500,6 +519,15 @@ function factsSelect(cols: readonly FactColumn[], side: "logs" | "spans", raw: s
     sql = `SELECT *, ${here.map((c) => `${c[side]} AS ${c.name}`).join(",\n    ")}\n  FROM (${sql})`;
   }
   return `SELECT ${cols.map((c) => c.name).join(", ")}\n  FROM (${sql})`;
+}
+
+/** The owner of each trace that has records without a session id: its earliest record's own id (M5's orphan rule). */
+export function ownersSql(tools: readonly AgentTool[]): string {
+  return `
+  SELECT tool, trace, argMinIf(sid, at, sid != '') AS owner FROM (
+    ${keysSql(tools, false)}
+  ) WHERE trace != '' GROUP BY tool, trace HAVING countIf(sid = '') > 0 AND owner != ''
+`;
 }
 
 /**
@@ -541,11 +569,7 @@ export function insightsSql(o: InsightsSqlOptions): string {
   SELECT * FROM (SELECT r.* EXCEPT (tool), r.tool AS tool, if(r.sid != '', r.sid, o.owner) AS esid
   ${records}) WHERE esid != ''`;
   return `WITH CAST([${HIST_BOUNDS.join(", ")}], 'Array(Float64)') AS hb,
-owners AS (
-  SELECT tool, trace, argMinIf(sid, at, sid != '') AS owner FROM (
-    ${keysSql(o.tools, false)}
-  ) WHERE trace != '' GROUP BY tool, trace HAVING countIf(sid = '') > 0 AND owner != ''
-),
+owners AS (${ownersSql(o.tools)}),
 ${tagsCte}logs AS (
   ${factsSelect(cols, "logs", `SELECT ${rawColumns("LogAttributes", LOG_TEXT, LOG_NUMBERS, LOG_OWN)} FROM ${SIDES.logs.table} FINAL PREWHERE tool IN ${tools}`)}
 ),
@@ -726,10 +750,12 @@ export async function chInsights(d: ChInsightsDeps, raw: AgentInsightsInput, cap
   const input = AgentInsightsInputSchema.parse(raw);
   const to = input.to === undefined ? d.now() : Date.parse(input.to);
   const from = input.from === undefined ? to - d.defaultWindowHours * 3_600_000 : Date.parse(input.from);
+  const sections = splitSections(input.sections);
+  const tools = input.tool === undefined ? AGENT_TOOLS : [input.tool];
   const sql = insightsSql({
-    tools: input.tool === undefined ? AGENT_TOOLS : [input.tool],
+    tools,
     group_by: input.group_by,
-    sections: input.sections ?? DEFAULT_INSIGHT_SECTIONS,
+    sections: sections.index ?? DEFAULT_INSIGHT_SECTIONS,
     worktree: input.worktree !== undefined,
     repo: input.repo !== undefined,
     session: input.session !== undefined,
@@ -742,6 +768,15 @@ export async function chInsights(d: ChInsightsDeps, raw: AgentInsightsInput, cap
     ...(input.session === undefined ? {} : { session: input.session }),
   };
   const cells = (await d.reader.query(sql, params, signal)).map(cellOf);
+  // The ClickHouse-only sections (M9, ch-subagents.ts), their own queries.
+  const extra =
+    sections.ch.length === 0
+      ? undefined
+      : await chOnlySections(
+          d.reader,
+          { sections: sections.ch, tools, from, to, scope: { worktree: input.worktree, repos: typeof input.repo === "string" ? [input.repo] : input.repo, session: input.session } },
+          signal,
+        );
   const groups = new Map<string, { agg: SessionAgg; sessions: Set<string> }>();
   const all = new Set<string>();
   const turnCosts: number[] = [];
@@ -759,8 +794,8 @@ export async function chInsights(d: ChInsightsDeps, raw: AgentInsightsInput, cap
   }
   const out = new Map<string, InsightsGroup>(groups);
   return insightsAnswer(
-    { group_by: input.group_by, from, to, groups: out, overall: mergeAll([...groups.values()].map((x) => x.agg)), sessions: all.size, turnCosts },
-    { sections: input.sections, row_insights: input.row_insights, limit: input.limit, offset: decodeCursor(input.cursor) },
+    { group_by: input.group_by, from, to, groups: out, overall: mergeAll([...groups.values()].map((x) => x.agg)), sessions: all.size, turnCosts, extra },
+    { sections: sections.index, row_insights: input.row_insights, limit: input.limit, offset: decodeCursor(input.cursor) },
     capBytes,
   );
 }

@@ -18,6 +18,8 @@
  * skips a telemetry_search first page with more to follow (`skipped_paged`): the backends cut pages
  * at different places, so only whole answers compare.
  *
+ * `runClickHouse` serves a call only ClickHouse can answer (M9), whatever the flags, with no fallback.
+ *
  * `runParts` routes a call whose answer is cut into parts with a flag each (agent_insights: core and
  * its sections, `read_path.backend.agent_insights.<part>`, M8): ClickHouse serves only when every part
  * the call needs is on `clickhouse`; otherwise the index answers and, when any part is on `shadow` or
@@ -273,6 +275,23 @@ export class ReadBackends {
       if (inputError(err)) throw err;
       this.failure([c], tool, err);
       throw unavailable(c.last_error ?? "failed");
+    }
+  }
+
+  /**
+   * A call only ClickHouse can answer (M9: agent_insights' ClickHouse-only sections, telemetry_get
+   * view=subagents), whatever the flags: timed and counted under `parts` (failures too), no shadow
+   * run, no index fallback. ClickHouse off, failing or timing out: `unavailable(why)` is thrown.
+   */
+  async runClickHouse<I, O>(parts: readonly BackendTool[], input: I, clickhouse: ChRun<I, O>, unavailable: (why: string) => Error): Promise<O> {
+    if (!this.d.available || !this.d.config.clickhouse.enabled) throw unavailable(this.d.available ? "clickhouse.enabled is false in config.json" : "no ClickHouse backend in this server");
+    const cs = parts.map((p) => this.c(p));
+    try {
+      return await this.timed(cs, (signal) => clickhouse(input, signal), this.d.serveTimeoutMs ?? SERVE_TIMEOUT_MS);
+    } catch (err) {
+      if (inputError(err)) throw err;
+      this.failure(cs, parts.join(", "), err);
+      throw unavailable(cs[0]?.last_error ?? errorText(err));
     }
   }
 

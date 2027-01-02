@@ -26,9 +26,9 @@ export const INSIGHT_PARTS = ["core", "cost", "subagents", "cache", "latency", "
 export type InsightPart = (typeof INSIGHT_PARTS)[number];
 export type InsightsBackendTool = `agent_insights.${InsightPart}`;
 export const insightsBackendTool = (part: InsightPart): InsightsBackendTool => `agent_insights.${part}`;
-/** The tools with a ClickHouse implementation (M5, M6 `telemetry_get`, M7 `telemetry_search`, M8 the parts of `agent_insights`); later milestones add theirs. */
-export type BackendTool = "telemetry_list" | "token_spend" | "telemetry_get" | "telemetry_search" | InsightsBackendTool;
-export const BACKEND_TOOLS: readonly BackendTool[] = ["telemetry_list", "token_spend", "telemetry_get", "telemetry_search", ...INSIGHT_PARTS.map(insightsBackendTool)];
+/** The tools with a ClickHouse implementation (M5, M6 `telemetry_get`, M7 `telemetry_search`, M8 the parts of `agent_insights`, M9 `agent_outcomes`). */
+export type BackendTool = "telemetry_list" | "token_spend" | "telemetry_get" | "telemetry_search" | "agent_outcomes" | InsightsBackendTool;
+export const BACKEND_TOOLS: readonly BackendTool[] = ["telemetry_list", "token_spend", "telemetry_get", "telemetry_search", ...INSIGHT_PARTS.map(insightsBackendTool), "agent_outcomes"];
 
 /** The part of an `agent_insights.<part>` backend tool; null for the other tools. */
 export function insightPartOf(tool: BackendTool): InsightPart | null {
@@ -40,7 +40,11 @@ export function configuredBackend(config: Pick<DevstationConfig, "read_path">, t
   const part = insightPartOf(tool);
   const b = config.read_path.backend;
   if (part !== null) return b.agent_insights[part];
-  return tool === "telemetry_list" ? b.telemetry_list : tool === "token_spend" ? b.token_spend : tool === "telemetry_get" ? b.telemetry_get : b.telemetry_search;
+  return tool === "telemetry_list" ? b.telemetry_list
+    : tool === "token_spend" ? b.token_spend
+    : tool === "telemetry_get" ? b.telemetry_get
+    : tool === "agent_outcomes" ? b.agent_outcomes
+    : b.telemetry_search;
 }
 
 function compileRegex(s: string): RegExp | null {
@@ -205,6 +209,8 @@ export const ConfigSchema = z
             token_spend: ReadBackendSchema.default("index"),
             telemetry_get: ReadBackendSchema.default("index"),
             telemetry_search: ReadBackendSchema.default("index"),
+            /** M9: PR rows and the window split from `session_links` and `pr_outcomes` and the turns in ClickHouse. */
+            agent_outcomes: ReadBackendSchema.default("index"),
             /** One backend per part (INSIGHT_PARTS); see there. */
             agent_insights: z
               .object({

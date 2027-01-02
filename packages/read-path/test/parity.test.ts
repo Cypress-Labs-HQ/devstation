@@ -58,6 +58,34 @@ describe("verdict", () => {
   });
 });
 
+const outcomesOut = (to: number, cost: number, hours: number) => ({
+  from: new Date(to - 7 * 86_400_000).toISOString(),
+  to: new Date(to).toISOString(),
+  rows: [{ repo: "acme/alpha", number: 1, cost_usd: cost, hours_open: hours }],
+  totals: { cost_usd: cost, cost_per_merged_pr_usd: cost },
+  window: { cost_usd: cost, pr_cost_usd: cost, no_pr_cost_usd: 0, unshipped_cost_usd: 0 },
+});
+
+describe("agent_outcomes (M9)", () => {
+  const now = Date.parse("2026-06-01T12:00:00Z");
+  const out = outcomesOut;
+  const old = now - 2 * SETTLE_MS;
+
+  it("every cost within 1e-6 relative; hours_open one 0.01 step (now moves between the calls); anything else exact", () => {
+    expect(diffOutputs(out(old, 1, 5), out(old, 1 + 1e-9, 5.01), TOLERANCES.agent_outcomes)).toEqual([]);
+    expect(diffOutputs(out(old, 1, 5), out(old, 1.01, 5), TOLERANCES.agent_outcomes).map((d) => d.path)).toEqual(["rows[0].cost_usd", "totals.cost_usd", "totals.cost_per_merged_pr_usd", "window.cost_usd", "window.pr_cost_usd"]);
+    expect(diffOutputs(out(old, 1, 5), out(old, 1, 5.02), TOLERANCES.agent_outcomes).map((d) => d.path)).toEqual(["rows[0].hours_open"]);
+  });
+
+  it("unsettled when the window ends, or a session behind the answer was seen, within SETTLE_MS; else differed", () => {
+    expect(verdict("agent_outcomes", out(old, 1, 5), out(old, 2, 5), now).verdict).toBe("differed");
+    expect(verdict("agent_outcomes", out(old, 1, 5), out(old, 2, 5), now, now - 1000).verdict).toBe("unsettled");
+    expect(verdict("agent_outcomes", out(old, 1, 5), out(old, 2, 5), now, old).verdict).toBe("differed");
+    expect(verdict("agent_outcomes", out(now - 1000, 1, 5), out(now - 1000, 2, 5), now).verdict).toBe("unsettled");
+    expect(verdict("agent_outcomes", out(old, 1, 5), out(old, 1, 5), now).verdict).toBe("equal");
+  });
+});
+
 describe("agent_insights parts (M8)", () => {
   const now = Date.parse("2026-06-01T12:00:00Z");
   const old = iso(now - 2 * SETTLE_MS);

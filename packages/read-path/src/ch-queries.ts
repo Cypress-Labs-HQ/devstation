@@ -1,6 +1,7 @@
 /**
  * The ClickHouse backends of `telemetry_list` (kind agent) and `token_spend` (M5), of `telemetry_get`
- * kind agent (M6, `ch-session.ts`) and of `telemetry_search` kind agent (M7, `ch-search.ts`). The first
+ * kind agent (M6, `ch-session.ts`), of `telemetry_search` kind agent (M7, `ch-search.ts`), of
+ * `agent_insights` (M8, `ch-insights.ts`) and of `agent_outcomes` (M9, `ch-outcomes.ts`). The first
  * two gather sessions and token sums with the SQL of `ch-sql.ts`, then page, group and cap with the index's own
  * code (`list-spend.ts`), so their outputs are byte-compatible with the index's.
  *
@@ -32,11 +33,14 @@ import {
   type TokenTotals,
   type AgentInsightsInput,
   type AgentInsightsOutput,
+  type AgentOutcomesInput,
+  type AgentOutcomesOutput,
 } from "@devstation/contracts";
 import { decodeCursor } from "./cap.ts";
 import type { ChReader } from "./ch-read.ts";
 import { ChSessions } from "./ch-session.ts";
 import { chInsights } from "./ch-insights.ts";
+import { chOutcomes } from "./ch-outcomes.ts";
 import { chSearch, type ChSearchOptions } from "./ch-search.ts";
 import { listSql, rollupDaysSql, spendSql } from "./ch-sql.ts";
 import { daysBetween } from "./index-core.ts";
@@ -166,6 +170,11 @@ export class ChQueries {
   /** `agent_insights` (ch-insights.ts). */
   insights(input: AgentInsightsInput, capBytes = this.d.config.mcp.response_cap_bytes, signal?: AbortSignal): Promise<AgentInsightsOutput> {
     return chInsights({ reader: this.d.reader, now: () => this.d.clock.now().getTime(), defaultWindowHours: this.d.config.mcp.default_window_hours }, input, capBytes, signal);
+  }
+
+  /** `agent_outcomes` (ch-outcomes.ts). */
+  outcomes(input: AgentOutcomesInput, capBytes = this.d.config.mcp.response_cap_bytes, signal?: AbortSignal): Promise<AgentOutcomesOutput> {
+    return chOutcomes({ reader: this.d.reader, now: () => this.d.clock.now().getTime() }, input, capBytes, signal);
   }
 
   /** `telemetry_search` kind agent (ch-search.ts). */

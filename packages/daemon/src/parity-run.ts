@@ -14,8 +14,8 @@
  * `ChQueries` over the writer with `readonly=1` on every request (ch-read.ts), so the server refuses
  * any write. Nothing is written to the store, ClickHouse, config.json or parity.log.
  */
-import { AGENT_TOOLS, BadRequestError, NotFoundError, agentSignalPrefix, hourPartition, parseRawKey, searchWindowDays, type AgentTool, type BackendTool, type DevstationConfig, type Logger, type TelemetryGetInput, type TelemetryGetOutput, type TelemetryListInput, type TelemetryListOutput, type TelemetrySearchInput, type TelemetrySearchOutput, type TokenSpendInput, type TokenSpendOutput } from "@devstation/contracts";
-import { CLICKHOUSE, RAW_TABLES, readWriterPassword } from "@devstation/ingest";
+import { AGENT_TOOLS, BadRequestError, type AgentOutcomesInput, type AgentOutcomesOutput, NotFoundError, agentSignalPrefix, hourPartition, parseRawKey, searchWindowDays, type AgentTool, type BackendTool, type DevstationConfig, type Logger, type TelemetryGetInput, type TelemetryGetOutput, type TelemetryListInput, type TelemetryListOutput, type TelemetrySearchInput, type TelemetrySearchOutput, type TokenSpendInput, type TokenSpendOutput } from "@devstation/contracts";
+import { CLICKHOUSE, DIM_TABLES, RAW_TABLES, readWriterPassword } from "@devstation/ingest";
 import { ChQueries, Queries, SERVE_TIMEOUT_MS, decodeObject, httpChReader, verdict, type Diff } from "@devstation/read-path";
 import { S3Store } from "@devstation/store";
 import { z } from "zod";
@@ -35,12 +35,13 @@ export const RETRY_MS = 2_000;
 /** Archive hours after a search window's last hour read for late spans (no live span lasts near this long). */
 export const LATE_SCAN_HOURS = 24;
 
-/** One backend of the four tools. */
+/** One backend of the swept tools. */
 export interface SweepSide {
   list(i: TelemetryListInput): Promise<TelemetryListOutput>;
   get(i: TelemetryGetInput): Promise<TelemetryGetOutput>;
   search(i: TelemetrySearchInput): Promise<TelemetrySearchOutput>;
   spend(i: TokenSpendInput): Promise<TokenSpendOutput>;
+  outcomes(i: AgentOutcomesInput): Promise<AgentOutcomesOutput>;
 }
 
 export interface SweepDeps {
@@ -48,6 +49,11 @@ export interface SweepDeps {
   clickhouse: SweepSide;
   /** `spanKey`s of the spans the index cannot see for a search window ending at `to` (see the module comment). */
   lateSpans(to: string, tools: readonly AgentTool[]): Promise<ReadonlySet<string>>;
+  /**
+   * agent_outcomes' settle rule: the newest record of the sessions behind an answer (linked, or in its
+   * window), read only for pages that differ (Queries.outcomesLatest); absent: none.
+   */
+  outcomesLatest?(i: AgentOutcomesInput): Promise<number | null>;
   now(): number;
   maxPages?: number;
   /** Wait before asking a failed call again (default `RETRY_MS`). */
@@ -118,6 +124,13 @@ class CaseRun {
 
   compare(tool: BackendTool, prefix: string, a: unknown, b: unknown, latestMs: number | null = null): void {
     this.parts.push({ prefix, ...verdict(tool, a, b, this.d.now(), latestMs) });
+  }
+
+  /** `compare`, with the settle time read only when the answers differ (agent_outcomes). */
+  async compareLazy(tool: BackendTool, prefix: string, a: unknown, b: unknown, latest: (() => Promise<number | null>) | undefined): Promise<void> {
+    const v = verdict(tool, a, b, this.d.now(), null);
+    if (v.verdict !== "differed" || latest === undefined) this.parts.push({ prefix, ...v });
+    else this.compare(tool, prefix, a, b, await latest());
   }
 
   result(c: SweepCase, error: string | null): CaseResult {
@@ -196,6 +209,22 @@ async function runCase(c: SweepCase, d: SweepDeps, latest: Map<string, number>):
       case "telemetry_list":
         await sharedPages(run, c.tool, (s, cursor) => s.list(withCursor(c.input, cursor)), max);
         break;
+      case "agent_outcomes": {
+        const settle = d.outcomesLatest === undefined ? undefined : () => d.outcomesLatest?.(c.input) ?? Promise.resolve(null);
+        let cursor: string | null = null;
+        for (let p = 0; ; p++) {
+          if (p >= max) {
+            run.capped = true;
+            break;
+          }
+          const a = await run.call("index", (s) => s.outcomes(withCursor(c.input, cursor)));
+          const b = await run.call("clickhouse", (s) => s.outcomes(withCursor(c.input, cursor)));
+          await run.compareLazy(c.tool, `page ${p + 1}`, a, b, settle);
+          cursor = nextOf(a);
+          if (cursor === null) break;
+        }
+        break;
+      }
       case "telemetry_get": {
         const id = c.input.id;
         const view = c.input.view ?? "summary";
@@ -288,9 +317,10 @@ export async function liveSweep(o: LiveSweepOptions): Promise<SweepReport> {
   const cases = planSweep(facts, o.seed, o.tools);
   o.progress?.(`${cases.length} cases: ${o.tools.map((t) => `${t} ${cases.filter((c) => c.tool === t).length}`).join(", ")}`);
   const results = await runSweep(cases, {
-    index: { list: (i) => index.list(i, cap), get: (i) => index.get(i, cap), search: (i) => index.search(i, cap), spend: (i) => index.spend(i, cap) },
-    clickhouse: { list: (i) => ch.list(i, cap), get: (i) => ch.get(i, cap), search: (i) => ch.search(i, cap, undefined, { days }), spend: (i) => ch.spend(i, cap) },
+    index: { list: (i) => index.list(i, cap), get: (i) => index.get(i, cap), search: (i) => index.search(i, cap), spend: (i) => index.spend(i, cap), outcomes: (i) => index.outcomes(i, cap) },
+    clickhouse: { list: (i) => ch.list(i, cap), get: (i) => ch.get(i, cap), search: (i) => ch.search(i, cap, undefined, { days }), spend: (i) => ch.spend(i, cap), outcomes: (i) => ch.outcomes(i, cap) },
     lateSpans: (to, tools) => lateSpans(store, to, tools),
+    outcomesLatest: (i) => index.outcomesLatest(i),
     now: Date.now,
     progress: (done, total, r) => {
       if (r.outcome !== "equal" || done % 25 === 0 || done === total) o.progress?.(`${done}/${total} ${r.tool} ${r.label}: ${r.outcome}`);
@@ -324,12 +354,18 @@ async function liveFacts(index: Queries, reader: ReturnType<typeof httpChReader>
     since,
   );
   const services = await reader.query(`SELECT DISTINCT ServiceName AS s FROM ${RAW_TABLES.logs} WHERE Timestamp >= fromUnixTimestamp64Milli({from:Int64}) ORDER BY s`, since);
+  // M9: the repos outcome links name, as spelled and as GitHub names them (names only, no record content).
+  const outcomeRepos = await reader.query(
+    `SELECT r, count() AS c FROM (SELECT repo AS r FROM ${DIM_TABLES.sessionLinks} WHERE repo != '' UNION ALL SELECT repo AS r FROM ${DIM_TABLES.prOutcomes} FINAL) GROUP BY r ORDER BY c DESC, r`,
+    {},
+  );
   return {
     now,
     sessions,
     toolNames: toolNames.map((r) => String(r.t)),
     models: models.map((r) => String(r.m)),
     services: services.map((r) => String(r.s)).filter((s) => s !== ""),
+    outcomeRepos: outcomeRepos.map((r) => String(r.r)),
   };
 }
 

@@ -74,8 +74,21 @@ export function pickSections(i: Insights, sections: readonly InsightSection[] = 
   return out;
 }
 
+/**
+ * Per turn id: the cost of its subagent records and how many subagents (`agent_id`) it had (M9;
+ * only ClickHouse passes it: the index's detail keeps no per-turn subagent split).
+ */
+export type TurnSubagents = ReadonlyMap<string, { cost_usd: number; runs: number }>;
+
+/** A turn's subagent fields when `subagents` is given (0 for a turn without subagents). */
+export function subagentFields(subagents: TurnSubagents | undefined, turnId: string): { subagent_cost_usd?: number; subagent_runs?: number } {
+  if (subagents === undefined) return {};
+  const x = subagents.get(turnId);
+  return { subagent_cost_usd: x?.cost_usd ?? 0, subagent_runs: x?.runs ?? 0 };
+}
+
 /** The compact session summary: counts, totals, insights, the costliest turns and the first raw keys. */
-export function sessionView(s: SessionSummary, detail: SessionDetail, sections?: readonly InsightSection[]): SessionView {
+export function sessionView(s: SessionSummary, detail: SessionDetail, sections?: readonly InsightSection[], subagents?: TurnSubagents): SessionView {
   const agg = lifetimeAgg(detail);
   const keys = [...new Set(detail.entries.map((e) => e.k))].toSorted();
   const tokens = turnTokens(detail.turns);
@@ -90,6 +103,7 @@ export function sessionView(s: SessionSummary, detail: SessionDetail, sections?:
       totals: tokens.get(turn_id)?.totals ?? t.totals,
       tokens_from: tokens.get(turn_id)?.from ?? ("records" as const),
       effort: t.effort,
+      ...subagentFields(subagents, turn_id),
     }))
     .toSorted((a, b) => b.totals.cost_usd - a.totals.cost_usd || b.totals.requests - a.totals.requests || (a.turn_id < b.turn_id ? -1 : 1));
   return {
@@ -119,8 +133,8 @@ export function sessionView(s: SessionSummary, detail: SessionDetail, sections?:
 }
 
 /** view=summary: the most complete of four stages that fits `cap` (raw keys, then turns, then lists dropped). */
-export function summaryPage(summary: SessionSummary, detail: SessionDetail, sections: readonly InsightSection[] | undefined, sourceKeys: string[], cap: number): TelemetryGetOutput {
-  const v = sessionView(summary, detail, sections);
+export function summaryPage(summary: SessionSummary, detail: SessionDetail, sections: readonly InsightSection[] | undefined, sourceKeys: string[], cap: number, subagents?: TurnSubagents): TelemetryGetOutput {
+  const v = sessionView(summary, detail, sections, subagents);
   const out = (session: SessionView) => ({ view: "summary" as const, kind: "agent" as const, session, canonical: [], spans: [], source_keys: sourceKeys });
   const lean = { ...v, raw_keys: [], raw_keys_truncated: v.raw_keys_total > 0 };
   const leaner = { ...lean, turns: { count: v.turns.count, top: [] } };
@@ -129,10 +143,10 @@ export function summaryPage(summary: SessionSummary, detail: SessionDetail, sect
 }
 
 /** view=turns: up to `TURNS_PAGE` turns from the offset in `cursor`, with their prompts, under `cap`. */
-export async function turnsPage(id: string, detail: SessionDetail, cursor: string | undefined, cap: number, load: LoadRecords): Promise<TelemetryGetOutput> {
+export async function turnsPage(id: string, detail: SessionDetail, cursor: string | undefined, cap: number, load: LoadRecords, subagents?: TurnSubagents): Promise<TelemetryGetOutput> {
   const all = sessionTurns(detail);
   const start = Math.min(decodeCursor(cursor), all.length);
-  const rows = await turnRows(detail, all.slice(start, start + TURNS_PAGE), all, load);
+  const rows = (await turnRows(detail, all.slice(start, start + TURNS_PAGE), all, load)).map((r) => ({ ...r, ...subagentFields(subagents, r.turn_id) }));
   const unattributed = unattributedCost(detail);
   return fitHead(rows, cap, (turns, consumed) => ({
     view: "turns" as const,

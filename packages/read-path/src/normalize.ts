@@ -584,6 +584,11 @@ function firstStr(rec: DecodedRecord, keys: readonly string[]): string | null {
   return null;
 }
 
+/** Claude: the subagent (`agent_id`) a record belongs to; null for the main thread and for Codex. */
+export function agentIdOf(tool: AgentTool, rec: DecodedRecord): string | null {
+  return tool === "claude-code" ? str(rec, CLAUDE.agentId) : null;
+}
+
 /** Facts of one agent record (logs and traces; metrics yield kind `other`). */
 export function factsOf(tool: AgentTool, rec: DecodedRecord): Facts {
   const info = classify(tool, rec);

@@ -5288,13 +5288,14 @@
         },
         "view": {
           "default": "summary",
-          "description": "`turns` (agent only): one row per turn, in start order, with the prompt text (first 300 characters) next to the turn's cost, requests and tool calls.",
+          "description": "`turns` (agent only): one row per turn, in start order, with the prompt text (first 300 characters) next to the turn's cost, requests and tool calls. `subagents` (agent only, ClickHouse backend): one row per subagent run, in start order.",
           "type": "string",
           "enum": [
             "summary",
             "timeline",
             "raw",
-            "turns"
+            "turns",
+            "subagents"
           ]
         },
         "cursor": {
@@ -6857,6 +6858,15 @@
                                   "string",
                                   "null"
                                 ]
+                              },
+                              "subagent_cost_usd": {
+                                "type": "number",
+                                "minimum": 0
+                              },
+                              "subagent_runs": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
                               }
                             },
                             "required": [
@@ -7445,6 +7455,15 @@
                       "records",
                       "turn_span"
                     ]
+                  },
+                  "subagent_cost_usd": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "subagent_runs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
                   }
                 },
                 "required": [
@@ -7475,6 +7494,160 @@
             "turn_count",
             "unattributed_cost_usd",
             "turns",
+            "next_cursor"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "view": {
+              "type": "string",
+              "const": "subagents"
+            },
+            "kind": {
+              "type": "string",
+              "const": "agent"
+            },
+            "id": {
+              "type": "string"
+            },
+            "run_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "runs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "type": "string"
+                  },
+                  "turn_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "started_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                  },
+                  "duration_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "prompt_tokens": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "cost_usd": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "requests": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "tool_calls": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "top_tools": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "tool": {
+                          "type": "string"
+                        },
+                        "calls": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        }
+                      },
+                      "required": [
+                        "tool",
+                        "calls"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "failures": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "outcome": {
+                    "type": "string",
+                    "enum": [
+                      "completed",
+                      "errored",
+                      "no_completion"
+                    ]
+                  },
+                  "pr": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "agent_id",
+                  "type",
+                  "turn_id",
+                  "started_at",
+                  "duration_ms",
+                  "prompt_tokens",
+                  "cost_usd",
+                  "requests",
+                  "tool_calls",
+                  "top_tools",
+                  "failures",
+                  "outcome",
+                  "pr"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "view",
+            "kind",
+            "id",
+            "run_count",
+            "runs",
             "next_cursor"
           ],
           "additionalProperties": false
@@ -8035,7 +8208,7 @@
           "type": "string"
         },
         "sections": {
-          "description": "Insights parts; default cost, cache, latency, quality.",
+          "description": "Insights parts; default cost, cache, latency, quality. subagent_runs, rejections and context_overhead: ClickHouse only, overall only.",
           "minItems": 1,
           "type": "array",
           "items": {
@@ -8048,7 +8221,10 @@
               "quality",
               "tools",
               "skills",
-              "bash_commands"
+              "bash_commands",
+              "subagent_runs",
+              "rejections",
+              "context_overhead"
             ]
           }
         },
@@ -9406,6 +9582,201 @@
                     ],
                     "additionalProperties": false
                   }
+                },
+                "subagent_runs": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string"
+                      },
+                      "runs": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "completed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "failed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "p50_prompt_tokens": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "cost_usd": {
+                        "type": "number",
+                        "minimum": 0
+                      },
+                      "requests": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "p50_duration_ms": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "tool_calls": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "tool_failures": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "runs",
+                      "completed",
+                      "failed",
+                      "p50_prompt_tokens",
+                      "cost_usd",
+                      "requests",
+                      "p50_duration_ms",
+                      "tool_calls",
+                      "tool_failures"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "rejections": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "source": {
+                        "type": "string"
+                      },
+                      "tool": {
+                        "type": "string"
+                      },
+                      "rule": {
+                        "type": "string"
+                      },
+                      "rejections": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "sessions": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "last_at": {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "tool",
+                      "rule",
+                      "rejections",
+                      "sessions",
+                      "last_at"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "context_overhead": {
+                  "type": "object",
+                  "properties": {
+                    "contexts": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "p50_tokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "p90_tokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "by_day": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "day": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "type": "string"
+                          },
+                          "contexts": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "p50_tokens": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "p90_tokens": {
+                            "type": "number",
+                            "minimum": 0
+                          }
+                        },
+                        "required": [
+                          "day",
+                          "kind",
+                          "contexts",
+                          "p50_tokens",
+                          "p90_tokens"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "contexts",
+                    "p50_tokens",
+                    "p90_tokens",
+                    "by_day"
+                  ],
+                  "additionalProperties": false
                 }
               },
               "additionalProperties": false
@@ -12479,6 +12850,15 @@
                         "shadow"
                       ]
                     },
+                    "agent_outcomes": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
+                    },
                     "agent_insights": {
                       "type": "object",
                       "properties": {
@@ -12583,6 +12963,7 @@
                     "token_spend",
                     "telemetry_get",
                     "telemetry_search",
+                    "agent_outcomes",
                     "agent_insights"
                   ],
                   "additionalProperties": false
@@ -13384,6 +13765,15 @@
                         "shadow"
                       ]
                     },
+                    "agent_outcomes": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
+                    },
                     "agent_insights": {
                       "type": "object",
                       "properties": {
@@ -13488,6 +13878,7 @@
                     "token_spend",
                     "telemetry_get",
                     "telemetry_search",
+                    "agent_outcomes",
                     "agent_insights"
                   ],
                   "additionalProperties": false
@@ -14028,6 +14419,15 @@
                         "shadow"
                       ]
                     },
+                    "agent_outcomes": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
+                    },
                     "agent_insights": {
                       "type": "object",
                       "properties": {
@@ -14132,6 +14532,7 @@
                     "token_spend",
                     "telemetry_get",
                     "telemetry_search",
+                    "agent_outcomes",
                     "agent_insights"
                   ],
                   "additionalProperties": false
@@ -14672,6 +15073,15 @@
                         "shadow"
                       ]
                     },
+                    "agent_outcomes": {
+                      "default": "index",
+                      "type": "string",
+                      "enum": [
+                        "index",
+                        "clickhouse",
+                        "shadow"
+                      ]
+                    },
                     "agent_insights": {
                       "type": "object",
                       "properties": {
@@ -14776,6 +15186,7 @@
                     "token_spend",
                     "telemetry_get",
                     "telemetry_search",
+                    "agent_outcomes",
                     "agent_insights"
                   ],
                   "additionalProperties": false
@@ -14872,6 +15283,7 @@
                   "read_path.backend.agent_insights.tools",
                   "read_path.backend.agent_insights.skills",
                   "read_path.backend.agent_insights.bash_commands",
+                  "read_path.backend.agent_outcomes",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -14973,6 +15385,7 @@
               "read_path.backend.agent_insights.tools",
               "read_path.backend.agent_insights.skills",
               "read_path.backend.agent_insights.bash_commands",
+              "read_path.backend.agent_outcomes",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -15041,6 +15454,7 @@
                   "read_path.backend.agent_insights.tools",
                   "read_path.backend.agent_insights.skills",
                   "read_path.backend.agent_insights.bash_commands",
+                  "read_path.backend.agent_outcomes",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -15131,6 +15545,7 @@
                           "read_path.backend.agent_insights.tools",
                           "read_path.backend.agent_insights.skills",
                           "read_path.backend.agent_insights.bash_commands",
+                          "read_path.backend.agent_outcomes",
                           "notifications.enabled",
                           "ports.daemon",
                           "ports.otlp_http",
@@ -15284,6 +15699,7 @@
               "read_path.backend.agent_insights.tools",
               "read_path.backend.agent_insights.skills",
               "read_path.backend.agent_insights.bash_commands",
+              "read_path.backend.agent_outcomes",
               "notifications.enabled",
               "ports.daemon",
               "ports.otlp_http",
@@ -15352,6 +15768,7 @@
                   "read_path.backend.agent_insights.tools",
                   "read_path.backend.agent_insights.skills",
                   "read_path.backend.agent_insights.bash_commands",
+                  "read_path.backend.agent_outcomes",
                   "notifications.enabled",
                   "ports.daemon",
                   "ports.otlp_http",
@@ -15919,6 +16336,15 @@
                             "shadow"
                           ]
                         },
+                        "agent_outcomes": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
                         "agent_insights": {
                           "type": "object",
                           "properties": {
@@ -16023,6 +16449,7 @@
                         "token_spend",
                         "telemetry_get",
                         "telemetry_search",
+                        "agent_outcomes",
                         "agent_insights"
                       ],
                       "additionalProperties": false
@@ -16563,6 +16990,15 @@
                             "shadow"
                           ]
                         },
+                        "agent_outcomes": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
                         "agent_insights": {
                           "type": "object",
                           "properties": {
@@ -16667,6 +17103,7 @@
                         "token_spend",
                         "telemetry_get",
                         "telemetry_search",
+                        "agent_outcomes",
                         "agent_insights"
                       ],
                       "additionalProperties": false
@@ -17207,6 +17644,15 @@
                             "shadow"
                           ]
                         },
+                        "agent_outcomes": {
+                          "default": "index",
+                          "type": "string",
+                          "enum": [
+                            "index",
+                            "clickhouse",
+                            "shadow"
+                          ]
+                        },
                         "agent_insights": {
                           "type": "object",
                           "properties": {
@@ -17311,6 +17757,7 @@
                         "token_spend",
                         "telemetry_get",
                         "telemetry_search",
+                        "agent_outcomes",
                         "agent_insights"
                       ],
                       "additionalProperties": false
@@ -17407,6 +17854,7 @@
                       "read_path.backend.agent_insights.tools",
                       "read_path.backend.agent_insights.skills",
                       "read_path.backend.agent_insights.bash_commands",
+                      "read_path.backend.agent_outcomes",
                       "notifications.enabled",
                       "ports.daemon",
                       "ports.otlp_http",

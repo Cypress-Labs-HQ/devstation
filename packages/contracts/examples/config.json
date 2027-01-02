@@ -98,7 +98,8 @@
         "tools": "index",
         "skills": "index",
         "bash_commands": "index"
-      }
+      },
+      "agent_outcomes": "index"
     }
   },
   "clickhouse": {

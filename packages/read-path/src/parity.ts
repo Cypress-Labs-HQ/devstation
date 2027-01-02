@@ -32,11 +32,22 @@ export interface Diff {
 /** agent_insights: every USD field (`cost_usd`, `cost_main_usd`, `cost_p50_usd`, …). */
 const INSIGHTS_COST: readonly Tolerance[] = [{ path: /(^|[._])cost(_[a-z0-9]+)?_usd$/, rel: 1e-6, abs: 1e-9 }];
 
+/**
+ * agent_outcomes: every USD field (rows' and totals' `cost_usd`, `cost_per_merged_pr_usd`, the window's
+ * split); `hours_open` of an open PR counts to `now`, which moves between the two calls of a shadow run
+ * (rounded to 0.01 h): one step.
+ */
+const OUTCOMES_TOLERANCES: readonly Tolerance[] = [
+  { path: /(^|[._])cost(_[a-z0-9]+)*_usd$/, rel: 1e-6, abs: 1e-9 },
+  { path: /(^|\.)hours_open$/, rel: 0, abs: 0.010_000_1 },
+];
+
 export const TOLERANCES: Readonly<Record<BackendTool, readonly Tolerance[]>> = {
   token_spend: [{ path: /(^|\.)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
   telemetry_list: [{ path: /(^|\.)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
   telemetry_get: [{ path: /(^|\.|_)cost_usd$/, rel: 1e-6, abs: 1e-9 }],
   telemetry_search: [],
+  agent_outcomes: OUTCOMES_TOLERANCES,
   ...(Object.fromEntries(INSIGHT_PARTS.map((p) => [insightsBackendTool(p), INSIGHTS_COST])) as Record<`agent_insights.${InsightPart}`, readonly Tolerance[]>),
 };
 
@@ -181,6 +192,9 @@ const recent = (i: ListItemLike | undefined, horizon: number): boolean => typeof
  * - telemetry_get: the session's last record (`latestMs`, from the caller; the summary's own
  *   `last_seen_at` on either side) is within `SETTLE_MS` of now.
  * - telemetry_search: every match found on one side only (after normalizing) is newer than `SETTLE_MS`.
+ * - agent_outcomes: the window ends within `SETTLE_MS`, or a session behind the answer (linked, or
+ *   overlapping the window: `latestMs`, from the caller) was seen within it (a PR row costs its linked
+ *   sessions' whole lives, so an active session moves the costs of any window).
  */
 export function verdict(tool: BackendTool, index: unknown, clickhouse: unknown, nowMs: number, latestMs: number | null = null): { verdict: Verdict; diffs: Diff[] } {
   const diffs = diffAnswers(tool, index, clickhouse);
@@ -196,6 +210,10 @@ export function verdict(tool: BackendTool, index: unknown, clickhouse: unknown, 
     const to = isObj(index) && typeof index.to === "string" ? Date.parse(index.to) : Number.NaN;
     const turnsOnly = insightPartOf(tool) === "core" && diffs.every((d) => d.path.startsWith("overall.turns."));
     return { verdict: Number.isNaN(to) || to >= horizon || turnsOnly ? "unsettled" : "differed", diffs };
+  }
+  if (tool === "agent_outcomes") {
+    const to = isObj(index) && typeof index.to === "string" ? Date.parse(index.to) : Number.NaN;
+    return { verdict: Number.isNaN(to) || to >= horizon || (latestMs !== null && latestMs >= horizon) ? "unsettled" : "differed", diffs };
   }
   if (tool === "token_spend") {
     const to = isObj(index) && typeof index.to === "string" ? Date.parse(index.to) : Number.NaN;

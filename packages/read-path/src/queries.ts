@@ -9,6 +9,9 @@
 import {
   AGENT_TOOLS,
   AgentInsightsInputSchema,
+  AgentOutcomesInputSchema,
+  BadRequestError,
+  OUTCOMES_DEFAULT_WINDOW_DAYS,
   INDEX_AGENT_PREFIX,
   INDEX_FORMAT_VERSION,
   SPEND_ROLLUP_VERSION,
@@ -80,12 +83,16 @@ import { chCursorUnavailable, cursorOrigin, decodeIndexPosCursor } from "./get-c
 import { RAW_GATHER, TIMELINE_GATHER, recordsPage, summaryPage, turnsPage, type PageRecord } from "./session-views.ts";
 import { discoverSignalPrefixes, getIndexJson, hourStartMs } from "./store-json.ts";
 import { pickTotals } from "./totals.ts";
-import { insightParts, insightsAnswer } from "./insights-answer.ts";
-import { agentOutcomes } from "./outcomes-query.ts";
+import { insightParts, insightsAnswer, splitSections } from "./insights-answer.ts";
+import { agentOutcomes, indexOutcomeSources } from "./outcomes-query.ts";
 import { SpendGroups, agentListPage, spendDays, type SpendWhere } from "./list-spend.ts";
 import type { ReadBackends } from "./backends.ts";
 import type { ChQueries } from "./ch-queries.ts";
 import { z } from "zod";
+
+/** telemetry_get view=subagents without ClickHouse (M9: the index keeps no per-run data). */
+const subagentsUnavailable = (why: string): BadRequestError =>
+  new BadRequestError(`view=subagents is answered by ClickHouse only (${why}); enable ClickHouse (clickhouse.enabled in config.json, then devstation up), or use view=summary with sections ["subagents"]`);
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -340,9 +347,12 @@ export class Queries {
   async get(raw: TelemetryGetInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<TelemetryGetOutput> {
     const input = TelemetryGetInputSchema.parse(raw);
     const b = this.deps.backends;
+    if (b === undefined && input.view === "subagents") throw subagentsUnavailable("no ClickHouse backend in this server");
     if (b === undefined || input.kind !== "agent") return this.indexGet(input, capBytes);
     const index = (i: TelemetryGetInput): Promise<TelemetryGetOutput> => this.indexGet(i, capBytes);
     const clickhouse = (i: TelemetryGetInput, signal: AbortSignal): Promise<TelemetryGetOutput> => b.clickhouse.get(i, capBytes, signal);
+    // view=subagents (M9): ClickHouse only, whatever the flag.
+    if (input.view === "subagents") return b.router.runClickHouse(["telemetry_get"], input, clickhouse, subagentsUnavailable);
     if ((input.view === "timeline" || input.view === "raw") && input.cursor !== undefined) {
       const origin = cursorOrigin(input.cursor);
       // Malformed: the index's own "invalid cursor".
@@ -360,6 +370,8 @@ export class Queries {
 
   private async indexGet(raw: TelemetryGetInput, capBytes: number): Promise<TelemetryGetOutput> {
     const input = TelemetryGetInputSchema.parse(raw);
+    // Routed to ClickHouse before this (get); kept for the type.
+    if (input.view === "subagents") throw subagentsUnavailable("the index has no subagent runs");
     if (input.kind === "agent") return this.getSession(input.id, input.view, input.cursor, capBytes, input.sections);
     // The input schema refuses this; kept for the type.
     if (input.view === "turns") throw new Error("view `turns` applies to kind `agent` only");
@@ -604,9 +616,17 @@ export class Queries {
   async insights(raw: AgentInsightsInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<AgentInsightsOutput> {
     const input = AgentInsightsInputSchema.parse(raw);
     const b = this.deps.backends;
+    const sections = splitSections(input.sections);
+    // ClickHouse-only sections (M9): ClickHouse answers the whole call, whatever the part flags.
+    if (sections.ch.length > 0) {
+      const unavailable = (why: string): BadRequestError =>
+        new BadRequestError(`sections ${sections.ch.join(", ")} are answered by ClickHouse only (${why}); enable ClickHouse (clickhouse.enabled in config.json, then devstation up) or ask without them`);
+      if (b === undefined) throw unavailable("no ClickHouse backend in this server");
+      return b.router.runClickHouse(insightParts(sections.index), this.pinned(input), (i, signal) => b.clickhouse.insights(i, capBytes, signal), unavailable);
+    }
     if (b === undefined) return this.indexInsights(input, capBytes);
     return b.router.runParts(
-      insightParts(input.sections),
+      insightParts(sections.index),
       this.pinned(input),
       (i) => this.indexInsights(i, capBytes),
       (i, signal) => b.clickhouse.insights(i, capBytes, signal),
@@ -651,23 +671,54 @@ export class Queries {
     }
     return insightsAnswer(
       { group_by: input.group_by, from: w.from, to: w.to, groups, overall, sessions: sessions.size, turnCosts },
-      { sections: input.sections, row_insights: input.row_insights, limit: input.limit, offset: decodeCursor(input.cursor) },
+      { sections: splitSections(input.sections).index, row_insights: input.row_insights, limit: input.limit, offset: decodeCursor(input.cursor) },
       capBytes,
     );
   }
 
-  /** `agent_outcomes`: PRs linked from sessions, with attributed cost and GitHub's outcome (outcomes-query.ts). */
+  /**
+   * `agent_outcomes`: PRs linked from sessions, with attributed cost and GitHub's outcome (outcomes-query.ts),
+   * from the index or ClickHouse as `read_path.backend.agent_outcomes` says. The window (default 7 days)
+   * is pinned before dispatch; a shadow difference is unsettled while a session behind the answer was
+   * seen within SETTLE_MS (turn costs are whole turns over the linked sessions' lives).
+   */
   async outcomes(raw: AgentOutcomesInput, capBytes = this.deps.config.mcp.response_cap_bytes): Promise<AgentOutcomesOutput> {
-    return agentOutcomes(
-      raw,
-      {
-        store: this.deps.store,
-        now: () => this.deps.clock.now().getTime(),
-        detail: (tool, id) => getIndexJson(this.deps.store, sessionDetailKey(tool, id), SessionDetailSchema, INDEX_FORMAT_VERSION),
-        sessionsOverlapping: async (from, to, tools) =>
-          (await this.summariesOverlapping({ from, to }, tools)).map(({ summary: s }) => ({ tool: s.tool, session_id: s.session_id, repo: s.repo })),
-      },
-      capBytes,
-    );
+    const input = AgentOutcomesInputSchema.parse(raw);
+    const b = this.deps.backends;
+    if (b === undefined) return this.indexOutcomes(input, capBytes);
+    const to = input.to === undefined ? this.deps.clock.now().getTime() : Date.parse(input.to);
+    const from = input.from === undefined ? to - OUTCOMES_DEFAULT_WINDOW_DAYS * DAY : Date.parse(input.from);
+    const pinned = { ...input, from: new Date(from).toISOString(), to: new Date(to).toISOString() };
+    return b.router.run("agent_outcomes", pinned, (i) => this.indexOutcomes(i, capBytes), (i, signal) => b.clickhouse.outcomes(i, capBytes, signal), {
+      latest: (i) => this.outcomesLatest(i),
+    });
+  }
+
+  /** The newest record (index `last_seen_at`) of the sessions an outcomes answer reads: linked ones and those overlapping its window. */
+  async outcomesLatest(input: AgentOutcomesInput): Promise<number | null> {
+    const tools = input.tool === undefined ? AGENT_TOOLS : [input.tool];
+    const w = this.window(input);
+    const linked = new Set((await indexOutcomeSources(this.outcomeDeps()).links(tools)).map((d) => `${d.tool}/${d.session_id}`));
+    let latest: number | null = null;
+    for (const { summary: s } of await this.summariesOverlapping({ from: 0, to: Number.MAX_SAFE_INTEGER }, tools)) {
+      const seen = Date.parse(s.last_seen_at);
+      const overlaps = Date.parse(s.started_at) <= w.to && seen >= w.from;
+      if ((overlaps || linked.has(`${s.tool}/${s.session_id}`)) && (latest === null || seen > latest)) latest = seen;
+    }
+    return latest;
+  }
+
+  private outcomeDeps(): Parameters<typeof indexOutcomeSources>[0] {
+    return {
+      store: this.deps.store,
+      now: () => this.deps.clock.now().getTime(),
+      detail: (tool, id) => getIndexJson(this.deps.store, sessionDetailKey(tool, id), SessionDetailSchema, INDEX_FORMAT_VERSION),
+      sessionsOverlapping: async (from, to, tools) =>
+        (await this.summariesOverlapping({ from, to }, tools)).map(({ summary: s }) => ({ tool: s.tool, session_id: s.session_id, repo: s.repo })),
+    };
+  }
+
+  private async indexOutcomes(raw: AgentOutcomesInput, capBytes: number): Promise<AgentOutcomesOutput> {
+    return agentOutcomes(raw, indexOutcomeSources(this.outcomeDeps()), capBytes);
   }
 }
